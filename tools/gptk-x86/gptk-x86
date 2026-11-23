@@ -1,0 +1,1891 @@
+#!/usr/bin/env python3
+"""gptk-x86: Installer, diagnostic, cache manager, and launcher for D3DMetal-x86."""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import errno
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import plistlib
+import re
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from typing import Any
+
+TOOL_VERSION = "0.1.0-x86"
+AIRCONV_VERSION = 129
+SHADER_CACHE_DB = f"shaders_310.v{AIRCONV_VERSION}.db"
+PIPELINE_ARCHIVE_PREFIX = f"pipelines_310_v{AIRCONV_VERSION}_"
+
+WINDOWS_DLLS = (
+    "d3d10core.dll",
+    "d3d11.dll",
+    "d3d12.dll",
+    "d3d12core.dll",
+    "dxgi.dll",
+    "nvapi64.dll",
+    "nvngx.dll",
+    "winemetal.dll",
+)
+UNIX_LIBS = ("winemetal.so",)
+
+VCRUNTIME_OVERRIDE_DLLS = (
+    "msvcp140",
+    "msvcp140_1",
+    "msvcp140_2",
+    "msvcp140_atomic_wait",
+    "msvcp140_codecvt_ids",
+    "vcruntime140",
+    "vcruntime140_1",
+    "vcruntime140_threads",
+    "concrt140",
+    "vcomp140",
+)
+
+CX_BACKUP_NAME = "cxbottle.conf.before-gptk-x86"
+OVERLAY_MANIFEST_NAME = "gptk-x86-manifest.json"
+WINE_BACKUP_DIR_NAME = ".gptk-x86-backup"
+
+KNOWN_PROTECTED_APPS = (
+    Path("/Applications/CrossOver.app"),
+    Path.home() / "Applications" / "CrossOver.app",
+)
+
+KV_LINE_RE = re.compile(r'^\s*"((?:[^"\\]|\\.)*)"\s*=\s*"((?:[^"\\]|\\.)*)"\s*(?:;.*)?$')
+SECTION_RE = re.compile(r'^\s*\[([^\]]+)\]\s*(?:;.*)?$')
+USER_REG_DLLOVERRIDES_RE = re.compile(r'^\s*\[Software\\\\Wine\\\\DllOverrides\](?:\s+\d+)?\s*(?:;.*)?$', re.IGNORECASE)
+
+
+def eprint(msg: str) -> None:
+    print(msg, file=sys.stderr)
+
+
+def fail(msg: str, code: int = 1) -> None:
+    eprint(f"gptk-x86: error: {msg}")
+    raise SystemExit(code)
+
+
+def repo_root() -> Path:
+    return Path(__file__).resolve().parent.parent.parent
+
+
+def script_dir() -> Path:
+    return Path(__file__).resolve().parent
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def format_bytes(n: int) -> str:
+    val = float(n)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if val < 1024.0 or unit == "TiB":
+            return f"{n} B" if unit == "B" else f"{val:.2f} {unit}"
+        val /= 1024.0
+    return f"{n} B"
+
+
+def _unescape_cx(val: str) -> str:
+    return val.replace('\\"', '"').replace("\\\\", "\\")
+
+
+def _escape_cx(val: str) -> str:
+    return val.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _check_runtime_candidate(cand: Path) -> Path | None:
+    for base in (cand, cand / "lib"):
+        win_dir = base / "x86_64-windows"
+        unix_dir = base / "x86_64-unix"
+        if (win_dir / "d3d12.dll").is_file() and (unix_dir / "winemetal.so").is_file():
+            return base
+    return None
+
+
+def discover_runtime_dir(explicit: str | None = None) -> Path:
+    candidates: list[Path] = []
+    if explicit:
+        candidates.append(Path(explicit).expanduser())
+    elif os.environ.get("GPTK_X86_RUNTIME_DIR"):
+        candidates.append(Path(os.environ["GPTK_X86_RUNTIME_DIR"]).expanduser())
+
+    sdir = script_dir()
+    rroot = repo_root()
+    candidates.extend([
+        sdir.parent / "runtime",
+        sdir.parent / "lib",
+        rroot / "build" / "dist" / "D3DMetal-x86-latest" / "lib",
+        rroot / "build" / "install-x86",
+    ])
+    nested = rroot / "build" / "install-x86"
+    if nested.is_dir():
+        for p in nested.rglob("x86_64-unix"):
+            if (p / "winemetal.so").is_file():
+                candidates.append(p.parent)
+
+    for cand in candidates:
+        found = _check_runtime_candidate(cand)
+        if found is not None:
+            return found.resolve()
+
+    fail(
+        "could not locate D3DMetal-x86 runtime (x86_64-windows/*.dll + x86_64-unix/winemetal.so); "
+        "pass --runtime-dir or set GPTK_X86_RUNTIME_DIR"
+    )
+    raise AssertionError("unreachable")
+
+
+def verify_runtime_binaries(runtime_dir: Path) -> dict[str, Any]:
+    win_dir = runtime_dir / "x86_64-windows"
+    unix_dir = runtime_dir / "x86_64-unix"
+    missing: list[str] = []
+    files: dict[str, dict[str, Any]] = {}
+
+    targets = [(f"x86_64-windows/{n}", win_dir / n) for n in WINDOWS_DLLS] + [
+        (f"x86_64-unix/{n}", unix_dir / n) for n in UNIX_LIBS
+    ]
+    for rel, path in targets:
+        if not path.is_file():
+            missing.append(rel)
+            continue
+        files[rel] = {"path": str(path), "size": path.stat().st_size, "sha256": sha256_file(path)}
+
+    file_outputs: dict[str, str] = {}
+    if not missing:
+        try:
+            proc = subprocess.run(
+                ["file", *[info["path"] for info in files.values()]],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            if proc.returncode == 0:
+                for line in proc.stdout.splitlines():
+                    if ":" in line:
+                        p, desc = line.split(":", 1)
+                        file_outputs[p.strip()] = desc.strip()
+        except Exception:
+            pass
+
+    bad_arch: list[str] = []
+    for rel, info in files.items():
+        desc = file_outputs.get(info["path"], "")
+        if desc:
+            info["file_type"] = desc
+            if rel.endswith(".so") and ("Mach-O 64-bit" not in desc or "x86_64" not in desc):
+                bad_arch.append(f"{rel}: {desc}")
+            elif rel.endswith(".dll") and ("PE32+" not in desc or "x86-64" not in desc):
+                bad_arch.append(f"{rel}: {desc}")
+
+    return {
+        "runtime_dir": str(runtime_dir),
+        "ok": (not missing and not bad_arch),
+        "missing": missing,
+        "bad_arch": bad_arch,
+        "files": files,
+    }
+
+
+def discover_doctor_binary() -> Path:
+    sdir = script_dir()
+    for cand in (sdir / "gptk-x86-doctor", sdir / "bin" / "gptk-x86-doctor"):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    found = shutil.which("gptk-x86-doctor")
+    if found:
+        return Path(found)
+    fail("could not locate gptk-x86-doctor helper binary")
+    raise AssertionError("unreachable")
+
+
+def is_inside_dir(child: Path, parent: Path) -> bool:
+    try:
+        c = child.resolve()
+        p = parent.resolve()
+        return c == p or p in c.parents
+    except OSError:
+        return False
+
+
+def assert_not_protected_app(target: Path, extra_apps: tuple[Path, ...] = ()) -> None:
+    protected = list(KNOWN_PROTECTED_APPS) + [p for p in extra_apps if p]
+    for app in protected:
+        if app.exists() and is_inside_dir(target, app):
+            fail(
+                f"refusing to modify protected CrossOver bundle path '{target}' "
+                f"(inside '{app}'); /Applications/CrossOver.app must never be modified in place"
+            )
+        # Also block non-existent paths lexically nested under protected bundle roots.
+        app_abs = os.path.abspath(os.path.expanduser(str(app)))
+        tgt_abs = os.path.abspath(os.path.expanduser(str(target)))
+        if tgt_abs == app_abs or tgt_abs.startswith(app_abs.rstrip("/") + "/"):
+            fail(f"refusing to modify protected CrossOver bundle path '{target}'")
+
+
+def safe_remove_tree(root: Path, require_marker: str | None = None) -> None:
+    if not root.exists() and not root.is_symlink():
+        return
+    if root.is_symlink():
+        fail(f"refusing to remove symlink overlay root '{root}'")
+    assert_not_protected_app(root)
+    if require_marker and not (root / require_marker).is_file():
+        fail(f"refusing to remove '{root}': missing expected marker '{require_marker}'")
+
+    root_resolved = root.resolve()
+
+    def _walk_delete(cur: Path) -> None:
+        with os.scandir(cur) as it:
+            entries = list(it)
+        for ent in entries:
+            p = Path(ent.path)
+            if ent.is_symlink() or not ent.is_dir(follow_symlinks=False):
+                os.unlink(p)
+            else:
+                if p.resolve() != root_resolved and root_resolved not in p.resolve().parents:
+                    fail(f"safety check tripped while cleaning '{p}'")
+                _walk_delete(p)
+        os.rmdir(cur)
+
+    _walk_delete(root)
+
+
+def find_crossover_app(explicit: str | None = None) -> Path | None:
+    cands: list[Path] = []
+    if explicit:
+        p = Path(explicit).expanduser()
+        if p.name == "CrossOver" and (p / "bin" / "wine").is_file():
+            # Allow passing Contents/SharedSupport/CrossOver directly -> derive .app if possible
+            if p.parent.name == "SharedSupport" and p.parent.parent.name == "Contents":
+                p = p.parent.parent.parent
+        cands.append(p)
+    else:
+        cands.extend([
+            Path("/Applications/CrossOver.app"),
+            Path.home() / "Applications" / "CrossOver.app",
+        ])
+
+    for app in cands:
+        cx = app / "Contents" / "SharedSupport" / "CrossOver"
+        if (cx / "bin" / "wine").is_file():
+            return app
+    return None
+
+
+def crossover_shared_root(app: Path) -> Path:
+    return app / "Contents" / "SharedSupport" / "CrossOver"
+
+
+def crossover_app_version(app: Path) -> str:
+    plist = app / "Contents" / "Info.plist"
+    if not plist.is_file():
+        return "unknown"
+    try:
+        with plist.open("rb") as f:
+            info = plistlib.load(f)
+        return str(info.get("CFBundleShortVersionString") or info.get("CFBundleVersion") or "unknown")
+    except Exception:
+        return "unknown"
+
+
+def user_bottles_dir() -> Path:
+    return Path.home() / "Library" / "Application Support" / "CrossOver" / "Bottles"
+
+
+def resolve_bottle(bottle_arg: str) -> Path:
+    cand = Path(bottle_arg).expanduser()
+    if cand.is_dir() and (cand / "cxbottle.conf").is_file():
+        return cand.resolve()
+    if "/" not in bottle_arg:
+        named = user_bottles_dir() / bottle_arg
+        if named.is_dir() and (named / "cxbottle.conf").is_file():
+            return named.resolve()
+    avail = []
+    if user_bottles_dir().is_dir():
+        avail = sorted(p.name for p in user_bottles_dir().iterdir() if p.is_dir())
+    fail(
+        f"CrossOver bottle '{bottle_arg}' not found or missing cxbottle.conf"
+        + (f"; available bottles: {', '.join(avail)}" if avail else "")
+    )
+    raise AssertionError("unreachable")
+
+
+def safe_bottle_slug(bottle: Path) -> str:
+    h = hashlib.sha1(str(bottle).encode("utf-8")).hexdigest()[:8]
+    clean = re.sub(r"[^A-Za-z0-9._-]+", "_", bottle.name).strip("_") or "bottle"
+    return f"{clean}-{h}"
+
+
+def read_cxbottle_env(conf_path: Path) -> dict[str, str]:
+    result: dict[str, str] = {}
+    in_env = False
+    for raw in conf_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        msec = SECTION_RE.match(raw)
+        if msec:
+            in_env = msec.group(1).strip() == "EnvironmentVariables"
+            continue
+        if in_env:
+            mkv = KV_LINE_RE.match(raw)
+            if mkv:
+                result[_unescape_cx(mkv.group(1))] = _unescape_cx(mkv.group(2))
+    return result
+
+
+def read_user_reg_dll_overrides(bottle: Path) -> dict[str, str]:
+    reg_path = bottle / "user.reg"
+    if not reg_path.is_file():
+        return {}
+    result: dict[str, str] = {}
+    in_dll_overrides = False
+    for raw in reg_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith(";") or stripped.startswith("#"):
+            continue
+        if stripped.startswith("["):
+            in_dll_overrides = bool(USER_REG_DLLOVERRIDES_RE.match(stripped))
+            continue
+        if in_dll_overrides:
+            mkv = KV_LINE_RE.match(raw)
+            if mkv:
+                result[_unescape_cx(mkv.group(1)).lower()] = _unescape_cx(mkv.group(2))
+    return result
+
+
+def detect_native_vcruntime_dlls(bottle: Path) -> bool:
+    sys32 = bottle / "drive_c" / "windows" / "system32"
+    for dll_name in ("msvcp140_2.dll", "vcruntime140_1.dll"):
+        p = sys32 / dll_name
+        if not p.is_file():
+            return False
+        try:
+            data = p.read_bytes()
+        except OSError:
+            return False
+        if b"Wine builtin DLL" in data or b"Wine placeholder DLL" in data:
+            return False
+    return True
+
+
+def apply_crossover_vcruntime_overrides(cx_root: Path, bottle: Path, enable: bool) -> None:
+    reg_lines = [
+        "Windows Registry Editor Version 5.00",
+        "",
+        "[HKEY_CURRENT_USER\\Software\\Wine\\DllOverrides]",
+    ]
+    for dll in VCRUNTIME_OVERRIDE_DLLS:
+        if enable:
+            reg_lines.append(f'"{dll}"="native,builtin"')
+        else:
+            reg_lines.append(f'"{dll}"=-')
+    reg_content = "\r\n".join(reg_lines) + "\r\n"
+
+    tmp_file = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", suffix=".reg", prefix="gptk-vc-", delete=False
+    )
+    reg_path = Path(tmp_file.name)
+    try:
+        tmp_file.write(reg_content)
+        tmp_file.close()
+
+        env = dict(os.environ)
+        env["CX_BOTTLE"] = bottle.name
+        if bottle.parent.resolve() != user_bottles_dir().resolve():
+            env["CX_BOTTLE_PATH"] = str(bottle.parent)
+
+        cmd = [
+            str(cx_root / "bin" / "wine"),
+            "--bottle",
+            bottle.name,
+            "--no-gui",
+            "--",
+            "regedit",
+            "/S",
+            str(reg_path),
+        ]
+        try:
+            proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            fail(f"regedit timed out while updating VC++ DllOverrides in bottle '{bottle.name}'")
+        if proc.returncode != 0:
+            err_detail = proc.stderr.strip() or proc.stdout.strip() or f"exit code {proc.returncode}"
+            fail(f"regedit failed updating VC++ DllOverrides (rc={proc.returncode}): {err_detail}")
+    finally:
+        try:
+            tmp_file.close()
+        except Exception:
+            pass
+        try:
+            reg_path.unlink()
+        except OSError:
+            pass
+
+
+def update_cxbottle_env(conf_path: Path, updates: dict[str, str], removals: set[str] | None = None) -> None:
+    removals = removals or set()
+    lines = conf_path.read_text(encoding="utf-8", errors="replace").splitlines(keepends=True)
+    out: list[str] = []
+    in_env = False
+    saw_env = False
+    pending = dict(updates)
+
+    def _flush_pending_before_tail(buf: list[str]) -> list[str]:
+        tail: list[str] = []
+        while buf and (buf[-1].strip() == "" or buf[-1].lstrip().startswith(";")):
+            # Keep trailing section comments/blanks AFTER inserted entries if they precede next section
+            if buf[-1].strip() == "":
+                tail.append(buf.pop())
+            else:
+                break
+        for k, v in pending.items():
+            buf.append(f'"{_escape_cx(k)}" = "{_escape_cx(v)}"\n')
+        pending.clear()
+        buf.extend(reversed(tail))
+        return buf
+
+    for raw in lines:
+        msec = SECTION_RE.match(raw.rstrip("\r\n"))
+        if msec:
+            if in_env and pending:
+                out = _flush_pending_before_tail(out)
+            sec_name = msec.group(1).strip()
+            in_env = sec_name == "EnvironmentVariables"
+            if in_env:
+                saw_env = True
+            out.append(raw)
+            continue
+
+        if in_env:
+            mkv = KV_LINE_RE.match(raw.rstrip("\r\n"))
+            if mkv:
+                k = _unescape_cx(mkv.group(1))
+                if k in removals and k not in pending:
+                    continue
+                if k in pending:
+                    v = pending.pop(k)
+                    out.append(f'"{_escape_cx(k)}" = "{_escape_cx(v)}"\n')
+                    continue
+        out.append(raw)
+
+    if in_env and pending:
+        if out and not out[-1].endswith("\n"):
+            out[-1] += "\n"
+        for k, v in pending.items():
+            out.append(f'"{_escape_cx(k)}" = "{_escape_cx(v)}"\n')
+        pending.clear()
+    elif not saw_env and pending:
+        if out and not out[-1].endswith("\n"):
+            out[-1] += "\n"
+        out.append("\n[EnvironmentVariables]\n")
+        for k, v in pending.items():
+            out.append(f'"{_escape_cx(k)}" = "{_escape_cx(v)}"\n')
+        pending.clear()
+
+    conf_path.write_text("".join(out), encoding="utf-8")
+
+
+def default_cache_root() -> Path:
+    base = subprocess.check_output(["getconf", "DARWIN_USER_CACHE_DIR"], text=True).strip()
+    return Path(base) / "mullion"
+
+
+def preprocess_spatial_flag(argv: list[str]) -> tuple[list[str], bool, str | None]:
+    """Parse --metalfx-spatial [FACTOR] without letting argparse swallow a positional <exe>."""
+    cleaned: list[str] = []
+    enabled = False
+    factor: str | None = None
+    i = 0
+    stop = False
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":
+            stop = True
+            cleaned.append(tok)
+            i += 1
+            continue
+        if not stop and tok == "--metalfx-spatial":
+            enabled = True
+            if i + 1 < len(argv) and re.fullmatch(r"\d+(?:\.\d+)?", argv[i + 1]):
+                val = float(argv[i + 1])
+                if val < 1.0:
+                    fail(f"--metalfx-spatial factor must be >= 1.0 (got {argv[i + 1]})")
+                factor = argv[i + 1]
+                i += 2
+                continue
+            i += 1
+            continue
+        if not stop and tok.startswith("--metalfx-spatial="):
+            enabled = True
+            raw_f = tok.split("=", 1)[1]
+            if not re.fullmatch(r"\d+(?:\.\d+)?", raw_f) or float(raw_f) < 1.0:
+                fail(f"--metalfx-spatial factor must be a number >= 1.0 (got {raw_f})")
+            factor = raw_f
+            i += 1
+            continue
+        cleaned.append(tok)
+        i += 1
+    return cleaned, enabled, factor
+
+
+def build_option_env(
+    *,
+    hud: bool = False,
+    no_hud: bool = False,
+    extended_hud: bool = False,
+    no_extended_hud: bool = False,
+    metalfx: bool = False,
+    no_metalfx: bool = False,
+    spatial_on: bool = False,
+    no_spatial: bool = False,
+    spatial_factor: str | None = None,
+    msync: bool = False,
+    no_msync: bool = False,
+    esync: bool = False,
+    no_esync: bool = False,
+    cache_dir: str | None = None,
+    clear_cache_dir: bool = False,
+    no_cache: bool = False,
+    cache_limit_mb: int | None = None,
+    dxr: bool = False,
+    no_dxr: bool = False,
+    gpu_errors: bool = False,
+    no_gpu_errors: bool = False,
+    debug_metal: bool = False,
+    no_debug_metal: bool = False,
+    log_dir: str | None = None,
+    clear_log_dir: bool = False,
+    config_file: str | None = None,
+    profile: bool = False,
+) -> tuple[dict[str, str], set[str]]:
+    env_set: dict[str, str] = {}
+    env_del: set[str] = set()
+
+    if hud and no_hud:
+        fail("--hud and --no-hud cannot be used together")
+    if extended_hud and no_extended_hud:
+        fail("--extended-hud and --no-extended-hud cannot be used together")
+    if metalfx and no_metalfx:
+        fail("--metalfx and --no-metalfx cannot be used together")
+    if spatial_on and no_spatial:
+        fail("--metalfx-spatial and --no-metalfx-spatial cannot be used together")
+    if msync and no_msync:
+        fail("--msync and --no-msync cannot be used together")
+    if esync and no_esync:
+        fail("--esync and --no-esync cannot be used together")
+    if dxr and no_dxr:
+        fail("--dxr and --no-dxr cannot be used together")
+    if gpu_errors and no_gpu_errors:
+        fail("--gpu-errors and --no-gpu-errors cannot be used together")
+    if debug_metal and no_debug_metal:
+        fail("--debug-metal and --no-debug-metal cannot be used together")
+    if sum(bool(x) for x in (cache_dir, no_cache, clear_cache_dir)) > 1:
+        fail("--cache-dir, --no-cache, and --clear-cache-dir are mutually exclusive")
+    if log_dir and clear_log_dir:
+        fail("--log-dir and --clear-log-dir cannot be used together")
+
+    if hud:
+        env_set["MTL_HUD_ENABLED"] = "1"
+    elif no_hud:
+        env_del.add("MTL_HUD_ENABLED")
+
+    if extended_hud:
+        env_del.add("MULLION_HUD_EXTENDED")
+    elif no_extended_hud:
+        env_set["MULLION_HUD_EXTENDED"] = "0"
+
+    if metalfx:
+        env_set["MULLION_ENABLE_NVEXT"] = "1"
+        env_set["D3DM_ENABLE_METALFX"] = "1"
+    elif no_metalfx:
+        env_set["MULLION_ENABLE_NVEXT"] = "0"
+        env_set["D3DM_ENABLE_METALFX"] = "0"
+
+    if spatial_on:
+        env_set["MULLION_METALFX_SPATIAL_SWAPCHAIN"] = "1"
+        if spatial_factor is not None:
+            env_set["MULLION_CONFIG"] = (
+                f"d3d12.metalSpatialUpscaleFactor = {spatial_factor};"
+                f"d3d11.metalSpatialUpscaleFactor = {spatial_factor}"
+            )
+    elif no_spatial:
+        env_del.add("MULLION_METALFX_SPATIAL_SWAPCHAIN")
+        env_del.add("MULLION_CONFIG")
+
+    if msync:
+        env_set["WINEMSYNC"] = "1"
+    elif no_msync:
+        env_del.add("WINEMSYNC")
+
+    if esync:
+        env_set["WINEESYNC"] = "1"
+    elif no_esync:
+        env_del.add("WINEESYNC")
+
+    if no_cache:
+        env_set["MULLION_SHADER_CACHE"] = "0"
+        env_del.add("MULLION_SHADER_CACHE_PATH")
+    elif clear_cache_dir:
+        env_del.add("MULLION_SHADER_CACHE")
+        env_del.add("MULLION_SHADER_CACHE_PATH")
+    elif cache_dir:
+        cpath = Path(cache_dir).expanduser().resolve()
+        cpath.mkdir(parents=True, exist_ok=True)
+        env_set["MULLION_SHADER_CACHE_PATH"] = str(cpath)
+        env_del.add("MULLION_SHADER_CACHE")
+
+    if cache_limit_mb is not None:
+        env_set["MULLION_METAL_CACHE_LIMIT"] = str(cache_limit_mb)
+
+    if no_dxr:
+        env_set["MULLION_D3D12_RAYTRACING"] = "0"
+        env_set["D3DM_SUPPORT_DXR"] = "0"
+    elif dxr:
+        env_del.add("MULLION_D3D12_RAYTRACING")
+        env_del.add("D3DM_SUPPORT_DXR")
+
+    if gpu_errors:
+        env_set["MULLION_D3D12_GPU_ERRORS"] = "1"
+    elif no_gpu_errors:
+        env_del.add("MULLION_D3D12_GPU_ERRORS")
+
+    if debug_metal:
+        env_set["MTL_DEBUG_LAYER"] = "1"
+    elif no_debug_metal:
+        env_del.add("MTL_DEBUG_LAYER")
+
+    if log_dir:
+        lpath = Path(log_dir).expanduser().resolve()
+        lpath.mkdir(parents=True, exist_ok=True)
+        env_set["MULLION_LOG_PATH"] = str(lpath)
+    elif clear_log_dir:
+        env_del.add("MULLION_LOG_PATH")
+
+    if config_file:
+        env_set["MULLION_CONFIG_FILE"] = str(Path(config_file).expanduser().resolve())
+
+    if profile:
+        env_set["MULLION_DIAG"] = "profile"
+
+    return env_set, env_del
+
+
+def extract_bottle_options(env: dict[str, str]) -> dict[str, Any]:
+    factor = 2.0
+    m = re.search(r"metalSpatialUpscaleFactor\s*=\s*([0-9]+(?:\.[0-9]+)?)", env.get("MULLION_CONFIG", ""))
+    if m:
+        try:
+            factor = float(m.group(1))
+        except ValueError:
+            factor = 2.0
+    return {
+        "hud": env.get("MTL_HUD_ENABLED") == "1",
+        "extended_hud": env.get("MULLION_HUD_EXTENDED", "1") != "0",
+        "metalfx": env.get("MULLION_ENABLE_NVEXT") == "1" or env.get("D3DM_ENABLE_METALFX") == "1",
+        "metalfx_spatial": env.get("MULLION_METALFX_SPATIAL_SWAPCHAIN") == "1",
+        "metalfx_spatial_factor": factor,
+        "msync": env.get("WINEMSYNC") == "1",
+        "esync": env.get("WINEESYNC") == "1",
+        "dxr_enabled": not (
+            env.get("MULLION_D3D12_RAYTRACING") == "0" or env.get("D3DM_SUPPORT_DXR") == "0"
+        ),
+        "gpu_errors": env.get("MULLION_D3D12_GPU_ERRORS") == "1",
+        "debug_metal": env.get("MTL_DEBUG_LAYER") == "1",
+        "cache_dir": env.get("MULLION_SHADER_CACHE_PATH", ""),
+        "log_dir": env.get("MULLION_LOG_PATH", ""),
+    }
+
+
+def inspect_bottle_status(bottle: Path) -> dict[str, Any]:
+    conf = bottle / "cxbottle.conf"
+    env = read_cxbottle_env(conf)
+    cx_root = env.get("CX_ROOT", "")
+    backend = env.get("CX_GRAPHICS_BACKEND", "")
+    backup_exists = (bottle / CX_BACKUP_NAME).is_file()
+    manifest_data: dict[str, Any] | None = None
+    checksum_ok: bool | None = None
+    mismatches: list[str] = []
+
+    if cx_root:
+        manifest_path = Path(cx_root) / OVERLAY_MANIFEST_NAME
+        if manifest_path.is_file():
+            try:
+                manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+                checksum_ok = True
+                recorded = manifest_data.get("checksums", {})
+                for sub in ("lib/vkd3d-proton", "lib/dxmt"):
+                    for name in WINDOWS_DLLS:
+                        p = Path(cx_root) / sub / "x86_64-windows" / name
+                        exp = recorded.get(f"x86_64-windows/{name}")
+                        if not p.is_file() or (exp and sha256_file(p) != exp):
+                            checksum_ok = False
+                            mismatches.append(f"{sub}/x86_64-windows/{name}")
+                    for name in UNIX_LIBS:
+                        p = Path(cx_root) / sub / "x86_64-unix" / name
+                        exp = recorded.get(f"x86_64-unix/{name}")
+                        if not p.is_file() or (exp and sha256_file(p) != exp):
+                            checksum_ok = False
+                            mismatches.append(f"{sub}/x86_64-unix/{name}")
+            except Exception as exc:
+                checksum_ok = False
+                mismatches.append(f"manifest read error: {exc}")
+
+    overrides = read_user_reg_dll_overrides(bottle)
+    user_reg_active = all(
+        "native" in overrides.get(d, "").lower()
+        for d in ("msvcp140", "msvcp140_2", "vcruntime140", "vcruntime140_1")
+    )
+    native_vcruntime = user_reg_active
+    user_reg_path = bottle / "user.reg"
+    if manifest_data and isinstance(manifest_data.get("native_vcruntime"), bool):
+        updated_at = manifest_data.get("native_vcruntime_updated_at")
+        if isinstance(updated_at, (int, float)):
+            reg_mtime = user_reg_path.stat().st_mtime if user_reg_path.is_file() else 0.0
+            if reg_mtime < updated_at:
+                native_vcruntime = bool(manifest_data["native_vcruntime"])
+
+    options = extract_bottle_options(env)
+    options["native_vcruntime"] = native_vcruntime
+
+    installed = bool(manifest_data is not None and backend == "dxvk")
+    return {
+        "bottle": bottle.name,
+        "bottle_path": str(bottle),
+        "installed": installed,
+        "cx_root": cx_root or None,
+        "cx_graphics_backend": backend or None,
+        "backup_present": backup_exists,
+        "checksum_ok": checksum_ok,
+        "mismatches": mismatches,
+        "manifest": manifest_data,
+        "native_vcruntime_dlls_present": detect_native_vcruntime_dlls(bottle),
+        "options": options,
+        "env": env,
+    }
+
+
+def scan_cache_summary(cache_root: Path | None = None, exe_filter: str | None = None) -> dict[str, Any]:
+    root = (cache_root or default_cache_root()).expanduser().resolve()
+    entries: list[dict[str, Any]] = []
+
+    def _inspect_dir(name: str, d: Path) -> dict[str, Any]:
+        db_files: list[dict[str, Any]] = []
+        metallibs: list[dict[str, Any]] = []
+        stale_files: list[dict[str, Any]] = []
+        gpuarchiver_dirs: list[str] = []
+        metal_dir_bytes = 0
+        total_bytes = 0
+
+        if d.is_dir():
+            for p in sorted(d.iterdir()):
+                if p.name == "com.apple.metal" and p.is_dir():
+                    for sub in p.rglob("*"):
+                        if sub.is_dir() and sub.name.startswith("gpuarchiver-"):
+                            gpuarchiver_dirs.append(str(sub))
+                        elif sub.is_file() and not sub.is_symlink():
+                            metal_dir_bytes += sub.stat().st_size
+                    total_bytes += metal_dir_bytes
+                elif p.is_file():
+                    sz = p.stat().st_size
+                    total_bytes += sz
+                    if p.name.startswith(SHADER_CACHE_DB):
+                        db_files.append({"name": p.name, "size": sz})
+                    elif p.name.startswith(PIPELINE_ARCHIVE_PREFIX) and p.name.endswith(".metallib"):
+                        metallibs.append({"name": p.name, "size": sz})
+                    elif (
+                        (p.name.startswith("shaders_") and ".db" in p.name)
+                        or (p.name.startswith("pipelines_") and p.name.endswith(".metallib"))
+                    ):
+                        stale_files.append({"name": p.name, "size": sz})
+
+        return {
+            "name": name,
+            "path": str(d),
+            "db_files": db_files,
+            "metallibs": metallibs,
+            "stale_files": stale_files,
+            "gpuarchiver_dirs": gpuarchiver_dirs,
+            "com_apple_metal_bytes": metal_dir_bytes,
+            "total_bytes": total_bytes,
+        }
+
+    if root.is_dir():
+        has_flat_files = any(
+            (p.name.startswith("shaders_") or p.name.startswith("pipelines_"))
+            for p in root.iterdir()
+            if p.is_file()
+        )
+        if has_flat_files and not exe_filter:
+            entries.append(_inspect_dir(root.name, root))
+        elif exe_filter:
+            entries.append(_inspect_dir(exe_filter, root / exe_filter))
+        else:
+            for child in sorted(root.iterdir()):
+                if child.is_dir() and not child.name.startswith("."):
+                    entries.append(_inspect_dir(child.name, child))
+
+    return {
+        "cache_root": str(root),
+        "exists": root.is_dir(),
+        "airconv_version": AIRCONV_VERSION,
+        "entries": entries,
+        "total_bytes": sum(e["total_bytes"] for e in entries),
+    }
+
+
+def cmd_doctor(args: argparse.Namespace) -> int:
+    doctor_bin = discover_doctor_binary()
+    proc = subprocess.run([str(doctor_bin), "--json"], capture_output=True, text=True)
+    if proc.returncode not in (0, 2):
+        eprint(proc.stderr.strip() or f"gptk-x86-doctor exited {proc.returncode}")
+        return proc.returncode
+
+    try:
+        hw = json.loads(proc.stdout)
+    except json.JSONDecodeError as exc:
+        fail(f"invalid JSON from gptk-x86-doctor: {exc}")
+
+    rt_info: dict[str, Any] | None = None
+    rt_error: str | None = None
+    try:
+        rt_dir = discover_runtime_dir(args.runtime_dir)
+        rt_info = verify_runtime_binaries(rt_dir)
+    except SystemExit:
+        rt_error = "runtime binaries not found"
+
+    cx_app = find_crossover_app(args.crossover_app)
+    cx_info: dict[str, Any] = {"installed": cx_app is not None}
+    if cx_app is not None:
+        cx_info["path"] = str(cx_app)
+        cx_info["version"] = crossover_app_version(cx_app)
+
+    bottles_info: list[dict[str, Any]] = []
+    if user_bottles_dir().is_dir():
+        for p in sorted(user_bottles_dir().iterdir()):
+            if p.is_dir() and (p / "cxbottle.conf").is_file():
+                b = inspect_bottle_status(p)
+                bottles_info.append({
+                    "name": b["bottle"],
+                    "path": b["bottle_path"],
+                    "d3dmetal_x86_installed": b["installed"],
+                    "cx_graphics_backend": b["cx_graphics_backend"],
+                })
+
+    cache_summary = scan_cache_summary()
+
+    combined = {
+        "tool_version": TOOL_VERSION,
+        "airconv_version": AIRCONV_VERSION,
+        "hardware": hw,
+        "runtime": rt_info if rt_info is not None else {"ok": False, "error": rt_error},
+        "crossover": cx_info,
+        "bottles": bottles_info,
+        "shader_cache": {
+            "root": cache_summary["cache_root"],
+            "exe_count": len(cache_summary["entries"]),
+            "total_bytes": cache_summary["total_bytes"],
+        },
+    }
+
+    if args.json:
+        print(json.dumps(combined, indent=2, ensure_ascii=False))
+    else:
+        human_proc = subprocess.run([str(doctor_bin)], capture_output=False)
+        print("=== GPTK-x86 Runtime & Integration ===")
+        if rt_info is not None:
+            status = "OK (Mach-O x86_64 + PE32+ verified)" if rt_info["ok"] else "INCOMPLETE/INVALID"
+            print(f"Runtime Dir     : {rt_info['runtime_dir']} [{status}]")
+            if rt_info["missing"]:
+                print(f"  Missing       : {', '.join(rt_info['missing'])}")
+            if rt_info["bad_arch"]:
+                print(f"  Bad Arch      : {', '.join(rt_info['bad_arch'])}")
+        else:
+            print(f"Runtime Dir     : NOT FOUND ({rt_error})")
+
+        if cx_app is not None:
+            print(f"CrossOver App   : {cx_app} (v{cx_info['version']}, untouched)")
+        else:
+            print("CrossOver App   : Not detected")
+
+        if bottles_info:
+            print(f"User Bottles ({len(bottles_info)}):")
+            for b in bottles_info:
+                state = "D3DMetal-x86 active" if b["d3dmetal_x86_installed"] else f"stock ({b['cx_graphics_backend'] or 'unset'})"
+                print(f"  - {b['name']}: {state}")
+        print(
+            f"Shader Cache    : {cache_summary['cache_root']} "
+            f"({len(cache_summary['entries'])} targets, {format_bytes(cache_summary['total_bytes'])})"
+        )
+        _ = human_proc
+
+    if not hw.get("d3d12_ready", False):
+        return 2
+    if rt_info is not None and not rt_info.get("ok", False):
+        return 1
+    return 0
+
+
+def copy_runtime_tree(runtime_dir: Path, win_dest: Path, unix_dest: Path) -> dict[str, str]:
+    win_dest.mkdir(parents=True, exist_ok=True)
+    unix_dest.mkdir(parents=True, exist_ok=True)
+    checksums: dict[str, str] = {}
+    for name in WINDOWS_DLLS:
+        src = runtime_dir / "x86_64-windows" / name
+        dst = win_dest / name
+        shutil.copy2(src, dst)
+        checksums[f"x86_64-windows/{name}"] = sha256_file(dst)
+    for name in UNIX_LIBS:
+        src = runtime_dir / "x86_64-unix" / name
+        dst = unix_dest / name
+        shutil.copy2(src, dst)
+        checksums[f"x86_64-unix/{name}"] = sha256_file(dst)
+    return checksums
+
+
+def install_crossover(args: argparse.Namespace) -> int:
+    if args.native_vcruntime and args.no_native_vcruntime:
+        fail("--native-vcruntime and --no-native-vcruntime cannot be used together")
+
+    cx_app = find_crossover_app(args.crossover_app)
+    if cx_app is None:
+        fail("CrossOver.app not found; pass --crossover-app <path>")
+    cx_root = crossover_shared_root(cx_app)
+    bottle = resolve_bottle(args.crossover)
+    runtime_dir = discover_runtime_dir(args.runtime_dir)
+    rt_check = verify_runtime_binaries(runtime_dir)
+    if not rt_check["ok"]:
+        fail(f"invalid runtime at '{runtime_dir}': missing={rt_check['missing']} bad_arch={rt_check['bad_arch']}")
+
+    prev_status = inspect_bottle_status(bottle)
+    prev_overrides = read_user_reg_dll_overrides(bottle)
+    prev_manifest = prev_status.get("manifest") if isinstance(prev_status.get("manifest"), dict) else None
+    vc_manifest_fields: dict[str, Any] = {}
+    if prev_manifest and isinstance(prev_manifest.get("native_vcruntime"), bool):
+        vc_manifest_fields["native_vcruntime"] = prev_manifest["native_vcruntime"]
+        if isinstance(prev_manifest.get("native_vcruntime_updated_at"), (int, float)):
+            vc_manifest_fields["native_vcruntime_updated_at"] = prev_manifest["native_vcruntime_updated_at"]
+
+    if args.overlay_root:
+        overlay = Path(args.overlay_root).expanduser().resolve()
+    else:
+        overlay = (
+            Path.home()
+            / "Library"
+            / "Application Support"
+            / "GPTK-x86"
+            / "Bottles"
+            / safe_bottle_slug(bottle)
+            / "cxroot"
+        ).resolve()
+
+    assert_not_protected_app(overlay, extra_apps=(cx_app,))
+    assert_not_protected_app(bottle, extra_apps=(cx_app,))
+
+    if overlay.exists() or overlay.is_symlink():
+        safe_remove_tree(overlay, require_marker=OVERLAY_MANIFEST_NAME if overlay.is_dir() else None)
+    overlay.mkdir(parents=True, exist_ok=True)
+
+    # Top-level symlinks into CrossOver SharedSupport/CrossOver (read-only), except lib/.
+    for entry in cx_root.iterdir():
+        if entry.name == "lib":
+            continue
+        os.symlink(entry, overlay / entry.name)
+
+    overlay_lib = overlay / "lib"
+    overlay_lib.mkdir(parents=True, exist_ok=True)
+    for entry in (cx_root / "lib").iterdir():
+        if entry.name in ("dxvk", "vkd3d-proton", "dxmt"):
+            continue
+        os.symlink(entry, overlay_lib / entry.name)
+
+    # Place D3DMetal-x86 at lib/vkd3d-proton (#1 in cxcompatdb's CX_GRAPHICS_BACKEND=dxvk path order)
+    # and mirror to lib/dxmt/.
+    checksums = copy_runtime_tree(
+        runtime_dir,
+        overlay_lib / "vkd3d-proton" / "x86_64-windows",
+        overlay_lib / "vkd3d-proton" / "x86_64-unix",
+    )
+    copy_runtime_tree(
+        runtime_dir,
+        overlay_lib / "dxmt" / "x86_64-windows",
+        overlay_lib / "dxmt" / "x86_64-unix",
+    )
+
+    # Keep DXVK 32-bit DLLs + 64-bit d3d9.dll only so D3D10/D3D11/DXGI always come from D3DMetal-x86.
+    dxvk_dir = overlay_lib / "dxvk"
+    dxvk_dir.mkdir(parents=True, exist_ok=True)
+    src_i386 = cx_root / "lib" / "dxvk" / "i386-windows"
+    if src_i386.exists():
+        os.symlink(src_i386, dxvk_dir / "i386-windows")
+    dxvk_x64 = dxvk_dir / "x86_64-windows"
+    dxvk_x64.mkdir(parents=True, exist_ok=True)
+    src_d3d9 = cx_root / "lib" / "dxvk" / "x86_64-windows" / "d3d9.dll"
+    if src_d3d9.is_file():
+        os.symlink(src_d3d9, dxvk_x64 / "d3d9.dll")
+
+    manifest = {
+        "tool_version": TOOL_VERSION,
+        "airconv_version": AIRCONV_VERSION,
+        "installed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "bottle": str(bottle),
+        "crossover_app": str(cx_app),
+        "crossover_version": crossover_app_version(cx_app),
+        "runtime_dir": str(runtime_dir),
+        "backend_mode": "dxvk+vkd3d-proton-overlay",
+        "checksums": checksums,
+        **vc_manifest_fields,
+    }
+    manifest_file = overlay / OVERLAY_MANIFEST_NAME
+    manifest_file.write_text(
+        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+
+    conf = bottle / "cxbottle.conf"
+    backup = bottle / CX_BACKUP_NAME
+    if not backup.is_file():
+        shutil.copy2(conf, backup)
+
+    opt_set, opt_del = build_option_env(
+        hud=args.hud,
+        no_hud=args.no_hud,
+        extended_hud=args.extended_hud,
+        no_extended_hud=args.no_extended_hud,
+        metalfx=args.metalfx,
+        no_metalfx=args.no_metalfx,
+        spatial_on=args._spatial_on,
+        no_spatial=args.no_metalfx_spatial,
+        spatial_factor=args._spatial_factor,
+        msync=args.msync,
+        no_msync=args.no_msync,
+        esync=args.esync,
+        no_esync=args.no_esync,
+        cache_dir=args.cache_dir,
+        clear_cache_dir=args.clear_cache_dir,
+        dxr=args.dxr,
+        no_dxr=args.no_dxr,
+        gpu_errors=args.gpu_errors,
+        no_gpu_errors=args.no_gpu_errors,
+        debug_metal=args.debug_metal,
+        no_debug_metal=args.no_debug_metal,
+        log_dir=args.log_dir,
+        clear_log_dir=args.clear_log_dir,
+    )
+    env_updates = {
+        "CX_GRAPHICS_BACKEND": "dxvk",
+        "CX_ROOT": str(overlay),
+        **opt_set,
+    }
+    update_cxbottle_env(conf, env_updates, removals=opt_del)
+
+    vc_action_msg: str | None = None
+    user_reg_path = bottle / "user.reg"
+    user_reg_mtime = user_reg_path.stat().st_mtime if user_reg_path.is_file() else 0.0
+    has_manifest_bridge = bool(
+        prev_manifest
+        and isinstance(prev_manifest.get("native_vcruntime"), bool)
+        and isinstance(prev_manifest.get("native_vcruntime_updated_at"), (int, float))
+        and user_reg_mtime < prev_manifest["native_vcruntime_updated_at"]
+    )
+    if args.native_vcruntime:
+        if has_manifest_bridge:
+            need_enable = prev_manifest["native_vcruntime"] is False
+        else:
+            need_enable = not all(
+                "native" in prev_overrides.get(d, "").lower() for d in VCRUNTIME_OVERRIDE_DLLS
+            )
+        if need_enable:
+            apply_crossover_vcruntime_overrides(cx_root, bottle, True)
+            manifest["native_vcruntime"] = True
+            manifest["native_vcruntime_updated_at"] = time.time()
+            manifest_file.write_text(
+                json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+            )
+            vc_action_msg = f"native,builtin enabled ({len(VCRUNTIME_OVERRIDE_DLLS)} DLLs)"
+    elif args.no_native_vcruntime:
+        if has_manifest_bridge:
+            need_clear = prev_manifest["native_vcruntime"] is True
+        else:
+            need_clear = any(d in prev_overrides for d in VCRUNTIME_OVERRIDE_DLLS)
+        if need_clear:
+            apply_crossover_vcruntime_overrides(cx_root, bottle, False)
+            manifest["native_vcruntime"] = False
+            manifest["native_vcruntime_updated_at"] = time.time()
+            manifest_file.write_text(
+                json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+            )
+            vc_action_msg = "cleared"
+
+    print(f"Installed D3DMetal-x86 into CrossOver bottle '{bottle.name}'")
+    print(f"  Bottle      : {bottle}")
+    print(f"  CX_ROOT     : {overlay}")
+    print(f"  Backup      : {backup}")
+    print(f"  CrossOver   : {cx_app} (untouched)")
+    if vc_action_msg:
+        print(f"  VC++ Rules  : {vc_action_msg}")
+    return 0
+
+
+def _backup_and_install_dir(src_files: dict[str, Path], dst_dir: Path, backup_dir: Path) -> dict[str, Any]:
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    record: dict[str, Any] = {"existed": [], "added": [], "checksums": {}}
+    for name, src in src_files.items():
+        dst = dst_dir / name
+        bak = backup_dir / name
+        if dst.exists() or dst.is_symlink():
+            if not bak.exists() and not bak.is_symlink():
+                if dst.is_symlink():
+                    shutil.copy2(dst, bak, follow_symlinks=False)
+                else:
+                    shutil.copy2(dst, bak)
+            if name not in record["existed"]:
+                record["existed"].append(name)
+        else:
+            if name not in record["added"]:
+                record["added"].append(name)
+        if dst.is_symlink():
+            dst.unlink()
+        shutil.copy2(src, dst)
+        record["checksums"][name] = sha256_file(dst)
+    return record
+
+
+def install_wine(args: argparse.Namespace) -> int:
+    if args.native_vcruntime or args.no_native_vcruntime:
+        fail("--native-vcruntime/--no-native-vcruntime are only supported with --crossover bottles")
+    wine_root = Path(args.wine).expanduser().resolve()
+    assert_not_protected_app(wine_root)
+    if not (wine_root / "lib" / "wine").is_dir():
+        fail(f"'{wine_root}' does not contain lib/wine")
+
+    runtime_dir = discover_runtime_dir(args.runtime_dir)
+    rt_check = verify_runtime_binaries(runtime_dir)
+    if not rt_check["ok"]:
+        fail(f"invalid runtime at '{runtime_dir}': missing={rt_check['missing']} bad_arch={rt_check['bad_arch']}")
+
+    backup_root = wine_root / WINE_BACKUP_DIR_NAME
+    if (backup_root / "manifest.json").is_file():
+        old_manifest = json.loads((backup_root / "manifest.json").read_text(encoding="utf-8"))
+        existed_win = set(old_manifest.get("wine_win", {}).get("existed", []))
+        existed_unix = set(old_manifest.get("wine_unix", {}).get("existed", []))
+    else:
+        existed_win = set()
+        existed_unix = set()
+
+    win_src = {n: runtime_dir / "x86_64-windows" / n for n in WINDOWS_DLLS}
+    unix_src = {n: runtime_dir / "x86_64-unix" / n for n in UNIX_LIBS}
+
+    win_rec = _backup_and_install_dir(win_src, wine_root / "lib" / "wine" / "x86_64-windows", backup_root / "x86_64-windows")
+    unix_rec = _backup_and_install_dir(unix_src, wine_root / "lib" / "wine" / "x86_64-unix", backup_root / "x86_64-unix")
+    if existed_win or existed_unix:
+        # Preserve original existed/added classification across repeated installs.
+        win_rec["existed"] = sorted(existed_win)
+        win_rec["added"] = sorted(set(WINDOWS_DLLS) - existed_win)
+        unix_rec["existed"] = sorted(existed_unix)
+        unix_rec["added"] = sorted(set(UNIX_LIBS) - existed_unix)
+
+    prefixes_meta: dict[str, Any] = {}
+    for p_arg in args.prefix or []:
+        prefix = Path(p_arg).expanduser().resolve()
+        assert_not_protected_app(prefix)
+        sys32 = prefix / "drive_c" / "windows" / "system32"
+        if not sys32.is_dir():
+            fail(f"prefix '{prefix}' does not have drive_c/windows/system32")
+        p_backup = prefix / WINE_BACKUP_DIR_NAME
+        if (p_backup / "manifest.json").is_file():
+            prev_p = json.loads((p_backup / "manifest.json").read_text(encoding="utf-8"))
+            p_existed = set(prev_p.get("existed", []))
+        else:
+            p_existed = set()
+        p_rec = _backup_and_install_dir(win_src, sys32, p_backup / "system32")
+        if p_existed:
+            p_rec["existed"] = sorted(p_existed)
+            p_rec["added"] = sorted(set(WINDOWS_DLLS) - p_existed)
+        (p_backup / "manifest.json").write_text(json.dumps(p_rec, indent=2) + "\n", encoding="utf-8")
+        prefixes_meta[str(prefix)] = p_rec
+
+    manifest = {
+        "tool_version": TOOL_VERSION,
+        "airconv_version": AIRCONV_VERSION,
+        "installed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "wine_root": str(wine_root),
+        "runtime_dir": str(runtime_dir),
+        "wine_win": win_rec,
+        "wine_unix": unix_rec,
+        "prefixes": list(prefixes_meta.keys()),
+    }
+    backup_root.mkdir(parents=True, exist_ok=True)
+    (backup_root / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    print(f"Installed D3DMetal-x86 into Wine root '{wine_root}'")
+    for p in prefixes_meta:
+        print(f"  Updated system32 in prefix: {p}")
+    return 0
+
+
+def cmd_install(args: argparse.Namespace) -> int:
+    if bool(args.crossover) == bool(args.wine):
+        fail("specify exactly one of --crossover <bottle> or --wine <wine-root>")
+    if args.crossover:
+        return install_crossover(args)
+    return install_wine(args)
+
+
+def _restore_dir(rec: dict[str, Any], dst_dir: Path, backup_dir: Path) -> None:
+    for name in rec.get("added", []):
+        p = dst_dir / name
+        if p.exists() or p.is_symlink():
+            p.unlink()
+    for name in rec.get("existed", []):
+        bak = backup_dir / name
+        dst = dst_dir / name
+        if bak.exists() or bak.is_symlink():
+            if dst.exists() or dst.is_symlink():
+                dst.unlink()
+            shutil.copy2(bak, dst, follow_symlinks=False)
+
+
+def uninstall_crossover(args: argparse.Namespace) -> int:
+    bottle = resolve_bottle(args.crossover)
+    assert_not_protected_app(bottle)
+    conf = bottle / "cxbottle.conf"
+    backup = bottle / CX_BACKUP_NAME
+    if not backup.is_file():
+        fail(f"backup file '{backup}' not found in '{bottle}'; refusing blind uninstall")
+
+    current_env = read_cxbottle_env(conf)
+    overlay_str = current_env.get("CX_ROOT", "")
+
+    shutil.copy2(backup, conf)
+    backup.unlink()
+
+    removed_overlay: str | None = None
+    if overlay_str:
+        overlay = Path(overlay_str)
+        if overlay.is_dir() and (overlay / OVERLAY_MANIFEST_NAME).is_file():
+            safe_remove_tree(overlay, require_marker=OVERLAY_MANIFEST_NAME)
+            removed_overlay = str(overlay)
+
+    print(f"Uninstalled D3DMetal-x86 from CrossOver bottle '{bottle.name}'")
+    print(f"  Restored    : {conf}")
+    if removed_overlay:
+        print(f"  Removed Root: {removed_overlay}")
+    return 0
+
+
+def uninstall_wine(args: argparse.Namespace) -> int:
+    wine_root = Path(args.wine).expanduser().resolve()
+    assert_not_protected_app(wine_root)
+    backup_root = wine_root / WINE_BACKUP_DIR_NAME
+    mpath = backup_root / "manifest.json"
+    if not mpath.is_file():
+        fail(f"no D3DMetal-x86 backup manifest found at '{mpath}'")
+
+    manifest = json.loads(mpath.read_text(encoding="utf-8"))
+    _restore_dir(manifest.get("wine_win", {}), wine_root / "lib" / "wine" / "x86_64-windows", backup_root / "x86_64-windows")
+    _restore_dir(manifest.get("wine_unix", {}), wine_root / "lib" / "wine" / "x86_64-unix", backup_root / "x86_64-unix")
+    safe_remove_tree(backup_root)
+
+    prefix_targets = list(args.prefix or []) or manifest.get("prefixes", [])
+    for p_arg in prefix_targets:
+        prefix = Path(p_arg).expanduser().resolve()
+        assert_not_protected_app(prefix)
+        p_bak = prefix / WINE_BACKUP_DIR_NAME
+        pm = p_bak / "manifest.json"
+        if pm.is_file():
+            prec = json.loads(pm.read_text(encoding="utf-8"))
+            _restore_dir(prec, prefix / "drive_c" / "windows" / "system32", p_bak / "system32")
+            safe_remove_tree(p_bak)
+            print(f"  Restored system32 in prefix: {prefix}")
+
+    print(f"Uninstalled D3DMetal-x86 from Wine root '{wine_root}'")
+    return 0
+
+
+def cmd_uninstall(args: argparse.Namespace) -> int:
+    if bool(args.crossover) == bool(args.wine):
+        fail("specify exactly one of --crossover <bottle> or --wine <wine-root>")
+    if args.crossover:
+        return uninstall_crossover(args)
+    return uninstall_wine(args)
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    if bool(args.crossover) == bool(args.wine):
+        fail("specify exactly one of --crossover <bottle> or --wine <wine-root>")
+    if args.crossover:
+        bottle = resolve_bottle(args.crossover)
+        st = inspect_bottle_status(bottle)
+        if args.json:
+            print(json.dumps(st, indent=2, ensure_ascii=False))
+        else:
+            print(f"Bottle              : {st['bottle']} ({st['bottle_path']})")
+            print(f"Installed           : {'YES' if st['installed'] else 'NO'}")
+            print(f"CX_GRAPHICS_BACKEND : {st['cx_graphics_backend'] or '<unset>'}")
+            print(f"CX_ROOT             : {st['cx_root'] or '<unset>'}")
+            print(f"Backup Present      : {'YES' if st['backup_present'] else 'NO'}")
+            if st["checksum_ok"] is not None:
+                print(f"Binary Checksums    : {'OK' if st['checksum_ok'] else 'MISMATCH: ' + ', '.join(st['mismatches'])}")
+            if st["manifest"]:
+                print(f"Installed At        : {st['manifest'].get('installed_at')}")
+                print(f"Runtime Source      : {st['manifest'].get('runtime_dir')}")
+        return 0 if (not st["installed"] or st["checksum_ok"]) else 1
+
+    wine_root = Path(args.wine).expanduser().resolve()
+    mpath = wine_root / WINE_BACKUP_DIR_NAME / "manifest.json"
+    installed = mpath.is_file()
+    manifest = json.loads(mpath.read_text(encoding="utf-8")) if installed else None
+    checksum_ok: bool | None = None
+    mismatches: list[str] = []
+    if manifest:
+        checksum_ok = True
+        for name, exp in manifest.get("wine_win", {}).get("checksums", {}).items():
+            p = wine_root / "lib" / "wine" / "x86_64-windows" / name
+            if not p.is_file() or sha256_file(p) != exp:
+                checksum_ok = False
+                mismatches.append(f"x86_64-windows/{name}")
+        for name, exp in manifest.get("wine_unix", {}).get("checksums", {}).items():
+            p = wine_root / "lib" / "wine" / "x86_64-unix" / name
+            if not p.is_file() or sha256_file(p) != exp:
+                checksum_ok = False
+                mismatches.append(f"x86_64-unix/{name}")
+    info = {
+        "wine_root": str(wine_root),
+        "installed": installed,
+        "checksum_ok": checksum_ok,
+        "mismatches": mismatches,
+        "manifest": manifest,
+    }
+    if args.json:
+        print(json.dumps(info, indent=2, ensure_ascii=False))
+    else:
+        print(f"Wine Root        : {wine_root}")
+        print(f"Installed        : {'YES' if installed else 'NO'}")
+        if checksum_ok is not None:
+            print(f"Binary Checksums : {'OK' if checksum_ok else 'MISMATCH: ' + ', '.join(mismatches)}")
+        if manifest:
+            print(f"Prefixes Tracked : {', '.join(manifest.get('prefixes', [])) or '<none>'}")
+    return 0 if (not installed or checksum_ok) else 1
+
+
+def _translate_apple_gptk_env(env: dict[str, str]) -> None:
+    if "D3DM_ENABLE_METALFX" in env and "MULLION_ENABLE_NVEXT" not in env:
+        val = env["D3DM_ENABLE_METALFX"]
+        if val in ("0", "1"):
+            env["MULLION_ENABLE_NVEXT"] = val
+    if "D3DM_SUPPORT_DXR" in env and "MULLION_D3D12_RAYTRACING" not in env:
+        if env["D3DM_SUPPORT_DXR"] == "0":
+            env["MULLION_D3D12_RAYTRACING"] = "0"
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    if bool(args.crossover) == bool(args.wine):
+        fail("specify exactly one of --crossover <bottle> or --wine <wine-root> --prefix <dir>")
+
+    exe_and_args = list(args.program)
+    if exe_and_args and exe_and_args[0] == "--":
+        exe_and_args = exe_and_args[1:]
+    if not exe_and_args:
+        fail("missing Windows program executable to run")
+
+    env = dict(os.environ)
+    _translate_apple_gptk_env(env)
+
+    opt_set, opt_del = build_option_env(
+        hud=args.hud,
+        no_hud=args.no_hud,
+        extended_hud=args.extended_hud,
+        no_extended_hud=args.no_extended_hud,
+        metalfx=args.metalfx,
+        no_metalfx=args.no_metalfx,
+        spatial_on=args._spatial_on,
+        no_spatial=args.no_metalfx_spatial,
+        spatial_factor=args._spatial_factor,
+        msync=args.msync,
+        no_msync=args.no_msync,
+        esync=args.esync,
+        no_esync=args.no_esync,
+        cache_dir=args.cache_dir,
+        clear_cache_dir=args.clear_cache_dir,
+        no_cache=args.no_cache,
+        cache_limit_mb=args.cache_limit_mb,
+        dxr=args.dxr,
+        no_dxr=args.no_dxr,
+        gpu_errors=args.gpu_errors,
+        no_gpu_errors=args.no_gpu_errors,
+        debug_metal=args.debug_metal,
+        no_debug_metal=args.no_debug_metal,
+        log_dir=args.log_dir,
+        clear_log_dir=args.clear_log_dir,
+        config_file=args.config,
+        profile=args.profile,
+    )
+    for k in opt_del:
+        env.pop(k, None)
+    env.update(opt_set)
+
+    if args.crossover:
+        cx_app = find_crossover_app(args.crossover_app)
+        if cx_app is None:
+            fail("CrossOver.app not found; pass --crossover-app <path>")
+        cx_root = crossover_shared_root(cx_app)
+        bottle = resolve_bottle(args.crossover)
+
+        if bottle.parent.resolve() != user_bottles_dir().resolve():
+            env["CX_BOTTLE_PATH"] = str(bottle.parent)
+        env["CX_BOTTLE"] = bottle.name
+
+        cmd = [str(cx_root / "bin" / "wine"), "--bottle", bottle.name]
+        if not args.gui:
+            cmd.append("--no-gui")
+
+        # CrossOver bin/wine's cxbottle.conf [EnvironmentVariables] overrides pre-existing %ENV,
+        # whereas --env overrides both. Pass explicit CLI env flags via --env so they always win.
+        cx_clear_values = {
+            "MTL_HUD_ENABLED": "0",
+            "MULLION_HUD_EXTENDED": "1",
+            "MULLION_METALFX_SPATIAL_SWAPCHAIN": "0",
+            "MULLION_CONFIG": "",
+            "WINEMSYNC": "0",
+            "WINEESYNC": "0",
+            "MULLION_D3D12_RAYTRACING": "",
+            "D3DM_SUPPORT_DXR": "",
+            "MULLION_D3D12_GPU_ERRORS": "0",
+            "MTL_DEBUG_LAYER": "0",
+            "MULLION_SHADER_CACHE": "1",
+            "MULLION_SHADER_CACHE_PATH": "",
+            "MULLION_LOG_PATH": "",
+        }
+        cx_env_overrides = dict(opt_set)
+        for k in opt_del:
+            if k in cx_clear_values and k not in cx_env_overrides:
+                cx_env_overrides[k] = cx_clear_values[k]
+        if cx_env_overrides:
+            env_string = " ".join(f"{k}={shlex.quote(v)}" for k, v in sorted(cx_env_overrides.items()))
+            cmd.extend(["--env", env_string])
+
+        cmd.extend(["--", *exe_and_args])
+    else:
+        if not args.prefix:
+            fail("--wine mode requires --prefix <wineprefix>")
+        wine_root = Path(args.wine).expanduser().resolve()
+        prefix = Path(args.prefix).expanduser().resolve()
+        env["WINEPREFIX"] = str(prefix)
+
+        runner: Path | None = None
+        for name in ("wineloader", "wine64", "wine"):
+            cand = wine_root / "bin" / name
+            if cand.is_file() and os.access(cand, os.X_OK):
+                runner = cand
+                break
+        if runner is None:
+            fail(f"no wineloader/wine64/wine executable found under '{wine_root / 'bin'}'")
+
+        wineserver = wine_root / "bin" / "wineserver"
+        if wineserver.is_file():
+            env["WINESERVER"] = str(wineserver)
+
+        if args.runtime_dir:
+            rt_dir = discover_runtime_dir(args.runtime_dir)
+            prev_dll = env.get("WINEDLLPATH", "")
+            env["WINEDLLPATH"] = f"{rt_dir}:{prev_dll}" if prev_dll else str(rt_dir)
+
+        cmd = [str(runner), *exe_and_args]
+
+    if args.dry_run:
+        shown = {k: env[k] for k in sorted(opt_set)}
+        if "WINEPREFIX" in env and not args.crossover:
+            shown["WINEPREFIX"] = env["WINEPREFIX"]
+        if "CX_BOTTLE_PATH" in env:
+            shown["CX_BOTTLE_PATH"] = env["CX_BOTTLE_PATH"]
+        print("Command :", " ".join(shlex.quote(c) for c in cmd))
+        print("Env     :", json.dumps(shown, indent=2, ensure_ascii=False))
+        return 0
+
+    try:
+        proc = subprocess.run(cmd, env=env, timeout=args.timeout)
+        return proc.returncode
+    except subprocess.TimeoutExpired:
+        fail(f"command timed out after {args.timeout}s", code=124)
+        raise AssertionError("unreachable")
+
+
+def _try_lock_cache_dir(d: Path) -> int | None:
+    lock_candidates = [d / "com.apple.metal" / "mullion.lock", d / "mullion.lock"]
+    for lp in lock_candidates:
+        if not lp.is_file():
+            continue
+        fd = os.open(lp, os.O_RDWR | os.O_CREAT, 0o666)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError as exc:
+            os.close(fd)
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+                return -1
+    return None
+
+
+def cmd_cache(args: argparse.Namespace) -> int:
+    sub = args.cache_cmd
+    cache_root = Path(args.cache_dir).expanduser().resolve() if args.cache_dir else None
+
+    if sub == "status":
+        summary = scan_cache_summary(cache_root=cache_root, exe_filter=getattr(args, "exe", None))
+        if args.json:
+            print(json.dumps(summary, indent=2, ensure_ascii=False))
+            return 0
+        print(f"Cache Root     : {summary['cache_root']} ({'exists' if summary['exists'] else 'absent'})")
+        print(f"AIRCONV Version: v{summary['airconv_version']}")
+        print(f"Total Size     : {format_bytes(summary['total_bytes'])} across {len(summary['entries'])} target(s)")
+        for ent in summary["entries"]:
+            db_n = len(ent["db_files"])
+            lib_n = len(ent["metallibs"])
+            stale_n = len(ent["stale_files"]) + len(ent["gpuarchiver_dirs"])
+            print(
+                f"  - {ent['name']}: {format_bytes(ent['total_bytes'])} "
+                f"(db={db_n}, archives={lib_n}, metal={format_bytes(ent['com_apple_metal_bytes'])}"
+                + (f", stale={stale_n}" if stale_n else "")
+                + ")"
+            )
+        return 0
+
+    if sub == "clean":
+        if not args.all and not args.stale_only and not args.exe:
+            fail("cache clean requires one of --exe <name>, --all, or --stale-only")
+        summary = scan_cache_summary(cache_root=cache_root, exe_filter=args.exe)
+        removed_bytes = 0
+        removed_count = 0
+        for ent in summary["entries"]:
+            d = Path(ent["path"])
+            if not d.is_dir():
+                continue
+            lock_fd = _try_lock_cache_dir(d)
+            if lock_fd == -1:
+                eprint(f"gptk-x86: warning: cache '{d}' is locked by a running process; skipping")
+                continue
+            try:
+                if args.stale_only:
+                    for item in ent["stale_files"]:
+                        p = d / item["name"]
+                        if p.is_file():
+                            removed_bytes += item["size"]
+                            p.unlink()
+                            removed_count += 1
+                    for gdir in ent["gpuarchiver_dirs"]:
+                        gp = Path(gdir)
+                        if gp.is_dir():
+                            shutil.rmtree(gp)
+                            removed_count += 1
+                else:
+                    for p in list(d.iterdir()):
+                        if p.name in ("mullion.lock",):
+                            continue
+                        if p.is_dir() and not p.is_symlink():
+                            for f in p.rglob("*"):
+                                if f.is_file():
+                                    removed_bytes += f.stat().st_size
+                            shutil.rmtree(p)
+                            removed_count += 1
+                        else:
+                            removed_bytes += p.stat().st_size if p.is_file() else 0
+                            p.unlink()
+                            removed_count += 1
+                    if cache_root is None and d != default_cache_root():
+                        try:
+                            d.rmdir()
+                        except OSError:
+                            pass
+            finally:
+                if lock_fd is not None and lock_fd >= 0:
+                    os.close(lock_fd)
+
+        print(f"Cleaned {removed_count} cache item(s), freed {format_bytes(removed_bytes)}")
+        return 0
+
+    if sub == "export":
+        if cache_root is not None:
+            src_dir = (cache_root / args.exe) if args.exe and not (cache_root / SHADER_CACHE_DB).is_file() else cache_root
+        elif args.exe:
+            src_dir = default_cache_root() / args.exe
+        else:
+            fail("cache export requires --exe <name> or --cache-dir <dir>")
+            raise AssertionError("unreachable")
+
+        if not src_dir.is_dir():
+            fail(f"source cache directory '{src_dir}' does not exist")
+
+        db_path = src_dir / SHADER_CACHE_DB
+        metallibs = sorted(p for p in src_dir.iterdir() if p.is_file() and p.name.startswith(PIPELINE_ARCHIVE_PREFIX) and p.name.endswith(".metallib"))
+        if not db_path.is_file() and not metallibs:
+            fail(f"no v{AIRCONV_VERSION} shader cache or binary archives found in '{src_dir}'")
+
+        out_path = Path(args.out).expanduser().resolve()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        exported: list[str] = []
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            stage = Path(tmpdir)
+            files_to_pack: list[Path] = []
+            if db_path.is_file():
+                # Snapshot SQLite consistently including any pending WAL frames.
+                dst_db = stage / SHADER_CACHE_DB
+                src_con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+                try:
+                    dst_con = sqlite3.connect(dst_db)
+                    try:
+                        src_con.backup(dst_con)
+                    finally:
+                        dst_con.close()
+                finally:
+                    src_con.close()
+                files_to_pack.append(dst_db)
+            for lib in metallibs:
+                dst_lib = stage / lib.name
+                shutil.copy2(lib, dst_lib)
+                files_to_pack.append(dst_lib)
+
+            with tarfile.open(out_path, "w:gz") as tf:
+                for item in files_to_pack:
+                    tf.add(item, arcname=item.name)
+                    exported.append(item.name)
+
+        print(f"Exported {len(exported)} cache file(s) from '{src_dir}' -> '{out_path}' ({format_bytes(out_path.stat().st_size)})")
+        for name in exported:
+            print(f"  - {name}")
+        return 0
+
+    if sub == "import":
+        if cache_root is not None:
+            dst_dir = (cache_root / args.exe) if args.exe else cache_root
+        elif args.exe:
+            dst_dir = default_cache_root() / args.exe
+        else:
+            fail("cache import requires --exe <name> or --cache-dir <dir>")
+            raise AssertionError("unreachable")
+
+        archive = Path(args.archive).expanduser().resolve()
+        if not archive.is_file():
+            fail(f"archive '{archive}' not found")
+
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        imported: list[str] = []
+        with tarfile.open(archive, "r:gz") as tf:
+            members = tf.getmembers()
+            for m in members:
+                if not m.isreg():
+                    fail(f"refusing non-regular tar member '{m.name}'")
+                p = Path(m.name)
+                if p.is_absolute() or ".." in p.parts or len(p.parts) != 1:
+                    fail(f"refusing unsafe tar path '{m.name}'")
+                if not (
+                    p.name.startswith("shaders_")
+                    or (p.name.startswith("pipelines_") and p.name.endswith(".metallib"))
+                ):
+                    fail(f"unexpected file in cache archive: '{m.name}'")
+            for m in members:
+                src_f = tf.extractfile(m)
+                if src_f is None:
+                    fail(f"failed to extract '{m.name}'")
+                target = dst_dir / m.name
+                with target.open("wb") as out_f:
+                    shutil.copyfileobj(src_f, out_f)
+                imported.append(m.name)
+
+        print(f"Imported {len(imported)} cache file(s) into '{dst_dir}'")
+        for name in imported:
+            print(f"  - {name}")
+        return 0
+
+    fail(f"unknown cache subcommand '{sub}'")
+    return 1
+
+
+def cmd_bottles(args: argparse.Namespace) -> int:
+    cx_app = find_crossover_app(args.crossover_app)
+    cx_info: dict[str, Any] = {"installed": cx_app is not None}
+    if cx_app is not None:
+        cx_info["path"] = str(cx_app)
+        cx_info["version"] = crossover_app_version(cx_app)
+
+    rt_info: dict[str, Any] = {"ok": False, "runtime_dir": None, "error": None}
+    try:
+        rt_dir = discover_runtime_dir(args.runtime_dir)
+        rt_info = {"ok": True, "runtime_dir": str(rt_dir), "error": None}
+    except SystemExit:
+        rt_info["error"] = "runtime binaries not found"
+
+    bottles_list: list[dict[str, Any]] = []
+    bdir = user_bottles_dir()
+    if bdir.is_dir():
+        for p in sorted(bdir.iterdir()):
+            if p.is_dir() and (p / "cxbottle.conf").is_file():
+                bottles_list.append(inspect_bottle_status(p))
+
+    payload = {
+        "tool_version": TOOL_VERSION,
+        "airconv_version": AIRCONV_VERSION,
+        "bottles_dir": str(bdir),
+        "crossover": cx_info,
+        "runtime": rt_info,
+        "bottles": bottles_list,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+
+    print(f"CrossOver App : {cx_app} (v{cx_info.get('version', 'unknown')})" if cx_app else "CrossOver App : Not found")
+    print(f"Runtime Dir   : {rt_info['runtime_dir'] or rt_info['error']}")
+    print(f"Bottles ({len(bottles_list)}):")
+    for b in bottles_list:
+        opts = b.get("options", {})
+        flags = [k for k in ("hud", "extended_hud", "metalfx", "metalfx_spatial", "msync", "esync", "dxr_enabled", "gpu_errors", "debug_metal", "native_vcruntime") if opts.get(k)]
+        status_str = "D3DMetal-x86" if b["installed"] else f"stock ({b['cx_graphics_backend'] or 'unset'})"
+        chk = "OK" if b["checksum_ok"] else ("FAIL" if b["checksum_ok"] is False else "-")
+        print(f"  - {b['bottle']}: {status_str} [chk={chk}] options=[{', '.join(flags)}]")
+    return 0
+
+
+def add_runtime_option_flags(p: argparse.ArgumentParser, include_run_only: bool = False) -> None:
+    p.add_argument("--hud", action="store_true", help="Enable Metal HUD (MTL_HUD_ENABLED=1)")
+    p.add_argument("--no-hud", action="store_true", help="Disable Metal HUD override")
+    p.add_argument("--extended-hud", action="store_true", help="Enable D3DMetal-x86 Extended HUD lines (default when HUD enabled)")
+    p.add_argument("--no-extended-hud", action="store_true", help="Disable Extended HUD lines (MULLION_HUD_EXTENDED=0)")
+    p.add_argument("--metalfx", action="store_true", help="Enable MetalFX / NVEXT (MULLION_ENABLE_NVEXT=1, D3DM_ENABLE_METALFX=1)")
+    p.add_argument("--no-metalfx", action="store_true", help="Disable MetalFX / NVEXT")
+    p.add_argument("--no-metalfx-spatial", action="store_true", help="Disable swapchain MetalFX spatial upscaling")
+    p.add_argument("--msync", action="store_true", help="Enable WINEMSYNC=1")
+    p.add_argument("--no-msync", action="store_true", help="Disable WINEMSYNC override")
+    p.add_argument("--esync", action="store_true", help="Enable WINEESYNC=1")
+    p.add_argument("--no-esync", action="store_true", help="Disable WINEESYNC override")
+    p.add_argument("--cache-dir", help="Custom absolute MULLION_SHADER_CACHE_PATH directory")
+    p.add_argument("--clear-cache-dir", action="store_true", help="Clear custom MULLION_SHADER_CACHE_PATH override")
+    p.add_argument("--dxr", action="store_true", help="Enable default D3D12 raytracing support")
+    p.add_argument("--no-dxr", action="store_true", help="Report no D3D12 raytracing (MULLION_D3D12_RAYTRACING=0, D3DM_SUPPORT_DXR=0)")
+    p.add_argument("--gpu-errors", action="store_true", help="Enable MULLION_D3D12_GPU_ERRORS=1 (AMD indirect-mesh workaround)")
+    p.add_argument("--no-gpu-errors", action="store_true", help="Disable MULLION_D3D12_GPU_ERRORS override")
+    p.add_argument("--debug-metal", action="store_true", help="Enable Metal API validation (MTL_DEBUG_LAYER=1)")
+    p.add_argument("--no-debug-metal", action="store_true", help="Disable Metal API validation override")
+    p.add_argument("--log-dir", help="Write Mullion DLL logs to MULLION_LOG_PATH=<dir>")
+    p.add_argument("--clear-log-dir", action="store_true", help="Clear custom MULLION_LOG_PATH override")
+    p.add_argument("--runtime-dir", help="Override D3DMetal-x86 runtime directory")
+    if include_run_only:
+        p.add_argument("--no-cache", action="store_true", help="Disable disk shader cache (MULLION_SHADER_CACHE=0)")
+        p.add_argument("--cache-limit-mb", type=int, help="Set MULLION_METAL_CACHE_LIMIT in MB")
+        p.add_argument("--config", help="Load explicit MULLION_CONFIG_FILE=<file>")
+        p.add_argument("--profile", action="store_true", help="Enable MULLION_DIAG=profile timing diagnostics")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="gptk-x86",
+        description="GPTK-x86 / D3DMetal-x86 management, diagnostics, cache, and launcher CLI",
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_doc = sub.add_parser("doctor", help="Inspect x86_64 macOS 26 Metal GPU, CrossOver, runtime, and cache readiness")
+    p_doc.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_doc.add_argument("--runtime-dir", help="Override D3DMetal-x86 runtime directory")
+    p_doc.add_argument("--crossover-app", help="Path to CrossOver.app")
+    p_doc.set_defaults(func=cmd_doctor)
+
+    p_bot = sub.add_parser("bottles", help="List CrossOver bottles and their D3DMetal-x86 patch / toggle state")
+    p_bot.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_bot.add_argument("--crossover-app", help="Path to CrossOver.app")
+    p_bot.add_argument("--runtime-dir", help="Override D3DMetal-x86 runtime directory")
+    p_bot.set_defaults(func=cmd_bottles)
+
+    p_inst = sub.add_parser("install", help="Install D3DMetal-x86 into a CrossOver bottle overlay or Wine prefix")
+    p_inst.add_argument("--crossover", help="CrossOver bottle name or bottle directory path")
+    p_inst.add_argument("--crossover-app", help="Path to CrossOver.app (read-only source)")
+    p_inst.add_argument("--overlay-root", help="Custom isolated CX_ROOT overlay directory")
+    p_inst.add_argument("--wine", help="Standard x86_64 Wine root directory (must contain lib/wine)")
+    p_inst.add_argument("--prefix", nargs="+", help="Wine prefix path(s) to update system32 DLLs in")
+    p_inst.add_argument("--native-vcruntime", action="store_true", help="Prefer native VC++ 2015-2022 DLLs via HKCU\\Software\\Wine\\DllOverrides (fixes UE5 VC++ redist check)")
+    p_inst.add_argument("--no-native-vcruntime", action="store_true", help="Remove VC++ 2015-2022 DllOverrides from HKCU\\Software\\Wine\\DllOverrides")
+    add_runtime_option_flags(p_inst, include_run_only=False)
+    p_inst.set_defaults(func=cmd_install)
+
+    p_uninst = sub.add_parser("uninstall", help="Restore original CrossOver bottle config or Wine binaries")
+    p_uninst.add_argument("--crossover", help="CrossOver bottle name or bottle directory path")
+    p_uninst.add_argument("--wine", help="Standard x86_64 Wine root directory")
+    p_uninst.add_argument("--prefix", nargs="+", help="Wine prefix path(s) to restore system32 DLLs in")
+    p_uninst.set_defaults(func=cmd_uninstall)
+
+    p_stat = sub.add_parser("status", help="Inspect D3DMetal-x86 installation state and verify binary checksums")
+    p_stat.add_argument("--crossover", help="CrossOver bottle name or bottle directory path")
+    p_stat.add_argument("--wine", help="Standard x86_64 Wine root directory")
+    p_stat.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_stat.set_defaults(func=cmd_status)
+
+    p_run = sub.add_parser("run", help="Launch a Windows executable under D3DMetal-x86")
+    p_run.add_argument("--crossover", help="CrossOver bottle name or bottle directory path")
+    p_run.add_argument("--crossover-app", help="Path to CrossOver.app")
+    p_run.add_argument("--wine", help="Standard x86_64 Wine root directory")
+    p_run.add_argument("--prefix", help="Wine prefix path (required with --wine)")
+    p_run.add_argument("--gui", action="store_true", help="Allow CrossOver GUI error dialogs (default suppresses with --no-gui)")
+    p_run.add_argument("--no-gui", action="store_true", help="Pass --no-gui to CrossOver wine (default)")
+    p_run.add_argument("--timeout", type=float, help="Subprocess timeout in seconds")
+    p_run.add_argument("--dry-run", action="store_true", help="Print resolved command and environment without launching")
+    add_runtime_option_flags(p_run, include_run_only=True)
+    p_run.add_argument("program", nargs=argparse.REMAINDER, help="Windows executable and arguments")
+    p_run.set_defaults(func=cmd_run)
+
+    p_cache = sub.add_parser("cache", help="Inspect, clean, export, or import Mullion shader & MTLBinaryArchive caches")
+    c_sub = p_cache.add_subparsers(dest="cache_cmd", required=True)
+
+    c_stat = c_sub.add_parser("status", help="Show shader cache and binary archive sizes")
+    c_stat.add_argument("--cache-dir", help="Custom cache root or flat cache folder")
+    c_stat.add_argument("--exe", help="Filter by executable name (e.g. game.exe)")
+    c_stat.add_argument("--json", action="store_true", help="Emit JSON output")
+    c_stat.set_defaults(func=cmd_cache)
+
+    c_clean = c_sub.add_parser("clean", help="Clean shader caches and binary archives")
+    c_clean.add_argument("--cache-dir", help="Custom cache root or flat cache folder")
+    c_clean.add_argument("--exe", help="Clean cache for a specific executable name")
+    c_clean.add_argument("--all", action="store_true", help="Remove all cached files under cache root")
+    c_clean.add_argument("--stale-only", action="store_true", help="Remove only stale older AIRCONV caches and orphaned gpuarchiver dirs")
+    c_clean.set_defaults(func=cmd_cache)
+
+    c_exp = c_sub.add_parser("export", help=f"Export v{AIRCONV_VERSION} shader DB and MTLBinaryArchives to a tarball")
+    c_exp.add_argument("--cache-dir", help="Source flat cache dir or cache root")
+    c_exp.add_argument("--exe", help="Executable name under default cache root (or --cache-dir)")
+    c_exp.add_argument("--out", required=True, help="Output .tar.gz file path")
+    c_exp.set_defaults(func=cmd_cache)
+
+    c_imp = c_sub.add_parser("import", help="Import an exported shader cache tarball")
+    c_imp.add_argument("archive", help="Input .tar.gz file path")
+    c_imp.add_argument("--cache-dir", help="Destination flat cache dir or cache root")
+    c_imp.add_argument("--exe", help="Executable name under default cache root (or --cache-dir)")
+    c_imp.set_defaults(func=cmd_cache)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    cleaned_argv, spatial_on, spatial_factor = preprocess_spatial_flag(raw_argv)
+    parser = build_parser()
+    args = parser.parse_args(cleaned_argv)
+    args._spatial_on = spatial_on
+    args._spatial_factor = spatial_factor
+    if (spatial_on or getattr(args, "no_metalfx_spatial", False)) and args.command not in ("install", "run"):
+        fail("--metalfx-spatial and --no-metalfx-spatial are only valid with 'install' or 'run'")
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
