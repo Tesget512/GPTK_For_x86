@@ -2,7 +2,7 @@
 
 ## 目标与门槛
 
-在 Intel Mac / Radeon RX 6750 GRE 上，经隔离 Mullion 运行同一 Windows 游戏负载。固定 [Godot TPS Demo](https://github.com/godotengine/tps-demo/tree/a3e0b066514833b8b6fc2f056bbc3d10a35019f1) 和 [Godot 4.5.1-stable](https://github.com/godotengine/godot/releases/tag/4.5.1-stable) 官方 Windows x64（引擎提交 `f62fdbde15035c5576dad93e586201f4d41ef0cb`）。不更改运行时默认行为、正式 CrossOver、Steam、游戏逻辑或资产。HWND 构建是独立诊断，不代表官方二进制通过。
+在 Intel Mac / Radeon RX 6750 GRE 上，经隔离 Mullion 运行同一 Windows 游戏负载。固定 [Godot TPS Demo](https://github.com/godotengine/tps-demo/tree/a3e0b066514833b8b6fc2f056bbc3d10a35019f1) 和 [Godot 4.5.1-stable](https://github.com/godotengine/godot/releases/tag/4.5.1-stable) 官方 Windows x64（引擎提交 `f62fdbde15035c5576dad93e586201f4d41ef0cb`）。后续游戏验收只在 macOS 实机和 RX 6750 GRE 上进行，不使用虚拟机对照；下文 Windows 数据仅是此前的历史诊断。不更改运行时默认行为、正式 CrossOver、Steam、游戏逻辑或资产。HWND 构建是独立诊断，不代表官方二进制通过。
 
 可玩性通过需要实际 `d3d12 / forward_plus`，禁用 Vulkan 和 OpenGL 回退；通过原版 Play 路径进入关卡；原版角色和相机响应输入；运动前后至少两张有实际 3D 场景且不同的图像；以及独立的窗口呈现证据。视口读回、`frame_post_draw` 或 Mullion `PresentTrace` 都不能单独证明已显示：后者记录调用时序，不含 HRESULT。记录关键 PSO/GPU 错误、返回码、加载模块和截图，不将性能或跨平台像素一致性混入本门槛。
 
