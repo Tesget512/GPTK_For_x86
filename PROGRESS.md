@@ -12,7 +12,13 @@
 
 ## Log Entries
 
-### 2026-11-23 L1 Parallels 构建前置检查（来宾会话未建立）
+### 2026-11-23 L1 Parallels 通道与 Windows 构建工具链已确认
+
+- 从 `dd5fbdc` 新开 `test/dxil-l1-parallels-system-20261123`。工作区 [Parallels CLI skill](.agents/skills/parallels-cli/SKILL.md) 固定上游 `a1434b6`，独立提交 `18cd171`。
+- Windows 11 从 `stopped` 正常启动。Tools 从启动时 `possibly_installed` 转为 `installed` (`26.5.0-57613`)。无账号参数的 `prlctl exec 'Windows 11' cmd.exe /d /s /c 'whoami & echo ok'` 返回 `nt authority\system`、`ok`，退出 0。第二次截图确认已到桌面，未发送按键；`--current-user` 同一探测也返回桌面账号和 `ok`，退出 0。既有 `\\Mac\Home` 工作区共享可访问，未修改隔离、共享、安全策略或密码，也未再用显式账号密码。
+- `vswhere.exe` 找到 VS 2022 C++ Build Tools 下的 `MSBuild.exe` 和 `vcvars64.bat`；Windows 来宾为 AMD64，已安装 `10.0.26100.0` SDK 的 D3D12 头文件。SYSTEM PATH 无 `nuget.exe`，只用临时目录中的官方 NuGet `6.14.0` 和经配置代理取得的三个锁定版本包，不安装新组件。逐一按 Git 属性验证 DynamicIndexing 的 24 个源文件 blob，再经既有共享传入来宾 `C:\work\gptk-l1-jgZmKF`，来宾 SHA-256 与源文件一致。[探测与传输记录](build/dxil-mainline-20261123/parallels-system.jgZmKF/)。
+
+### 2026-11-23 L1 Parallels 构建前置检查（历史：来宾会话未建立）
 
 - 经用户授权，从根仓库 `ab178a1` 和隔离引擎 `3b023c5` 开 `test/dxil-l1-parallels-20261123`。Parallels `26.5.0 (57613)` 的 `prlctl start 'Windows 11'` 成功，`prlctl list -i 'Windows 11'` 显示 `State: running` 和 `GuestTools: state=possibly_installed version=26.5.0-57613`。只启动 Windows 11，未操作其他 VM。
 - 两次 `prlctl exec 'Windows 11' --current-user cmd.exe /d /c 'ver'` 均退出 255：`Unable to open new session in this virtual machine`。该错误同时提示检查来宾启动、Parallels Tools 和隔离设置，不能据此区分具体原因；`running` 也不证明 Windows 桌面已就绪。
