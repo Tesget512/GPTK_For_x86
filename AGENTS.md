@@ -31,9 +31,10 @@
 18. **RX 6750 GRE Pixel Helper Query Constraint**: On the verified `AMDRadeonX6000MTLDriver` / `GFX10_MtlDevice`, an independent 16x16 full-coverage probe observed `simd_is_helper_thread()` returning `true` for all 256 real pixels, while a single-coverage probe reported one active lane. DXIL pixel paths that use helper-lane tests to guard 64-bit atomic writes can therefore skip real-pixel writes on this device. The current workaround is `SM50_SHADER_FLAG_NO_HELPER_QUERY`, enabled only for the exact device name `AMD Radeon RX 6750 GRE` when Apple7 is unavailable; do not generalize this gate to other GPUs without a matching probe.
 
 ## Network & Proxy Policy
-- Direct GitHub connections may time out in this environment; Clash proxy is running on port `7890`.
-- For `git`, `curl`, `brew`, and download scripts accessing external hosts, export:
-  `HTTP_PROXY=http://127.0.0.1:7890 HTTPS_PROXY=http://127.0.0.1:7890 ALL_PROXY=http://127.0.0.1:7890`
+- If a direct connection to GitHub or another external dependency host fails or times out, **retry immediately through the configured Clash proxy on port `7890`**. Do not keep retrying direct or wait for another reminder. For a host already known to fail direct, use Clash on the first attempt.
+- On macOS, use `http://127.0.0.1:7890`. For `git`, `curl`, `brew`, and download scripts, set `http_proxy` and `https_proxy` (and use uppercase equivalents or the tool's proxy option where required) for the download command only. Do not change system-wide network settings.
+- In a Parallels guest, `127.0.0.1` is the guest itself. Use the existing, verified Mac host endpoint on port `7890` if it is reachable from the guest; do not change VM networking or expose the proxy to make it reachable.
+- If the proxy retry also fails, report the exact error and use a verified local cache or Git object store when available. Do not use the proxy to bypass access controls.
 
 ## Engineering & Workflow Rules
 - **Generality First**: Phantom Blade Zero (PBZ) is a regression benchmark, not a special-case target. Build an extensible GPTK-style Windows translation layer for D3D12 and other graphics and system APIs. Derive fixes from API contracts and independently reproducible tests. Never change translation semantics based on a game title, executable, Steam AppID, game asset, particular shader hash, or scene. A hardware-specific gate requires independent evidence of the driver constraint and must match the verified capability or affected hardware narrowly.
