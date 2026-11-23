@@ -197,3 +197,9 @@
 - **隔离与提交**：引擎从 M2A `affb732` 在 `build/m2b-varying-20261123/source` 建立 `feat/m2b-varying-layout`。`6b19814` 添加 `bad-semantic` 负例，`e1eec17` 在非 GS/HS/DS/MS 的 graphics PSO 路径校验用户签名。该检查区分大小写不敏感的语义名、索引、寄存器、类型和掩码；不重映射不兼容签名，不改系统值路径。
 - **对照与实机结果**：隔离 v126 对 `WIDE`→`MISMATCH` 两种格式均错误返回 `S_OK`（测试退出 1）。候选 `dxbc` SM5.1 和 `dxil` SM6.0 均记录 `incompatible VS output for PS input MISMATCH[0]`，在 `CreateGraphicsPipelineState` 返回 `0x80070057`，PSO 为空，未提交 draw。每种格式的 `narrow` 普通、索引邻接各 40/40，`kinds`、`pair`、`field-fit` 各 80/80，全部退出 0。
 - **复现与身份**：`gptk-x86 run --wine <candidate-wine> --prefix <candidate-prefix> --no-cache --timeout 30 -- <d3d12_varyings.exe> <dxbc|dxil> <用例>`，默认 PSO 设置。`build/m2b-varying-20261123/{control.*,candidate.*,runtime-sha256.txt}` 保留退出码、Wine/dyld 路径及模块指纹；候选 `d3d12core.dll` SHA-256 为 `03a215a9c9a915dd043462b749719f1666a1ffd58ba23035002536f2efb2e859`。未修改正式 CrossOver/Steam、旧缓存或部署。M2B 共享布局与 M2C 仍未验收。
+
+## 2026-11-23 M2B：标量接口投影（独立检查点）
+
+- **实现**：引擎从 `e1eec17` 建 `feat/m2b-scalar-projection`，提交 `7e3d66c`。根据普通 PS 已验证的声明掩码投影 VS 与无 GS 邻接的用户输出，保留系统值寄存器和原有 PS 字段、插值及路由。没有把 `AlwaysReads_Mask` 当作 may-read 集，也没有删除 VS 内部寄存器写入。编译键散列掩码值，不散列参数链指针。
+- **实机**：独立 `build/m2b-varying-20261123/scalar` runner 和前缀，以 `gptk-x86 run --no-cache --timeout 30` 在默认 PSO 配置运行。DXBC / DXIL 各五例退出 0：`narrow` 普通及索引邻接各 40/40；`kinds`、`pair`、`field-fit` 各 80/80；`bad-semantic` 返回 `0x80070057`、不绘制。安装模块逐个 `cmp`，日志确认加载隔离的 `winemetal.so`；`scalar/runtime-sha256.txt` 中 `d3d12core.dll` SHA-256 为 `da96809dbb5a607c54c54a53106c2f1692c5740b362c5d1a3a8a268fbea0b1fb`。
+- **剩余约束**：`MULLION_D3D12_DEFER_PIPELINES=0` 下 `field-over` 和 `component-fit` 在两种格式仍分别以 33/121 个字段超出 32 的限制，`CreateGraphicsPipelineState` 返回 `0x80004005`、不绘制，四次退出 1。单纯减少未消费输出不足以解决 PS 字段预算。向量打包、独立负例、Metal 验证层和 M2C 尚未验收。未修改 CrossOver、Steam 或现有发布。
