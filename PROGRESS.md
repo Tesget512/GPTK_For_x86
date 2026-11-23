@@ -12,6 +12,12 @@
 
 ## Log Entries
 
+### 2026-11-23 L1 官方样例构建交接（待 Windows x64 产物）
+
+- 从根仓库 `357160a`、隔离引擎 `3b023c5` 开 `test/dxil-l1-handoff-20261123`。经配置代理执行 `git fetch --no-tags origin main` 得 `11e77a859d7c0e11aac75bb798585a1db2e9a96d`；`git rev-list --left-right --count HEAD...FETCH_HEAD` 为 `11 / 0`，祖先检查通过，无需新合并或重建候选。
+- 本机既无 PATH 上的 MSBuild/NuGet，也未在项目 `toolchains/` 中找到 `MSBuild.exe` 或 `Microsoft.Cpp.targets`。静态核对微软固定提交 `68a2b1e` 的三个 `.vcxproj` 与 `packages.config`：七个 Shader Model 6.0 的 DXC 入口在 `Release|x64` 与此前预检的 `Debug|x64` 命令一致；原项目锁定的工具链版本和资产以 [L1 构建与验收说明](docs/L1_MICROSOFT_SAMPLES.md) 为准。
+- 下一步在获授权的 Windows 环境用原工程先生成 DynamicIndexing x64 PE、两份 `.cso` 和 `occcity.bin` 的同批产物，再带回隔离 Mullion 运行，核对加载模块和 GPU 回读。Windows 命令尚未执行，未获得 PE、画面或运行时错误。未改样例、引擎、正式 CrossOver、Steam 或旧缓存。
+
 ### 2026-11-23 L2 vkd3d-proton 描述符与 ExecuteIndirect 契约
 
 - 根仓库从 `ab6f301` 开 `test/dxil-l2-vkd3d-20261123`，同名隔离引擎分支回到未插桩的 `3b023c5`。固定 vkd3d-proton `cae8353ed7959c448ac976342052de1ec2b81715` 和其 gitlink Vulkan-Headers `ee2ec5fd83dafce291024683b50dc89219333076`。复用 Mullion `tests/conformance.py` 的 `vkd3d_suite` 和候选 Meson 的 LLVM-MinGW x64 编译器，仅构建 test PE `b8ebed46`，不构建或部署 vkd3d-proton DLL。首次枚举 PE 退出 0、包装脚本因 Windows CRLF 未匹配行尾；以原日志规范化后确认 597 个名称，未重编测试 PE。
