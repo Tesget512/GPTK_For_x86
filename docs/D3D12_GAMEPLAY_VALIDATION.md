@@ -41,4 +41,40 @@ TPS 下载 ZIP SHA-256 为 `b3cf52ce1fe510b3b4445c7d52f9680f4bc9acfce56add531276
 
 使用官方 Godot 源码，Windows x64 `template_debug`；通过 SCons build profile 从 Windows `supported` 列表移除 `dcomp`，保留 `d3d12`、`mono`、`xaudio2`。真实预处理核实目标代码保留 `CreateSwapChainForHwnd`，不含 `CreateSwapChainForComposition` 调用。先验证小型 3D 场景，再运行固定 TPS；相同运行时、独立 prefix、禁用磁盘 shader cache。只在必要时用现有 `MULLION_D3D12_DEFER_PIPELINES=0` 做一次同步编译对照，不改默认配置。
 
-构建证据见 [`hwnd-build`](../build/dxil-gameplay-20261124/hwnd-build)；此接口边界检查点不包含 HWND 版游戏通过结论。
+构建证据见 [`hwnd-build`](../build/dxil-gameplay-20261124/hwnd-build)。诊断 EXE 的 SHA-256 为 `8ceefa62442eb802a2f735d549f482127581bd7d454a314522fade22697fc96c`；使用 LLVM-MinGW 20251007 / Clang 21.1.3 构建，13,373 个上游源文件与官方源码包逐字节相同。此路径不是官方二进制修复。
+
+### macOS 真机结果
+
+| 隔离 HWND 轮次 | 实测结果 | Metal PSO XPC 失败 | 证据 |
+| --- | --- | --- | --- |
+| 640×360 小型场景，默认 PSO | 退出 `0`，有视口 PNG；241 次 DXGI Present 调用及 241 次队列事件。不是 TPS，也不证明窗口实际显示。 | compute 1、graphics 2 | [smoke](../build/dxil-gameplay-20261124/macos-smoke-default.f0ic87/evidence) |
+| 固定 TPS，默认 PSO | D3D12 Forward+，两种回退均关闭；原版 Play 回调进入关卡并找到角色，实际视口 1920×1080。无 resize 失败；另有 1 次 Godot 采样器描述符堆不足。到期前共记录 158 次 `frame_post_draw`、159 次 API/159 次队列 Present 事件；未到输入和 PNG 采集阶段。 | compute 3、graphics 192 | [默认 TPS](../build/dxil-gameplay-20261124/macos-tps-default.bgBBcQ/evidence) |
+| 固定 TPS，同步 PSO | `MULLION_D3D12_DEFER_PIPELINES=0`。D3D12 Forward+、回退关闭、Play 已调用；Godot 收到 PSO `0x80004005`，后续报 FSR2 后端错误及 Windows 访问异常，启动器退出 `5`，未记录关卡或 PNG。 | compute 2、graphics 12；25 份失败字节码转储 | [同步 TPS](../build/dxil-gameplay-20261124/macos-tps-sync.iKMxAt/evidence) |
+
+默认 TPS 日志的 `TPS_RESULT code=20` 是观察器发出的退出请求，不是已观测到的 PE 退出码；内层启动器还记录 205 秒超时。外层包装因运行中编辑脚本而以 `127` 退出，未产生 `exit.txt`。两轮的隔离 `wineserver -k/-w` 结果均为 `0`；随后未发现本轮游戏或探针残留。正式运行时、Steam 和 CrossOver 未改动；没有运行虚拟机。
+
+复现脚本 [`run-mac.sh`](../build/dxil-gameplay-20261124/run-mac.sh) 需要已构建的 HWND PE、已导入的 `tps-run`、隔离 Wine 与哈希清单。先 `bash -n`；在证据根目录复制一份脚本，运行期间不要编辑。参数 `smoke default`、`tps default` 或 `tps sync`，各轮串行运行。[观察器](../tools/gameplay/tps_observer.gd) 与游戏内脚本分开；它发出原版 Play 信号、使用已有输入动作，不替换关卡、角色、相机或材质。
+
+## 计算 PSO：脱离游戏与 Wine 的最小复现
+
+重复失败的 `e29378ce5129244fa3c3b5055e77c4ab5282843d` 是 `FsrUpscaleShaderRD:0`。同步轮转储包含 `DXIL` chunk；解压同轮 Godot shader cache 的 variant 0 后，27,564 字节与转储逐字节相同。取该 variant 的 224 字节序列化根签名，保留原缓存、输入、逐轮命令及 [SHA-256 清单](../build/dxil-gameplay-20261124/compute-replay.hz1qGH/verified-sha256.txt)。
+
+1. [D3D12 探针](../tools/probes/d3d12_compute_pso_probe.cpp) 不创建窗口、不发 dispatch。与游戏使用同一候选，在 `MULLION_D3D12_DEFER_PIPELINES=0`、`--no-cache` 下，两个样本的根签名均为 `S_OK`。同设备、交换执行顺序，合成 `cs_6_0` UAV 写入对照每次 PSO `S_OK` 且非空；TPS 输入每次 PSO `E_FAIL` 且为空，并带同一 XPC 错误。对照单独运行退出 `0`，两种顺序均为 `5`。早期对照的 DXC `-extractrootsignature` 输出零摘要，返回 `E_INVALIDARG`，不计为有效对照；有效对照由探针调用 `D3D12SerializeRootSignature` 生成。见 [命令与日志](../build/dxil-gameplay-20261124/compute-replay.hz1qGH/checked-v2)。
+2. 两个样本分别用全新绝对 `--cache-dir` 冷启动，`MTL_CAPTURE_ENABLED=1` 仅用于禁用 Mullion 的 Metal PSO archive；不触发 GPU capture。仍得 `0` / `5`。各自 `shaders_310.v130.db` 的 `cache_130` 表仅有一个 `MTLB` 值，另一个值是反射记录。该 `MTLB` 是 `CompileFunction` 成功加载库和函数后写入的转换产物，不是另用 CLI 或其他参数生成的文件。见 [命令、库与数据库](../build/dxil-gameplay-20261124/compute-replay.hz1qGH/capture-libraries)。
+3. [原生 Metal 探针](../tools/probes/metal_compute_pso_probe.m) 不运行 Wine、Godot 或 D3D12。macOS 26.7.2、RX 6750 GRE（本轮 registry ID `0x100000748`）上，两份库均能加载并取得 `cs_main`；`newComputePipelineStateWithDescriptor` 对照成功退出 `0`，TPS 样本以 `CompilerError Code=1 / XPC_ERROR_CONNECTION_INTERRUPTED` 退出 `4`。`supportIndirectCommandBuffers` 为 `1`、`0` 均得到相同判定。见 [原生矩阵](../build/dxil-gameplay-20261124/compute-replay.hz1qGH/native)。
+
+```bash
+O="$PWD/build/dxil-gameplay-20261124/compute-replay.hz1qGH"
+CC="$PWD/toolchains/llvm-mingw-20260908-ucrt-macos-universal/bin/x86_64-w64-mingw32-g++"
+"$CC" -std=c++17 -Wall -Wextra -Werror -O2 -static -municode \
+  tools/probes/d3d12_compute_pso_probe.cpp -o "$O/d3d12_compute_pso_probe.v2.exe" -ld3d12 -ldxgi
+/usr/bin/env PATH=/usr/bin:/bin:/usr/sbin:/sbin /usr/bin/xcrun -sdk macosx clang \
+  -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework Metal \
+  tools/probes/metal_compute_pso_probe.m -o "$O/metal_compute_pso_probe"
+# 每个原生调用 20 秒上限；依次运行 control/game，ICB 0/1。
+/usr/bin/python3 -c 'import subprocess, sys; sys.exit(subprocess.run(sys.argv[1:], timeout=20).returncode)' \
+  "$O/metal_compute_pso_probe" 'AMD Radeon RX 6750 GRE' \
+  "$O/capture-libraries/game.metallib" cs_main game 1
+```
+
+**结论**：已把一个游戏失败缩小到实际转换库的 Metal 计算 PSO 创建，排除了必须启动游戏、Wine、DXGI 或启用 ICB 才能触发的假设。仍不能仅据 XPC 中断区分无效/不兼容 AIR 与驱动编译器缺陷，也不能把这一案例外推到 192 次 graphics 失败。原版 TPS 的 Composition 缺口仍在，未取得有效的两帧、移动/相机验证或独立窗口呈现；未建立代表性性能结论。PBZ 准入不成立，本轮未启动。

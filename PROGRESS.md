@@ -12,6 +12,12 @@
 
 ## Log Entries
 
+### 2026-11-24 游戏验收：HWND 进入关卡，Metal 计算 PSO 原生复现
+
+- 隔离 HWND 构建在实机 RX 6750 GRE 上通过小场景视口读回；默认 TPS 经原版 Play 进入关卡，但未到移动、相机和图片采集，默认轮记录 3 个 compute、192 个 graphics XPC 失败。同步轮复现 `E_FAIL`，Godot 在入关前异常退出。HWND 是诊断，不是官方 PE 的 Composition 修复；Present 时序不是窗口证据。
+- 从同步轮按字节匹配 `FsrUpscaleShaderRD:0` 的 DXIL 和对应根签名。同步、无缓存的同设备 D3D12 探针中，正例 PSO 总是 `S_OK`，游戏输入总是 `E_FAIL`，不受顺序影响。接着独立冷缓存取得两份实际转换 `.metallib`，用 macOS 原生 API 在同卡成功加载库、查找 `cs_main`；只有游戏产物在 PSO 创建时报 XPC 中断，ICB 开关不改变结果。
+- [验收文档与复现](docs/D3D12_GAMEPLAY_VALIDATION.md)保存命令、返回码、哈希及原生矩阵。未确认 AIR/驱动深层根因，未建立 TPS 可玩性或代表性性能；PBZ 未启动，未操作虚拟机或正式 Steam/CrossOver。
+
 ### 2026-11-24 游戏验收：复现 DXGI Composition 缺口
 
 - 同一 x64 探针：Intel Mac RX 6750 GRE 候选运行时的 HWND 交换链、描述符和 buffer 0 通过，两个 Composition 变体均为 `E_NOTIMPL`；原生 Windows 11 DXGI（Parallels WDDM 与 WARP）两种创建接口均通过。探针不调用 `Present`。
