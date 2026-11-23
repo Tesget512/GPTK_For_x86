@@ -12,6 +12,13 @@
 
 ## Log Entries
 
+### 2026-11-23 P2 DXIL/AIR 导出与 Metal 抓帧对照
+
+- 在根仓库和隔离引擎开 `test/dxil-p2-diagnostics-20261123`，基线分别为 `6062eeb` 和 `3b023c5`。用系统 `PATH`、`xcrun -sdk macosx clang++` 对应的 Ninja 目标 `src/airconv/darwin/airconv` 构建原生 x86_64 转译工具。用 `airconv -metal-version=310 [-S|-A] -o <output> <input.dxbc>` 离线转换 `d3d12_sm66` 转储的像素 DXIL（SHA-256 `cae5cb6d…`），三次退出 0，得到 LLVM 文本、AIR bitcode 和 `.metallib`。LLVM 文本包含 `air.fragment` 和 `air.simd_is_helper_thread()`。这是 CLI 以默认管线参数离线生成的产物。[文本与指纹](build/dxil-mainline-20261123/air-diagnostics.KE5CWy/sm66-ps.ll) · [SHA-256](build/dxil-mainline-20261123/air-diagnostics.KE5CWy/sha256.txt)
+- `d3d12_capture.exe`（`63aa1a5e`）使用与 P2 相同的 Wine、prefix 和 45 秒超时，显式传入 `MTL_CAPTURE_ENABLED=1 MULLION_D3D12_PARALLEL_COMMANDS=1`。默认呈现及 `MULLION_CONFIG=dxgi.presentThroughGDI=True` 对照均跑完 4 帧。Metal 报告 trace 文档受支持，但 `startCaptureWithDescriptor` 返回 `Capturing Raytracing is not supported.`；两次均退出 1，未生成 frame-1 trace，两组 debug marker 尚待验收。[默认日志](build/dxil-mainline-20261123/runner.kqlFd6/logs/capture.capture.p2NXQs/run.log) · [GDI 日志](build/dxil-mainline-20261123/runner.kqlFd6/logs/capture.capture-gdi.wSNc9o/run.log)
+- [原生抓帧探针](tools/probes/metal_capture_probe.m)用 `xcrun -sdk macosx clang -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework Metal` 构建。macOS 26.7.2 x86_64 / RX 6750 GRE（`registryID=0x100000748`），`MTL_CAPTURE_ENABLED=1`，设备级与队列级各限 20 秒。各产出一份 `.gputrace`，并核对 256/256 字节的 blit 输出，均退出 0。[设备级日志](build/dxil-mainline-20261123/capture-native.6vncgo/device.log) · [队列级日志](build/dxil-mainline-20261123/capture-native.6vncgo/queue.log)
+- 当前证据将抓帧失败定位到 Wine/Mullion 负载启动 Metal capture 的阶段，具体触发条件待确认。基于默认和 GDI 两组失败冻结该路径。若恢复专项诊断，下一项独立实验是缩减到 Wine 中的单队列 blit，再与同一 Metal capture descriptor 的原生结果比对。
+
 ### 2026-11-23 P2 并发提交与队列 Signal
 
 - 复用引擎 `3b023c5`、相同隔离运行时和 45 秒超时。`ninja -C build/dxil-mainline-20261123/build -j 4 tests/d3d12/d3d12_submission.exe` 构建成功，测试 PE 指纹 `aac04466`。
