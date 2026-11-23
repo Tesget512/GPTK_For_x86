@@ -72,7 +72,7 @@ M2 止损收口：保留 `786cd97` 及其前序已验证提交；不合入未完
 
 | 梯队 | 负载与证据 |
 | --- | --- |
-| L1 标准样例 | 微软 DirectX-Graphics-Samples：DynamicIndexing、ExecuteIndirect、Multithreading，随后 MiniEngine。固定源提交、编译配置、着色器目标、资源和运行时指纹；有限时运行并核对输出。DynamicIndexing 原样是 SM 5.1，只验 API；DXIL 另用实测 SM 6 字节码和读回。 |
+| L1 标准样例 | 微软 DirectX-Graphics-Samples：DynamicIndexing、ExecuteIndirect、Multithreading，随后 MiniEngine。固定源提交、编译配置、着色器目标、资源和运行时指纹；有限时运行并核对输出。以固定版本的构建参数和字节码为准：`68a2b1e` 的 DynamicIndexing 用 DXC `vs_6_0` / `ps_6_0`；README 的 SM 5.1 描述不是此版本的编译目标。只编译着色器不算样例通过。 |
 | L2 契约对照 | 先复用 Mullion 已有 DXIL、Wave、SM 6.6 和 indirect 正例，再选 vkd3d-proton / DXMT 的高频契约覆盖；按真实加载模块、阶段返回码和读回判定，跳过不计为通过。 |
 | L3 轻量引擎 | 选合法可复现、无反作弊的 UE/Unity DX12 Demo，记录固定场景、画面和日志，覆盖 bindless、PSO 编译及帧缓冲切换。候选与可运行产物需先确认。 |
 | L4 商业应用 | PBZ 等只做端到端回归；失败尽量提取为独立标准 API 复现。未获对应授权，不改装或启动 Steam 瓶。 |

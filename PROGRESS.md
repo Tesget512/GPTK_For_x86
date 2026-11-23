@@ -12,6 +12,14 @@
 
 ## Log Entries
 
+### 2026-11-23：DXIL 上游同步与实机对照
+
+- **隔离合并**：引擎 `integrate/dxil-upstream-20261123` 提交 `3b023c5`，父项 `786cd97`、`11e77a8`。Meson/Ninja `debugoptimized` 构建通过；`meson test -C build/dxil-mainline-20261123/build --timeout-multiplier 0.5 --print-errorlogs host_format` 通过 1/1。
+- **启动**：旧批次用 POSIX 路径停在 Wine `ShellExecuteEx`，未加载测试 PE；换显式 `Z:` 路径成功。隔离 `HOME`、`TMPDIR`、Wine/prefix，`gptk-x86 run --wine <wine> --prefix <prefix> --no-cache --timeout 45 --log-dir <log> -- <Windows PE 路径> [dxil]`。
+- **回读**：`build/dxil-mainline-20261123/runner.kqlFd6/runtime-sha256.txt` 记录 core `f689f5e7`、Unix 模块 `ec25847d`、DXC `0689e2fe`。日志确认加载隔离模块；Wave (`logs/wave-winpath.XCtK1O`) 32 lanes 零失配，Indirect (`logs/indirect-winpath.eQ1icL`) 8 slots 零失配，MetalFX (`logs/metalfx-winpath.nM0yC7`，`--metalfx`) 零错误。MetalFX 不覆盖可选 NGX 或所有非常规输入。
+- **SM 6.6 未通过**：候选 `logs/sm66-winpath.XRNTne` 与 `786cd97` 对照 `sm66-baseline.GW02CM` 同一 PE、相同 DXIL 转储（`diff -qr` 无差异），均退出 1。32 lane 计算无失配；像素 `(1,1)` 的 helper mask 为 `0x1`，期望 `0xe`。并非此次合并新增；尚未从本次对照确认驱动或编译器根因。
+- **L1 前置**：官方样例固定 `68a2b1e97f71642924e74c7757ca21756ad221b5`，已检出 DynamicIndexing、ExecuteIndirect、Multithreading 和相应资产。三个 x64 工程用 DXC SM 6.0；依赖 Windows SDK、Visual C++ MSBuild targets、Agility `1.618.3`、DXC `1.8.2505.32`、PIX `1.0.240308001`。隔离环境未找到所需 C++ 工具链；未生成官方样例 PE 或验证画面。未改正式安装、Steam 或旧缓存。
+
 ### 2026-11-23：M2 止损收口与 DXIL 路线切换
 
 - **稳定基线**：引擎 `close/m2-verified` 固定于 `786cd97`，包含已验证的签名、投影、向量布局及邻接对齐提交。既有真实回读和验层证据见下文对应检查点；M2 止损收口不等于整体验收。
