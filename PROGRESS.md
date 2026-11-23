@@ -209,3 +209,16 @@
 - **隔离与设备**：引擎从 `7e3d66c` 建 `feat/m2b-packed-varyings`；原引擎工作树未动。macOS 26.7.2、x86_64，AMD Radeon RX 6750 GRE / `GFX10_MtlDevice`，验证层包装为 `MTLDebugDevice`，两次使用同一设备 `registryID=0x10000072b`。
 - **原生读回**：[向量探针](tools/probes/m2b_varying_vectors.m)以 `xcrun -sdk macosx clang -fobjc-arc -Wall -Wextra -framework Foundation -framework Metal` 构建，默认及 `MTL_DEBUG_LAYER=1` 分别在 20 秒上限内退出 0。普通顶点、mesh-only、object+mesh 三条原生管线各 **64/64**，覆盖 `float2/3/4`、`int3`、`uint2`，非等 `w` 的透视与非透视插值、flat 和位置。使用 private RT 与共享 blit 缓冲读取 RGBA。此结果只证明 Metal 原生向量传递，不替代引擎生成 AIR 的实测。
 - **原生界限**：[预算探针](tools/probes/m2b_varying_budget.m)同设备启用验证层运行。普通顶点和 mesh 都在 31 个标量加位置时链接成功，32 个标量加位置以 33 > 32 字段拒绝；30 个 `float4` 加位置时通过，31 个 `float4` 加位置以 128 > 124 分量拒绝。日志位于 `build/m2b-varying-20261123/vector/probe/{default,validation,budget}.log`。只对该设备建立门控，不外推到其他 Mac2 或独立 mesh 限制。
+
+## 2026-11-23 M2B：普通与索引邻接向量传递（独立检查点）
+
+- **实现**：隔离引擎分支 `feat/m2b-packed-varyings` 提交 `8c212a3`，AIR cache 版本 `130`。仅在实测 RX 6750 GRE 的普通 VS/PS 路径，将同一寄存器中同载体、同插值且直接访问的用户分量合并成向量，普通顶点与已有无 GS 索引邻接共用布局。显式求值、逐顶点访问、centroid/sample、系统值寄存器继续走标量；不改路由，也不扩展至真 GS、细分、裁剪或 fused mesh-only。着色器键散列掩码和向量分组的字节，不散列链表指针。
+- **实机**：`build/m2b-varying-20261123/vector/run-varying.sh <checked> <dxbc|dxil> <fixture> <uncached|validation|sync>`，每例新进程、超时 30 秒。`vector/checked/runtime-sha256.txt` 中 `d3d12core.dll` 为 `a80045c8c2879036344fd0aba5c713918090dcd54c7aaf80dc3b802fd251cf76`，`winemetal.so` 为 `f6350a01addbb9da553a47fb1d7406cf26892f3903026b9510195f95d1b86075`。候选模块复制后逐份 `cmp`；Wine 日志记录 `d3d12core.dll` 为 system32 builtin，dyld 记录隔离 `winemetal.so` 的实际路径。
+- **默认 PSO，无缓存**：DXBC SM5.1 / DXIL SM6.0 各通过七个正例，均退出 0。`narrow`、`packed` 各普通 40/40、索引邻接 40/40，`kinds`、`pair`、`field-fit`、`field-over`、`component-fit` 各 80/80。非等 clip `w` 的 `packed` 同时核对透视、非透视和 flat 有符号/无符号整数；DXIL 首个普通像素 RGBA 为 `(0.0126984, 0.0126984, 0.875, 0.5)`，与公式一致。两种 `bad-semantic` 均返回 `0x80070057`，PSO 为空且未提交 draw。
+- **预算诊断**：`MULLION_D3D12_DEFER_PIPELINES=0` 时，两种格式的 `field-centroid-over` 均由 Metal 以 33 > 32 字段拒绝，`component-over`/`many` 均以 128 > 124 分量拒绝，应用报告 `CreateGraphicsPipelineState` 返回 `0x80004005`、未提交 draw。`field-centroid-over` 只证明保留标量的路径超预算，不表示 Metal 不可能承载 centroid。相同六例在默认延迟编译模式返回 PSO 后才失败，均记录提交并回读 0/80；同步拒绝不能替代默认验收。
+- **验证层发现**：五个纯普通正例每种格式均通过。`narrow` 索引邻接在 `MTL_DEBUG_LAYER=1` 下以偏移 `65904` 不是 32 的倍数触发 `vsgs_main` 的 `draw_arguments` 断言，退出 16；独立 `vector/alignment-control.2WPtOX` 用 `7e3d66c` 标量运行时、两种前端复现同一偏移与断言。问题来自已有子块上传布局。默认拒绝和缓存检查仍未验收。未改原始工作树、正式安装、Steam 或旧缓存。
+
+## 2026-11-23 M2B：邻接参数对齐（独立检查点）
+
+- **实现**：引擎 `fix/m2b-geometry-argument-alignment` 提交 `786cd97`。以设备上传对齐对 index view 后单独绑定的 `draw_arguments` 子块取整；复制、绑定、predication 和记录使用同一偏移。未改着色器 ABI 或缓存版本。
+- **验证**：隔离 `vector/aligned` 候选，`d3d12core.dll` SHA-256 `9ded5c4fbcef258f545053cda58f7ac80c5e2d7343f54f11fcff9d991e6a4687`。`run-varying.sh <aligned> <dxbc|dxil> <narrow|packed> <uncached|validation>` 共八次，普通与索引邻接各 40/40，验证层不再报告该对齐断言。用相同 Wine/prefix 运行 `d3d12_draws.exe dxbc`，`--no-cache --debug-metal --timeout 30`，退出 0，`passed: 0 wrong values over 4 views and 6 draws`。首轮未选 DXBC，因未暂存 DXC 跳过，不计入通过；有效日志 `vector/aligned/draws.dxbc.validation.qsfihq/run.log` 记录了候选模块路径。
