@@ -17,7 +17,8 @@
 - 经用户授权，从根仓库 `ab178a1` 和隔离引擎 `3b023c5` 开 `test/dxil-l1-parallels-20261123`。Parallels `26.5.0 (57613)` 的 `prlctl start 'Windows 11'` 成功，`prlctl list -i 'Windows 11'` 显示 `State: running` 和 `GuestTools: state=possibly_installed version=26.5.0-57613`。只启动 Windows 11，未操作其他 VM。
 - 两次 `prlctl exec 'Windows 11' --current-user cmd.exe /d /c 'ver'` 均退出 255：`Unable to open new session in this virtual machine`。该错误同时提示检查来宾启动、Parallels Tools 和隔离设置，不能据此区分具体原因；`running` 也不证明 Windows 桌面已就绪。
 - 按用户要求通过 `prlctl stop 'Windows 11' --acpi` 正常关机，确认状态为 `stopped` 后再启动至 `running`，并打开 Parallels 控制台。重启后按最新指示以 `prlctl exec 'Windows 11' --current-user whoami.exe` 验证 Windows 主用户身份，仍退出 255，报同样的会话错误，无 Windows 命令执行结果。未使用访客或系统账号。
-- VM 保持运行；未改隔离/共享/账号设置，未核对 Windows 工具链、安装依赖或构建。待确认 Windows 主账号桌面和 Parallels Tools 就绪后，再用 `prlctl exec --current-user` 核对身份及 MSBuild/MSVC 和 Windows SDK，按 [L1 构建说明](docs/L1_MICROSOFT_SAMPLES.md) 构建 DynamicIndexing。引擎和部署均未改变。
+- 用户确认 Windows 主账号后，使用 `prlctl exec` 的显式账号认证方式验证 `whoami.exe`，退出 255：`Unable to authenticate the user`。与此前 `--current-user` 的会话错误区分记录；不能据此断言具体 Windows 策略或 Parallels Tools 状态。没有 Windows 命令执行结果，不再重试认证或变更登录策略。
+- VM 保持运行；未改隔离/共享/账号设置，未核对 Windows 工具链、安装依赖或构建。若继续使用现有主账号，可在 Windows 桌面终端按 [L1 构建说明](docs/L1_MICROSOFT_SAMPLES.md) 先检查工具链，再构建 DynamicIndexing。引擎和部署均未改变。
 
 ### 2026-11-23 L1 官方样例构建交接（待 Windows x64 产物）
 
