@@ -12,6 +12,11 @@
 
 ## Log Entries
 
+### 2026-11-24 L1 MiniEngine 原版构建与冒烟
+
+- 原版 `Release|Windows` 三项目构建退出 `0`，vcpkg 8 项安装成功；4 条下载重试警告、0 个错误。Windows SDK x86 DXC `1.8.2502.11` 编译 177 个 SM 6.2 / HLSL 2021 入口。76 个导出 SHA-256 跨端一致，70 个资产匹配固定源树。
+- 同一 AMD64 原版 EXE 的 Windows `-warp 1` 和 Intel Mac RX 6750 GRE 候选运行时均找到窗口并正常退出；Windows 默认路径在显示窗口前退出 `0xC0000005`，原因未证实。详见 [L1 验收](docs/L1_MICROSOFT_SAMPLES.md)。固定帧 GPU 回读仍未通过验收。
+
 ### 2026-11-24 L1 MiniEngine 固定源码与 Sponza 资产校验
 
 - 从 `2a16872` 新开 `test/dxil-l1-miniengine-clash-20261124`。显式 Clash `7890` 后 Mac 和 Windows 来宾访问 GitHub 的 CONNECT / HTTP 均为 `200`。官方全仓归档传至 324,915,205 字节后达到 160 秒限时；Range 探测返回 `200` 而非 `206`，未使用残包。
