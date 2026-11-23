@@ -12,6 +12,13 @@
 
 ## Log Entries
 
+### 2026-11-23 P1 GPU 生成的 ExecuteIndirect 参数与计数
+
+- 引擎 `test/dxil-p1-indirect-20261123` 固定于 `3b023c5`。`ninja -C build/dxil-mainline-20261123/build -j 4 tests/d3d12/d3d12_{indirect_draw,indirect_written}.exe` 成功。沿用隔离运行时、`Z:` PE 路径、`dxil`、`--no-cache --timeout 45`，每例独立进程，确认 core `f689f5e7`、Unix `ec25847d`、DXC `0689e2fe`。
+- `d3d12_indirect_draw.exe`（`a7d26954`）的直接 draw、间接 draw、间接 indexed draw 各读回 64/64，退出 0。[绘制对照](build/dxil-mainline-20261123/runner.kqlFd6/logs/indirect_draw.default.8RnP0n/run.log)
+- `d3d12_indirect_written.exe dxil CASE=<n>`（`e75be146`）选 `0` 至 `4`，均退出 0，`passed: 0 wrong results`。`CASE=0` 检查同一列表内 compute 写入参数和计数后绘制、重写后索引绘制。`1`、`2` 覆盖同一次和两次 `ExecuteCommandLists` 的列表边界。`3` 逐值核对 GPU 写入的间接 dispatch 在带计数、不带计数及逐命令执行三种路径的计算结果。`4` 检查像素着色器写命令后间接绘制。本节点覆盖选定的常用路径，`CASE=5` 及后续用例待验。
+- 原始证据：[同列表](build/dxil-mainline-20261123/runner.kqlFd6/logs/indirect_written.default.yDPiM4/run.log)、[同提交](build/dxil-mainline-20261123/runner.kqlFd6/logs/indirect_written.default.2hidi7/run.log)、[跨提交](build/dxil-mainline-20261123/runner.kqlFd6/logs/indirect_written.default.T6aZpC/run.log)、[间接 dispatch](build/dxil-mainline-20261123/runner.kqlFd6/logs/indirect_written.default.oVUIhJ/run.log)、[图形写入](build/dxil-mainline-20261123/runner.kqlFd6/logs/indirect_written.default.AfIXiF/run.log)。各目录保留 PE 指纹、运行时指纹、退出码和 DXIL 转储。
+
 ### 2026-11-23 P1 显存别名、UAV barrier 和队列 fence
 
 - 引擎 `test/dxil-p1-sync-20261123` 固定于 `3b023c5`，以 `ninja -C build/dxil-mainline-20261123/build -j 4 tests/d3d12/d3d12_{alias_chain,alias_enhanced,barrier,queue_turns}.exe` 构建四个既有用例。使用隔离候选的 `gptk-x86 run --wine <runner>/wine --prefix <runner>/prefix --no-cache --timeout 45 --log-dir <case> -- <Z: PE> dxil` 串行运行，验层追加 `--debug-metal`。各日志及指纹记录 core `f689f5e7`、Unix `ec25847d` 和 DXC `0689e2fe`。临时启动脚本首轮因 macOS Bash 空数组展开提前退出，下列记录为修正后实际加载 PE 的运行。
