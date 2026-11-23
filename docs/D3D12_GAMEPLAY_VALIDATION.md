@@ -78,3 +78,35 @@ CC="$PWD/toolchains/llvm-mingw-20260908-ucrt-macos-universal/bin/x86_64-w64-ming
 ```
 
 **结论**：已把一个游戏失败缩小到实际转换库的 Metal 计算 PSO 创建，排除了必须启动游戏、Wine、DXGI 或启用 ICB 才能触发的假设。仍不能仅据 XPC 中断区分无效/不兼容 AIR 与驱动编译器缺陷，也不能把这一案例外推到 192 次 graphics 失败。原版 TPS 的 Composition 缺口仍在，未取得有效的两帧、移动/相机验证或独立窗口呈现；未建立代表性性能结论。PBZ 准入不成立，本轮未启动。
+
+## AIR 差分：单个纹理写入的数据路径仍可复现
+
+**范围**：只在 macOS 26.7.2（`25G332`）、RX 6750 GRE 上使用已捕获库和原生 PSO 探针。运行时仍是 Mullion `3b023c502e5a2cdbe56ff3647f6d0aae4ef99856`，根仓库上一基线 `59dc232`。本轮只改变独立的诊断副本，不改游戏、根签名、运行时、PSO 默认选项或旧缓存；缩减产物**不发 dispatch**，不作为等价替代着色器。
+
+### 第一轮：确认原始 AIR 与重链接对照
+
+- 重新校验采集哈希，按 `metallib_writer.hpp::MTLBHeader` 的 `BitcodeOffset` / `BitcodeSize` 取出单模块 LLVM wrapper，校验文件边界和 wrapper 内 payload 长度。不从 DXIL 重新转换，不从文件中定位魔数来猜偏移。对照 AIR wrapper 3,136 字节，失败样本 27,136 字节。[区段记录](../build/dxil-gameplay-20261124/compute-replay.hz1qGH/air-round1.vzySM7/sections.txt)
+- Mullion 自带 `airconv -S`（LLVM 15.0.7）和 Homebrew `llvm-dis` 23.1.3 都能解读两者。Apple `metal-objdump --metallib --air-version --reflection` 都识别到 `cs_main`、AIR 2.6；两个模块的 AIR 元数据均为 Metal 3.1、`air64-apple-macosx14.0.0`。`opt` 直接读时不认识 `air64`，不是 IR 判错；用 `-mtriple=x86_64-apple-macosx14.0.0 -passes=verify -disable-output` 只做通用 LLVM 结构检查，两例退出 `0`。第二轮用与 airconv 同版 LLVM 15 的 `verifyModule`，保留原 triple 和 typed pointers，对两份原始输入也都通过。**这些检查不是 AIR 专用约束或 AMD 代码生成验证。**
+- Apple Metal 工具链 `32023.883` 的 `metallib` 从原始 wrapper 重链接，两例都退出 `0`。再在同一张卡用原探针创建 PSO，仍是对照 `0` / 游戏 `4`（`CompilerError Code=1 / XPC_ERROR_CONNECTION_INTERRUPTED`）；都能加载库和查找函数。因此，不必依赖 Mullion 写出的外层 MTLB 容器就能触发。 [完整命令和日志](../build/dxil-gameplay-20261124/compute-replay.hz1qGH/air-round1.vzySM7)
+
+### 第二轮：分支与输出差分
+
+保留原 `cs_main` 接口、AIR 参数元数据和 ICB=0，LLVM 15 结构验证后重写 bitcode，Apple `metallib` 链接，再用每例独立进程、25 秒上限创建 PSO。未变更控制/游戏 IR 的重写基线仍为 `0` / `4`。在游戏模块中，把同一布尔值控制的四处跳转一起固定到一侧并删除不可达块；两侧各有一个可独立触发的样本，不能推断两侧一定同一原因。
+
+| 诊断变体 | AIR 指令 | 静态 Gather / read / write 调用数 | PSO |
+| --- | ---: | --- | --- |
+| 原游戏 IR 重写基线 | 3,933 | 48 / 20 / 8 | `4`，XPC 中断 |
+| 固定 true | 2,981 | 48 / 0 / 4 | `4`，XPC 中断 |
+| 固定 false | 967 | 0 / 20 / 4 | `4`，XPC 中断 |
+| 同接口空函数 | 1 | 0 / 0 / 0 | `0` |
+| false 分支仅首个写入，坐标和值为常量 | 25 | 0 / 0 / 1 | `0` |
+| false 分支仅首个写入，保留动态坐标，值为常量 | 40 | 0 / 0 / 1 | `0` |
+| false 分支仅首个写入，保留动态坐标与原值 | 252 | 0 / 5 / 1 | `4`，XPC 中断 |
+
+后三个样本保留写入门控、原纹理目标及调用，与原值无关的 LLVM 死指令被删除。`texture-original` 比 `texture-coords` 多保留了纹理读取、mip 查询、半精度运算和位重解释等原值依赖；还没定位到单个构造。**Gather 不是触发此样本失败的必要条件，单个写入和动态坐标本身也不足以复现。** 常量化改变结果，只是诊断；不能当作修复。所有有效变体的结构校验、Apple 链接、库加载与函数查找均通过，差异出现在原生 PSO 创建。
+
+复现材料：[`branch-commands.json`](../build/dxil-gameplay-20261124/compute-replay.hz1qGH/air-round2.AgoeKW/branch-commands.json)、[`output-v2-commands.json`](../build/dxil-gameplay-20261124/compute-replay.hz1qGH/air-round2.AgoeKW/output-v2-commands.json)、[逐例日志与诊断源码](../build/dxil-gameplay-20261124/compute-replay.hz1qGH/air-round2.AgoeKW)、[SHA-256 清单](../build/dxil-gameplay-20261124/compute-replay.hz1qGH/air-round2.AgoeKW/differential-sha256.txt)。可从 `output-v2-commands.json` 复用 `texture-coords-pso` / `texture-original-pso` 两条命令，分别确认探针退出 `0` / `4`。
+
+### 停线与准入判定
+
+两轮已把单个计算 PSO 故障缩至一个可保存的输入对，但没有足够证据区分 AIR 约束、转换 lowering 或 AMD 后端缺陷，也没找到经独立正例与 GPU 回读验证的等价替代。按照两轮停线规则保留基线，不写猜测性补丁、不关闭 FSR2、不改变 DXGI 契约。下一步待定：**优先用合法 HLSL/MSL 把读取加半精度值计算拆成独立正反例，并验证 dispatch/回读**；或者先整理可公开提交的最小编译器诊断报告。graphics PSO、采样器堆与官方 PE 的 Composition 缺口均未验收；未复跑游戏，未建立代表性性能，仍是分支 B，未启动 PBZ 或虚拟机。本轮原生探针均已退出，进程检查未见本轮 Wine / 游戏残留。

@@ -12,6 +12,12 @@
 
 ## Log Entries
 
+### 2026-11-24 游戏验收：原生 AIR 单写入对照与停线
+
+- 从 `59dc232` 开 `test/dxil-air-differential-20261124`。复用原始采集库及 RX 6750 GRE 原生探针；两份 AIR 均通过 LLVM 15 通用结构验证。Apple `metallib` 重链接成功，但同 GPU 的 PSO 对照仍是 `0` / `4`，不依赖 Mullion 外层库封装。
+- 两个主要控制流分支分开仍各自报 XPC 中断；其中一个不含纹理 Gather。固定该路径并仅保留首个输出：同一个纹理写入、原动态坐标保留，写常量时 PSO 成功，保留原值依赖（252 条 AIR 指令）时仍失败。未发 dispatch；不是 GPU 回读或等价修复。
+- [验收与逐轮命令](docs/D3D12_GAMEPLAY_VALIDATION.md#air-差分单个纹理写入的数据路径仍可复现)。两轮后仍无构造级定位，保留原运行时 `3b023c5`，停线等待选择独立 HLSL/MSL 复现与回读，或整理编译器问题报告。未重跑游戏、未建立性能基线、未启动 PBZ/VM，无本轮残留探针或 Wine 进程。
+
 ### 2026-11-24 游戏验收：HWND 进入关卡，Metal 计算 PSO 原生复现
 
 - 隔离 HWND 构建在实机 RX 6750 GRE 上通过小场景视口读回；默认 TPS 经原版 Play 进入关卡，但未到移动、相机和图片采集，默认轮记录 3 个 compute、192 个 graphics XPC 失败。同步轮复现 `E_FAIL`，Godot 在入关前异常退出。HWND 是诊断，不是官方 PE 的 Composition 修复；Present 时序不是窗口证据。
