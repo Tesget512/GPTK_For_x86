@@ -12,6 +12,11 @@
 
 ## Log Entries
 
+### 2026-11-23 L1 DynamicIndexing 原版构建、导出与 Mullion 冒烟
+
+- Windows 11 `SYSTEM` 在 `C:\work\gptk-l1-jgZmKF` 用原 `.vcxproj` 构建 `Release|x64`，VS Build Tools `17.14.42`，MSVC `14.44.35207`，SDK `10.0.26100.0`，项目锁定 DXC `1.8.2505.32` (`b106a961d`)。MSBuild 报 0 警告、0 错误；外层任务退出 1，之后用独立 `export-native.cmd` 退出 0，来宾和 Mac 对 16 个产物逐一做 SHA-256 验证。确认 PE `8664`、两份 SM 6.0 DXIL 和固定 `occcity.bin`。原始导出保留微软 Agility 布局。
+- Mac 复制到独立应用目录（不含微软 app-local Agility），运行 `smoke/run-smoke.sh`，缓存关闭、上限 45 s。实际加载隔离候选的 DLL 和 `winemetal.so`，日志报告 AMD Radeon RX 6750 GRE；`SMOKE_WINDOW_FOUND` 后正常关闭，`SMOKE_CHILD_EXIT 0`。这一结果仅为启动冒烟，不是渲染正确性通过。详情和证据见 [L1 验收文档](docs/L1_MICROSOFT_SAMPLES.md)。
+
 ### 2026-11-23 L1 Parallels 通道与 Windows 构建工具链已确认
 
 - 从 `dd5fbdc` 新开 `test/dxil-l1-parallels-system-20261123`。工作区 [Parallels CLI skill](.agents/skills/parallels-cli/SKILL.md) 固定上游 `a1434b6`，独立提交 `18cd171`。

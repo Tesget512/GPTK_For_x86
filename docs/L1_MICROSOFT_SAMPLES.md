@@ -1,6 +1,13 @@
 # L1：微软 D3D12 样例构建与实机验收
 
-**当前状态：本机完成着色器预检，未构建或运行官方样例。** macOS 隔离环境没有可用的 Windows C++ MSBuild targets 和 Windows SDK。最短路径是在获授权的 Windows 构建环境中使用原 `.vcxproj`，优先交付 DynamicIndexing 的 x64 产物，再在 RX 6750 GRE 上检验实际加载的 Mullion 与渲染输出。下列 Windows 命令尚未实跑。
+**当前状态：原版 DynamicIndexing 已在 Parallels Windows 11 构建，已通过 RX 6750 GRE 上的 Mullion 启动冒烟；GPU 回读未验收。** 既有 `SYSTEM` 通道用于在来宾 `C:\work` 下编译，交互会话仅用于运行。记录：[证据目录](../build/dxil-mainline-20261123/parallels-system.jgZmKF/)。
+
+| DynamicIndexing 检查 | 已证实的结果 |
+| --- | --- |
+| 原项目 `Release\|x64` | VS Build Tools `17.14.42` / MSVC `14.44.35207` / Windows SDK `10.0.26100.0`；DXC `1.8.2505.32` (`b106a961d`, `ce11bb02…`)；MSBuild 0 警告、0 错误，[构建脚本](../build/dxil-mainline-20261123/parallels-system.jgZmKF/build-native.cmd) / [日志](../build/dxil-mainline-20261123/parallels-system.jgZmKF/windows-build-native.log)。外层执行返回 1，故另以导出与本地解析验证产物，不以 `BUILD_OK` 作为唯一依据。 |
+| 传输校验 | 来宾与 Mac 的 [16 个输出 SHA-256](../build/dxil-mainline-20261123/parallels-system.jgZmKF/output-sha256.txt) 全部一致，PE `8664`，VS/PS 均含 SM 6.0 DXIL，`occcity.bin` 匹配固定资产，原 Windows Agility `D3D12/` 布局保留。 |
+| Mac 冒烟 | [运行记录](../build/dxil-mainline-20261123/parallels-system.jgZmKF/smoke/run.r9RuJv/run.log) 中可见样例窗口、`SMOKE_CHILD_EXIT 0` 和 RX 6750 GRE；候选 `d3d12.dll` / `d3d12core.dll` / `dxgi.dll` / `winemetal.so` 指纹为 `5495b454` / `f689f5e7` / `d0fdccd6` / `ec25847d`。未加载微软 app-local Agility。启动日志非全净：隔离 Wine 中存在 `cxcompatdb` 和 `winebth` 诊断，未阻止此轮运行。 |
+| GPU 回读 | 待固定帧 GPU 数据与 Windows D3D12 参考比较。ExecuteIndirect、Multithreading 尚未进入构建和运行验收。 |
 
 ## 固定输入
 
