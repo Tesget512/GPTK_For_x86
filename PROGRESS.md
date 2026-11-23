@@ -12,6 +12,13 @@
 
 ## Log Entries
 
+### 2026-11-23 P1 显存别名、UAV barrier 和队列 fence
+
+- 引擎 `test/dxil-p1-sync-20261123` 固定于 `3b023c5`，以 `ninja -C build/dxil-mainline-20261123/build -j 4 tests/d3d12/d3d12_{alias_chain,alias_enhanced,barrier,queue_turns}.exe` 构建四个既有用例。使用隔离候选的 `gptk-x86 run --wine <runner>/wine --prefix <runner>/prefix --no-cache --timeout 45 --log-dir <case> -- <Z: PE> dxil` 串行运行，验层追加 `--debug-metal`。各日志及指纹记录 core `f689f5e7`、Unix `ec25847d` 和 DXC `0689e2fe`。临时启动脚本首轮因 macOS Bash 空数组展开提前退出，下列记录为修正后实际加载 PE 的运行。
+- `d3d12_alias_enhanced`（PE `479cec2a`）的两个同址 placed RT 通过增强型 texture barrier 后，16 × 16 像素全部为预期绿色。默认和 Metal API Validation 都退出 0。reserved buffer 子项打印 `no reserved resources`。`d3d12_alias_chain`（`7b90531c`）因 `TiledResourcesTier` 未提供而以 77 跳过，当前能力路径需要 Apple9 placement sparse。原始记录：[同址 RT](build/dxil-mainline-20261123/runner.kqlFd6/logs/alias_enhanced.default.EMLRQn/run.log)、[Metal 验层](build/dxil-mainline-20261123/runner.kqlFd6/logs/alias_enhanced.validation.nOGQk3/run.log)、[tiled 跳过](build/dxil-mainline-20261123/runner.kqlFd6/logs/alias_chain.default.TJXWga/run.log)。
+- `d3d12_barrier`（`99da96de`）用两个 draw 检查像素阶段 UAV 写入对后续顶点阶段的可见性，传统与增强型各 16 个像素均正确，退出 0。[UAV barrier](build/dxil-mainline-20261123/runner.kqlFd6/logs/barrier.default.M0XJlu/run.log)
+- `d3d12_queue_turns`（`b580f3ff`）在 direct 队列拷入、compute 队列计算和 direct 队列拷出之间交替 `Wait` / `Signal`，CPU 保持两帧滞后。1500 帧逐值核对零错误，测试报告最长单帧 CPU 等待 52 ms，退出 0。[队列 fence](build/dxil-mainline-20261123/runner.kqlFd6/logs/queue_turns.default.MvhgZe/run.log)
+
 ### 2026-11-23 P0 DXIL Bindless 描述符
 
 - 引擎验证分支 `test/dxil-bindless-20261123` 固定于 `3b023c5`。构建目标为 `ninja -C build/dxil-mainline-20261123/build -j 4 tests/d3d12/d3d12_heap.exe`。在 RX 6750 GRE 上用隔离 Wine/prefix 执行 `gptk-x86 run --wine <runner>/wine --prefix <runner>/prefix --no-cache --timeout 45 --log-dir <case> -- 'Z:\…\pe\d3d12_heap.exe' dxil`，实际退出 0。
