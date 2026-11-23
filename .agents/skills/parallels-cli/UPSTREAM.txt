@@ -1,0 +1,2 @@
+Upstream: https://github.com/wieslawsoltes/ParallelsSkill
+Source commit: a1434b6e604845eaa113a6a2c2cc0906f8653350
