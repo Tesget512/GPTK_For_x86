@@ -64,7 +64,28 @@ Extend the Game Porting Toolkit (GPTK) ecosystem to `x86_64` macOS 26 (Tahoe) wi
 - [x] 构建并隔离验证 v128 候选；保留正式 v126、Steam 磁盘部署 v128、暂存 v129 和未提交实验的区别。
 - [x] **M0 冻结基线、M1 能力矩阵**：[基线与能力矩阵](docs/PBZ_M0_M1_BASELINE.md)保留模块指纹、命令、历史回读及未验证项。历史 v129 `narrow` 的普通与索引邻接各 40/40 只覆盖一次 DXIL 诊断配置，不证明默认路径、DXBC、真 GS、compute 或游戏已通过。
 
-## 通用转译能力路线（待审批）
+## 当前主线：DXIL 与标准 DX12 负载（2026-11-23）
+
+M2 止损收口：保留 `786cd97` 及其前序已验证提交；不合入未完成回归的 PSO 预算候选，不再扩充 M2B 负例和 M2C 缓存矩阵。收口不等于整体验收。启动器和所选引擎基线使用 AIR cache v130，不清理旧部署缓存。
+
+继续以 Mullion 直接转译到 Metal 3，不修改 Apple D3DMetal 黑盒，也不新增 Vulkan 中间层。每个主要里程碑前 fetch `dttdrv/mullion` 的 `main`，在隔离分支评估 merge/rebase；先查上游已有实现、测试及问题记录。硬件适配限于可复现、作用域明确的能力分支。编译超时或 XPC 中断先定位 DXIL、AIR 生成、Metal 链接、GPU 提交各阶段；未经同输入对照，不归因为 AIR 错误或硬件不支持。
+
+| 梯队 | 负载与证据 |
+| --- | --- |
+| L1 标准样例 | 微软 DirectX-Graphics-Samples：DynamicIndexing、ExecuteIndirect、Multithreading，随后 MiniEngine。固定源提交、编译配置、着色器目标、资源和运行时指纹；有限时运行并核对输出。DynamicIndexing 原样是 SM 5.1，只验 API；DXIL 另用实测 SM 6 字节码和读回。 |
+| L2 契约对照 | 先复用 Mullion 已有 DXIL、Wave、SM 6.6 和 indirect 正例，再选 vkd3d-proton / DXMT 的高频契约覆盖；按真实加载模块、阶段返回码和读回判定，跳过不计为通过。 |
+| L3 轻量引擎 | 选合法可复现、无反作弊的 UE/Unity DX12 Demo，记录固定场景、画面和日志，覆盖 bindless、PSO 编译及帧缓冲切换。候选与可运行产物需先确认。 |
+| L4 商业应用 | PBZ 等只做端到端回归；失败尽量提取为独立标准 API 复现。未获对应授权，不改装或启动 Steam 瓶。 |
+
+1. **P0 DXIL**：优先做动态索引、Wave/SIMD、StructuredBuffer、UAV 原子及 16-bit 的 SM 6.0–6.6 正例。先跑已有测试，按阶段保存失败证据；不把单个着色器通过外推为整个 Shader Model 支持。
+2. **P0 Bindless / 驻留**：用标准描述符负载验证 Argument Buffer 布局和非 UMA 的批量资源声明，正确性通过后再评估 CPU 开销。
+3. **P1 显存与同步**：以 aliasing、graphics/compute 可见性为正例，验证 barrier、fence/event 与资源生命周期，不混同驻留和同步。
+4. **P1 Compute / ExecuteIndirect**：验证 GPU 生成参数、计数缓冲与绘制结果，再定位需要的命令池和 compute ICB 边界。
+5. **P2 录制、DXGI 与诊断**：验证多线程录制、交换链与资源生命周期，优先复用已有 shader dump 和 capture 路径。
+
+延续分支和逐检查点 Git 提交规则。直接路线需要叠加兼容层、破坏 API 契约，或两轮有限调试仍不收敛时，停止该路线并报告证据、回滚点和备选方案。
+
+## 历史里程碑（保留验收口径）
 
 ### 主线与范围
 

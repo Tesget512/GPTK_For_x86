@@ -12,6 +12,14 @@
 
 ## Log Entries
 
+### 2026-11-23：M2 止损收口与 DXIL 路线切换
+
+- **稳定基线**：引擎 `close/m2-verified` 固定于 `786cd97`，包含已验证的签名、投影、向量布局及邻接对齐提交。既有真实回读和验层证据见下文对应检查点；M2 止损收口不等于整体验收。
+- **未合入**：`fix/m2b-varying-budget-pso` 隔离工作树中的两处未提交改动保留；候选 `budget.CessTC/matrix.log` 只记录 DXBC 19 项和 DXIL 无缓存 4 项。没有把预算候选或缓存行为记为通过，不再扩充 M2 矩阵。
+- **版本对齐**：根仓库 `f710375` 跟踪原有启动器；`f23f43f` 只将工具缓存版本从 `129` 改为 `130`，与引擎 `close/m2-verified` 的 `airconv_public.h` 一致。`/usr/bin/python3 tools/gptk-x86/gptk-x86 cache status --cache-dir <隔离目录> --json` 退出 `0` 并报告 `130`。未调用清理、安装或发布操作。
+- **上游评估**：经配置代理 fetch `dttdrv/mullion` `main` 到 `upstream/main`，得到 `11e77a8`。`git rev-list --left-right --count 786cd97...upstream/main` 为 `10 / 7`。`git merge-tree --write-tree --name-only 786cd97 upstream/main` 报一处 `tests/d3d12/d3d12_metalfx.cpp` 冲突：本地变量改名被上游等价改名覆盖。隔离分支 `integrate/dxil-upstream-20261123` 使用上游测试文件解决冲突；4 文件暂存差异通过 `git diff --cached --check`。这是合入评估，不表示上游运行时已验收。
+- **下一验收**：已建立 L1 微软标准样例到 L4 商业应用的分层。先在隔离候选复用 `d3d12_wave`、`d3d12_sm66`、`d3d12_indirect` 的正例以及 MetalFX 同步回归；微软 DynamicIndexing 原样验证 SM 5.1 的 API 行为，不算 DXIL 验收。未改正式 CrossOver、Steam、旧缓存或原引擎工作树。
+
 ### Phase 0 (Started: 2026-11-22)
 #### Pre-Bootstrap Environment Probe (Verified)
 - **System**: macOS `26.7.2` (`Build 25G332`), Darwin `25.6.0`, `x86_64`, CPU `13th Gen Intel(R) Core(TM) i5-13490F`.
