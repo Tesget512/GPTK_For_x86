@@ -12,6 +12,11 @@
 
 ## Log Entries
 
+### 2026-11-23 P2 并发提交与队列 Signal
+
+- 复用引擎 `3b023c5`、相同隔离运行时和 45 秒超时。`ninja -C build/dxil-mainline-20261123/build -j 4 tests/d3d12/d3d12_submission.exe` 构建成功，测试 PE 指纹 `aac04466`。
+- 两线程 `ExecuteCommandLists` 竞争、`ExecuteCommandLists` 与 `Signal` 竞争后经另一队列读回，各执行 2048 轮。两组均 `0 of 2048 rounds observed an invalid pair`，最终内容及 predicated copy 断言均通过，退出 0。`TiledResourcesTier=0` 时 tile-mapping 竞争子项跳过。[提交日志](build/dxil-mainline-20261123/runner.kqlFd6/logs/submission.default.ZZt32f/run.log)
+
 ### 2026-11-23 P2 多线程录制与 DXGI 翻转交换链
 
 - 根仓库 `test/dxil-p2-positive-20261123` 基于 `b11c5a6`，同名隔离引擎分支固定于 `3b023c5`。`ninja -C build/dxil-mainline-20261123/build -j 4 tests/d3d12/d3d12_{clear_threads,swapchain_rendering,capture}.exe` 完成。两项实机测试在 RX 6750 GRE 上串行运行，使用 `gptk-x86 run --wine <runner>/wine --prefix <runner>/prefix --no-cache --timeout 45 --log-dir <case> -- 'Z:\…\pe\<fixture>.exe' dxil`。Wine 和 dyld 确认加载隔离 `d3d12core.dll`（`f689f5e7`）、`winemetal.so`（`ec25847d`）及 DXC（`0689e2fe`）。
