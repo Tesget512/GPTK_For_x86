@@ -12,6 +12,14 @@
 
 ## Log Entries
 
+### 2026-11-23 P0 SM 6.6 Bindless 驻留 CPU 对照
+
+- 根仓库从 `06c197c`、隔离引擎从 `3b023c5` 开同名 `test/dxil-residency-cpu-20261123`。引擎 `c86c49f` 为 `d3d12_heap.exe dxil bench` 加可选基准模式，沿用同一 HLSL、36 种描述符组合和逐字 oracle；`3d4a6cc` 在实验分支加 `CLOCK_THREAD_CPUTIME_ID` 探针，仅测 `apply_fallback_residency` 有队列驻留状态时的路径，日志在采样区间外。不将探针合入生产候选，不改驻留逻辑、显式 fence 或 AIR。
+- `ninja -C build/dxil-mainline-20261123/build -j 4 tests/d3d12/d3d12_heap.exe src/winemetal/unix/winemetal.so` 构建成功。用隔离 Wine/prefix 在 RX 6750 GRE 串行运行，每进程 `--no-cache --timeout 45`。原版 Unix 模块 `ec25847d` 用于墙钟计时；探针模块 `7cb34c8c` 只在 Wine 克隆中用于 CPU 计时。PE `8e5f79dd`、core `f689f5e7`、DXC `0689e2fe` 和 3 个 shader dump 在全部组中一致，核对了实际加载路径。普通模式冒烟 9/9、36/36 通过。
+- 两套计时各做 4 对独立进程，交替顺序比较默认和 `MULLION_RESIDENCY_PER_ENCODER=1`。每进程 36 次计时提交、各有一次同负载预热；每次在同一列表执行 16 个 compute pass，并独立读回每个 pass 的 725,376 / 16 个字。全部 16 个计时进程退出 0，576 次正式提交共核对 **417,816,576 个 32 位字**，预热同样全部回读通过。采样确认每次 16 个 compute encoder，默认只批量声明 1 次，逐编码器声明 16 次，每次声明 32 个 Metal resources、0 个 heap。
+- **驻留 CPU 时间**（每次提交的 16 个采样合计；四进程各取中位数，再取中位数）：默认 **16.038 µs**，逐编码器 **28.158 µs**。四个配对中默认均较低，默认／逐编码器的配对比值中位数 `0.5204`。**端到端墙钟**（生产二进制，提交到 fence，含提交辅助函数开销，不含回读校验）：**3.436 / 3.481 ms**，四对结果方向不全一致，不能据此宣称整帧加速。结论仅适用于这组固定的资源规模、编码器数和设备，不覆盖大型贴图流送或 `useHeaps`。
+- [原始运行索引](build/dxil-mainline-20261123/residency-cpu.iqMcvi/paired-runs.log) · [统计与完整 SHA-256](build/dxil-mainline-20261123/residency-cpu.iqMcvi/summary.txt) · [逐提交样本](build/dxil-mainline-20261123/residency-cpu.iqMcvi/samples.tsv) · [运行脚本](build/dxil-mainline-20261123/residency-cpu.iqMcvi/run-bindless-residency.sh) · [校验脚本](build/dxil-mainline-20261123/residency-cpu.iqMcvi/check-bindless-residency.py)。未改正式部署或 Steam 瓶。
+
 ### 2026-11-23 P1 ExecuteIndirect 参数复用与列表重录
 
 - 根仓库 `test/dxil-p1-indirect-reuse-20261123` 基于 `e90261e`，同名隔离引擎分支固定于 `3b023c5`。用原 PE `e75be146` 和原 DXC `0689e2fe`，逐例独立运行 `d3d12_indirect_written.exe dxil CASE=<n>`，每例 45 秒上限。六次的候选 core `f689f5e7`、Unix `ec25847d` 和先前检查点一致。
