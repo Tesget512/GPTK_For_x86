@@ -12,6 +12,18 @@
 
 ## Log Entries
 
+### 2026-11-23 L2 vkd3d-proton 描述符与 ExecuteIndirect 契约
+
+- 根仓库从 `ab6f301` 开 `test/dxil-l2-vkd3d-20261123`，同名隔离引擎分支回到未插桩的 `3b023c5`。固定 vkd3d-proton `cae8353ed7959c448ac976342052de1ec2b81715` 和其 gitlink Vulkan-Headers `ee2ec5fd83dafce291024683b50dc89219333076`。复用 Mullion `tests/conformance.py` 的 `vkd3d_suite` 和候选 Meson 的 LLVM-MinGW x64 编译器，仅构建 test PE `b8ebed46`，不构建或部署 vkd3d-proton DLL。首次枚举 PE 退出 0、包装脚本因 Windows CRLF 未匹配行尾；以原日志规范化后确认 597 个名称，未重编测试 PE。
+- `VKD3D_TEST_MATCH=<完整用例名> VKD3D_TEST_PLATFORM=windows VKD3D_TEST_DEBUG=2 VKD3D_TEST_BUG=0`，`gptk-x86 run --wine <隔离 Wine> --prefix <隔离 prefix> --no-cache --timeout 45 --log-dir <case> -- 'Z:\…\d3d12.exe'`，五例各独立进程。日志确认实际加载 `d3d12.dll` `5495b454`、`d3d12core.dll` `f689f5e7`、`dxgi.dll` `d0fdccd6`、候选 `winemetal.so` `ec25847d`。`test_null_descriptor_resinfo_dxil` 使用测试源码自带的 DXIL 字节码，不依赖运行时 DXC 编译。
+- **5/5 通过，393 条断言**，含环境/资源建立检查和下列 GPU 回读；全部退出 0，零失败、跳过、TODO 和已知 bug。逐例核对 begin/end 及对应源码行的 `Test succeeded`，不以退出码代替回读判定。
+  - [descriptor_tables](build/dxil-mainline-20261123/l2-vkd3d.8TmfY4/logs/test_descriptor_tables/run.log)：76 条，混合资源/采样器描述符表绘制，渲染目标回读通过。
+  - [copy_descriptors](build/dxil-mainline-20261123/l2-vkd3d.8TmfY4/logs/test_copy_descriptors/run.log)：161 条，复制后的 CBV/SRV/UAV 与采样器参与计算，44/44 个结果字正确。
+  - [execute_indirect](build/dxil-mainline-20261123/l2-vkd3d.8TmfY4/logs/test_execute_indirect/run.log)：102 条，覆盖 draw、indexed draw、dispatch、参数与计数偏移；像素和 24 个 UAV 值回读通过。
+  - [execute_indirect_multi_dispatch](build/dxil-mainline-20261123/l2-vkd3d.8TmfY4/logs/test_execute_indirect_multi_dispatch/run.log)：27 条，覆盖有/无计数缓冲、最大计数限制与零组，8/8 个 UAV 值正确。
+  - [null_descriptor_resinfo_dxil](build/dxil-mainline-20261123/l2-vkd3d.8TmfY4/logs/test_null_descriptor_resinfo_dxil/run.log)：27 条，DXIL 针对空 SRV/UAV 的尺寸/步长查询，10/10 个四分量向量正确。
+- [汇总](build/dxil-mainline-20261123/l2-vkd3d.8TmfY4/suite-summary.txt) · [固定输入](build/dxil-mainline-20261123/l2-vkd3d.8TmfY4/input-refs.txt) · [构建入口](build/dxil-mainline-20261123/l2-vkd3d.8TmfY4/build-pe.py) · [运行脚本](build/dxil-mainline-20261123/l2-vkd3d.8TmfY4/run-l2.sh)。仅验收所选 L2 子集；L1 官方 x64 样例渲染仍待 Windows 构建环境，Metal 抓帧、像素 helper 和 tiled mapping 仍各自开放。
+
 ### 2026-11-23 P0 SM 6.6 Bindless 驻留 CPU 对照
 
 - 根仓库从 `06c197c`、隔离引擎从 `3b023c5` 开同名 `test/dxil-residency-cpu-20261123`。引擎 `c86c49f` 为 `d3d12_heap.exe dxil bench` 加可选基准模式，沿用同一 HLSL、36 种描述符组合和逐字 oracle；`3d4a6cc` 在实验分支加 `CLOCK_THREAD_CPUTIME_ID` 探针，仅测 `apply_fallback_residency` 有队列驻留状态时的路径，日志在采样区间外。不将探针合入生产候选，不改驻留逻辑、显式 fence 或 AIR。
