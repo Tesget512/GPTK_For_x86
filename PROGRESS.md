@@ -1,0 +1,178 @@
+# Project Progress Log
+
+## Phase Status Overview
+- [x] Phase 0: Environment, Documentation, Repository & Toolchain Bootstrap
+- [x] Phase 1: Baseline x86_64 Build Verification & Complete Source Audit
+- [x] Phase 2: `D3DMetal-x86` Core Engine Port
+- [x] Phase 3: Real-GPU Verification & Shader/D3D12 Regression Suite
+- [ ] Phase 4: GPTK x86_64 Compatibility & Packaging
+- [ ] Phase 5: Performance Profiling, Overhead Minimization & Release Verification
+
+---
+
+## Log Entries
+
+### Phase 0 (Started: 2026-11-22)
+#### Pre-Bootstrap Environment Probe (Verified)
+- **System**: macOS `26.7.2` (`Build 25G332`), Darwin `25.6.0`, `x86_64`, CPU `13th Gen Intel(R) Core(TM) i5-13490F`.
+- **GPU**: `AMD Radeon RX 6750 GRE` (Vendor `0x1002`, Device `0x73df`, 12 GB VRAM, `AMDRadeonX6000MTLDriver` / `GFX10_MtlDevice`).
+- **Metal Capabilities Verified via Swift/Metal Probe**:
+  - Families: `mac2`, `common1`, `common2`, `common3`, `metal3` (`apple*` = false, `metal4` = false).
+  - `hasUnifiedMemory` = `false`; `argumentBuffersSupport` = `1` (Tier 2, `2048` samplers); `readWriteTextureSupport` = `2`.
+  - Supported: Metal 3.1/3.2 MSL, GPU VA (`gpuAddress`) + `useResource`, ROV (`raster_order_group`), Mesh Shaders, VRS (`supportsRasterizationRateMap`), Render/Compute ICBs, Compute Ray Tracing (`supportsRaytracing=true`, `supportsRaytracingFromRender=false`), Barycentrics, `MTLBinaryArchive`, `MTLFXSpatialScaler`, `MTFXTemporalScaler`, counter sampling at Draw/Dispatch/Blit boundaries.
+  - Known AMDGPU Blockers Verified on Live Hardware:
+    - `makeResidencySet` returns `nil` (`nilError`).
+    - `MTLHeap` placement with `MTLStorageModeShared` aborts (`Heap Descriptor Validation: Shared storage mode disallowed`); `MTLStorageModePrivate` succeeds.
+    - `supportsPlacementSparse` responds `YES` via `_MTLDevice` but throws `NSInvalidArgumentException` (`unrecognized selector` on `GFX10_MtlDevice`).
+    - 64-bit `atomic_fetch_max_explicit` on `device atomic_ulong*` fails MSL 3.1 compilation.
+- **Installed Local Software**: Xcode `26.6` (`17F113`, `MacOSX26.5.sdk`), CMake `4.4.4`, Ninja `1.13.2`, CrossOver `26.3.0`.
+- **Network**: Clash HTTP/HTTPS proxy at `http://127.0.0.1:7890` verified (`HTTP/2 200` to `api.github.com`).
+
+#### Phase 0 Completed Deliverables (Verified)
+- **Repositories Cloned**:
+  - `engine/mullion`: `dttdrv/mullion` (local branch `x86-d3dmetal`, commit `574d397a136fc1ea1257fc2f82d9bb1c1fd9b25c`, submodules initialized; `include/native/directx/d3d11.h` present).
+  - Reference repos under `refs/`: `macos-amd-dx12-research`, `m1-gpu-translation-notes`, `d3d12-metal`.
+- **Self-Contained `x86_64` Toolchains Built & Verified**:
+  - `toolchains/venv/bin/meson`: Meson `1.10.0` (isolated venv used after `brew install meson` failed on `/usr/local/libexec` permissions).
+  - Xcode `MetalToolchain 17F109`: `xcrun -sdk macosx metal --version` -> `Apple metal version 32023.883`, `metallib` present.
+  - `toolchains/wine/`: `3Shain/wine` `v8.16-3shain` (`bin/winebuild`, `lib/wine/x86_64-unix/{winemac.so,ntdll.so}`, `lib/wine/x86_64-windows/libwinecrt0.a`).
+  - `toolchains/llvm-mingw-20260908-ucrt-macos-universal/`: `x86_64-w64-mingw32-g++` Clang `23.1.1`, `dxcapi.h`, `libd3d12.a`.
+  - `toolchains/llvm-darwin/`: zero-target `llvmorg-15.0.7` static build (`libLLVMCore.a` verified `Non-fat file ... is architecture: x86_64`, `include/llvm/IR/Module.h` present).
+
+### Phase 1 (Completed: 2026-11-22)
+- **Full Technical Audit**: Documented in [`docs/PHASE1_AUDIT.md`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/docs/PHASE1_AUDIT.md) (hardware probes, native Metal probe suite behavior, file-and-line Phase 2 port matrix, baseline build & host test outputs).
+- **Unmodified Baseline `x86_64` Build (`engine/mullion/build-x86_64`)**:
+  - With `-Denable_tests=true`, `meson setup` configured 544 targets (`exit 0`), and compilation stopped only on upstream test file `tests/d3d12/d3d12_metalfx.cpp:388:13` (`redefinition of 'rejected'`).
+  - With `-Denable_tests=false`, full runtime compiled, ran `winebuild --builtin`, and installed cleanly (`exit 0`) to `build/install-baseline/`:
+    - `x86_64-windows/{winemetal,dxgi,d3d11,d3d10core,d3d12,d3d12core,nvapi64,nvngx}.dll` (`PE32+ executable (DLL) (GUI) x86-64, for MS Windows`)
+    - `x86_64-unix/winemetal.so` (`Mach-O 64-bit dynamically linked shared library x86_64`)
+    - `engine/mullion/build-x86_64/src/airconv/darwin/airconv` (`Mach-O 64-bit executable x86_64`)
+- **Fast `host` Test Suite Verification (`22` tests, excluding `host_tessellator`)**:
+  - Result: **`18 OK`, `1 SKIP` (`host_dxbc_hash`: exit 77, no shader container dir), `3 FAIL` (`host_mutate`, `host_install`, `host_lock`)**.
+  - All 14 active C/C++ runtime/airconv/shader-cache unit tests passed (`host_colorspace`, `host_geometry_budget`, `host_format`, `host_rc_self_move`, `host_private_data`, `host_denorm`, `host_readerio_frame`, `host_ray_dispatchers`, `host_parse_shared`, `host_coherent_version`, `host_pixel_input_declarations`, `host_shader_store`, `host_texel_forms`, `host_sha1`).
+  - The 3 Python failures were non-runtime test-harness / x86 host assumptions (`mutate.py` CPU brand regex splitting on `Intel(R)`, `install.py` detecting host `/Applications/CrossOver.app`, `lock.py` child `SIGTERM` waiting-mark race).
+
+### Phase 2 (Completed: 2026-11-22)
+- **Modified Files in `engine/mullion` (branch `x86-d3dmetal`, `16` tracked files)**:
+  - `winemetal` ([`winemetal.h`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/winemetal/winemetal.h), [`Metal.hpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/winemetal/Metal.hpp), [`winemetal_thunks.c`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/winemetal/winemetal_thunks.c), [`winemetal_unix.c`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/winemetal/unix/winemetal_unix.c)):
+    - Added MRC `MullionResidencySnapshot` + `MullionFallbackResidencySet` (gated `newResidencySetWithDescriptor:error:` on `MTLGPUFamilyApple7` so `MTLDebugDevice` never asserts under `MTL_DEBUG_LAYER=1`, refreshes dirty snapshots in `copySnapshot`, clears stale snapshots on removal, and binds batched `useHeaps:count:` / `useResources:count:usage:stages:` across all 4 Metal 3 encoder creation sites).
+    - Guarded `[device supportsPlacementSparse]` on `MTLGPUFamilyApple9`, zero `placementSparsePageSize` / `maxCompatiblePlacementSparsePageSize`, and `setShouldMaximizeConcurrentCompilation` on non-Apple GPUs (macOS 16–26).
+    - Added `gpuCoreCount` IORegistry fallback, `sync_managed_texture_for_readback` (`[blit synchronizeResource:]`) before `getBytes` on `.managed` textures, `Mac2` `probe_sampler_reduction`, `supportsRaytracing` / `supportsRaytracingFromRender` thunks, `.private` enforcement in `_MTLDevice_heapTextureSizeAndAlign` on `!hasUnifiedMemory`, and `(int64_t)size < 0` underflow clamping in `_MTLDevice_currentAllocatedSize`.
+  - Non-UMA D3D12 / DXGI ([`d3d12_device.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/d3d12/d3d12_device.cpp), [`d3d12_heap.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/d3d12/d3d12_heap.cpp), [`d3d12_buffer.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/d3d12/d3d12_buffer.cpp), [`d3d12_texture.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/d3d12/d3d12_texture.cpp), [`dxgi_adapter.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/dxgi/dxgi_adapter.cpp), [`mullion_memory.hpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/mullion/mullion_memory.hpp)):
+    - Implemented non-UMA adapter reporting (`UMA = FALSE`, `GPUUploadHeapSupported`, L1/L0 memory pools, non-zero `DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL`), `VirtualAlloc` discrete CPU-visible heaps (`NoCopy` buffers), `.private` discrete placement heaps, rejection of CPU-visible Depth/Stencil & MSAA textures on `!hasUnifiedMemory` (`E_INVALIDARG`), `RaytracingTier` (`TIER_1_0` compute RT), `d3d12.allowFeatureLevel12WithoutSparse`, `SamplerFeedback` format/tier alignment, and overflow-safe `memory::Admit` handling invalid `~(uint64_t)0` allocation queries cleanly.
+  - Format, Guard & Portability Fixes ([`mullion_format.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/mullion/mullion_format.cpp), [`mullion_device.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/mullion/mullion_device.cpp), [`mullion_context.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/mullion/mullion_context.cpp), [`d3d11.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/d3d11/d3d11.cpp), [`d3d12_metalfx.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/tests/d3d12/d3d12_metalfx.cpp), [`mutate.py`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/tests/host/mutate.py)):
+    - Fixed `Mac2` duplicate `R32Uint` -> `R32Sint`, gated Apple-only 16-bit packed formats (`B5G6R5`/`B5G5R5A1`/`B4G4R4A4`/`A4B4G4R4`), extended `Mac2` 256 KB visibility buffer & D3D11 `FL 11_1`, and fixed Clang 23 & Intel CPU regex test portability.
+- **Build, Toolchains & Host Test Verification**:
+  - Full `-Denable_tests=true` Ninja build (`1096` targets) + `meson install` to [`build/install-x86/`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/build/install-x86) exited `0`; `airconv --help` exited `0`.
+  - Fast `host` suite (`22` tests excluding `host_tessellator`): `18 OK, 1 SKIP (host_dxbc_hash), 3 FAIL` without `venv` in `PATH`, and `host_mutate` re-verified `1/1 OK` (`19.08s`) with `toolchains/venv/bin` in `PATH` (`host_lock` pre-existing timing race, `host_install` host CrossOver detection).
+  - Official Microsoft DXC `v1.9.2609` (`dxcompiler.dll` + `dxil.dll`, PE32+ x86-64) staged in [`toolchains/dxc/`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/toolchains/dxc) for live DXIL shader execution.
+- **Live AMD Radeon RX 6750 GRE GPU Verification (`build/test-cxwine`, zero CrossOver symlinks)**:
+  - `d3d12_adapters.exe`: `EXIT=0` (`passed: 0 wrong results`)
+  - `d3d12_features.exe`: `EXIT=0` (`passed: 0 mismatches over 95 formats`)
+  - `d3d12_feature_queries.exe`: `EXIT=0` (`passed: 0 wrong results`)
+  - `d3d12_placement.exe`: `EXIT=0` (`passed: 0 wrong results`)
+  - `d3d12_compute.exe` (DXIL): `EXIT=0` (`passed: 0 mismatching components of 512`)
+  - `d3d12_buffer_stores.exe` (DXIL): `EXIT=0` (`passed: 0 wrong results`)
+  - `d3d12_format_values.exe` (DXIL): `EXIT=0` (`passed: 0 wrong results`)
+  - **`MTL_DEBUG_LAYER=1`**: `d3d12_features.exe` (`EXIT=0`), `d3d12_compute.exe` (`EXIT=0`), and `d3d12_buffer_stores.exe` (`EXIT=0`) all passed with **zero Metal API Validation errors**.
+  - **Host CrossOver Integrity**: `/Applications/CrossOver.app` restored and verified (`codesign --verify --deep --strict /Applications/CrossOver.app` exit `0`).
+
+### Phase 3 (Completed: 2026-11-22)
+- **Git Commit (`engine/mullion`, branch `x86-d3dmetal`)**: [`b93366de60d70d54c6e6a161d2b631acd57a7172`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion) (`20 files changed, 341 insertions(+), 72 deletions(-)`).
+- **Phase 3B + 3C Implemented Fixes (`AMDRadeonX6000MTLDriver` / `!Apple7`)**:
+  - **AIR / Shader & Cache Fixes** ([`airconv_public.h`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/airconv/airconv_public.h), [`dxil_converter.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/airconv/dxil_converter.cpp), [`air_signature.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/airconv/air_signature.cpp), [`mullion_command.metal`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/mullion/mullion_command.metal)):
+    - Sanitized `addrspace(2)` and non-alphanumeric DXIL global variable names; routed float `simd_prefix_exclusive_sum` to the wave loop fallback when `!air.HasAtomicMinMax64()`; bumped `AIRCONV_VERSION` `125` -> `126` to invalidate stale `.metallib` caches.
+    - Completed `air.patch` 4-element metadata (`"air.patch_control_point", i32 0`); added `unpack_d24_unorm` (`precise::fma` residual) for D24S8 unpack/copy accuracy.
+  - **Counter Sampling & Alignment Fixes** ([`winemetal_unix.c`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/winemetal/unix/winemetal_unix.c), [`mullion_diag.hpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/mullion/mullion_diag.hpp), [`d3d12_device.hpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/d3d12/d3d12_device.hpp), [`d3d12_device.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/d3d12/d3d12_device.cpp), [`d3d12_command_allocator.hpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/d3d12/d3d12_command_allocator.hpp), [`d3d12_command_list.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/d3d12/d3d12_command_list.cpp), [`d3d12_root_signature.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/d3d12/d3d12_root_signature.cpp)):
+    - Added MRC `MullionPendingCounterSamples` boundary counter sampling fallback (`AtDrawBoundary` / `AtDispatchBoundary` / `AtBlitBoundary` + `endEncoding`) when stage-boundary sampling is unsupported; capped `TimestampSamples::Take` limit probe at `4096` (preventing 4 GB AMD allocations / timeouts).
+    - Enforced `min_gpu_buffer_alignment = 32` on `!Apple7` in `AllocateGPUHeap`, `PopulateVertexBufferTable`, and `UploadQwords` (`kMaxUploadQwords = 68`).
+  - **AMD Driver Workarounds & Gating** ([`d3d12_command_list.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/d3d12/d3d12_command_list.cpp), [`winemetal_unix.c`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/winemetal/unix/winemetal_unix.c), [`d3d12_command_allocator.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/d3d12/d3d12_command_allocator.cpp), [`d3d12_command_queue.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/d3d12/d3d12_command_queue.cpp), [`mullion_context.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/mullion/mullion_context.cpp), [`d3d12_pipeline_graphics.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/d3d12/d3d12_pipeline_graphics.cpp), [`d3d11_state_object.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/d3d11/d3d11_state_object.cpp), [`d3d11_shader.hpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/d3d11/d3d11_shader.hpp), [`d3d12_texture.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/d3d12/d3d12_texture.cpp), [`mullion_command.hpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/mullion/mullion_command.hpp), [`mullion_format.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/mullion/mullion_format.cpp)):
+    - Emitted singular `setViewport:` / `setScissorRect:` when `num_viewports <= 1 && num_scissors <= 1` on `!Apple7` to avoid `AMDRadeonX6000MTLDriver` multi-scissor full-RT shadow cache bug (`d3d12_draws`).
+    - Split compute indirect resolver and `executeCommandsInBufferIndirect` across separate `MTLComputeCommandEncoder` passes (`MTLFence`-ordered) on `!Apple7` (`d3d12_indirect`).
+    - Replaced MetalFX `MTLFence` sync with `MTLSharedEvent`/`barrierOnQueue` signal+wait barriers in D3D12 `Upscale` and D3D11 `SpatialUpscale`/`TemporalUpscale` (`d3d12_metalfx`, `d3d11_metalfx`), plus `MTLMatrixLayoutColumnMajor` default and `TemporalScaler` scale clamping.
+    - Gated hardware `alphaToCoverageEnabled` on `WMTGPUFamilyApple7` so Mullion emits its shader A2C epilogue (`d3d12_sample_mask`), gated `ShaderBlend` / `OutputMergerLogicOp` / `VRS` / discrete DS-MSAA `CpuInvisible` placement cleanly, and enabled FL12 without sparse/LogicOp.
+- **63-Test Win32/Wine Sweep Progression (`AMD Radeon RX 6750 GRE`, `build/test-cxwine`)**:
+  - Phase 3A Baseline: **`31 PASS, 3 SKIP, 27 FAIL, 0 CRASH, 2 TIMEOUT`**
+  - Phase 3B (`phase3b_results.json`): **`35 PASS, 3 SKIP, 23 FAIL, 0 CRASH, 2 TIMEOUT`** (+4 gained: `d3d12_depth_formats`, `d3d12_depth_copy`, `d3d12_mesh`, `d3d12_tessellation`)
+  - Phase 3C Sweep (`phase3c_results.json`): **`44 PASS` by exit code (`43` genuine + `dxgi_adapter` 23/24 checks; standalone rerun `dxgi_adapter.exe` returned `rc=1` due to hardcoded `wcsstr(desc.Description, L"Apple")` test check), `3 SKIP`, `16 FAIL`, `0 CRASH`, `0 TIMEOUT`**.
+  - Final Staged Build Sanity Verification (`task-2159` & `task-2163`, all **`rc=0`** on clean committed source):
+    - `d3d12_draws`, `d3d12_indirect`, `d3d12_metalfx`, `d3d11_metalfx`, `d3d12_queries`, `d3d12_sample_mask`, `d3d12_wave_float`, `d3d12_custom_readback`, `d3d12_heap`, `d3d12_tessellation`, `d3d12_geometry`.
+- **`MTL_DEBUG_LAYER=1` Audit**: Verified **zero Metal API validation errors** and **`rc=0`** across `d3d12_draws`, `d3d12_indirect`, `d3d12_metalfx`, `d3d11_metalfx`, `d3d12_queries`, and `d3d12_sample_mask`.
+- **Alloy Cross-Checks (`build/alloy-tests`, final build `rc=0`)**:
+  - `hello_triangle.exe --selftest`: **`158.7 fps`, `selftest PASS`** (`rc=0`).
+  - `hello_samples.exe texture --frames 120`: **`1748 texels checked (874 black, 874 white), 0 wrong`, `PASS (120 frames)`** (`rc=0`).
+  - `hello_samples.exe constbuffers --frames 120`: **`offset 0.600, centroid (85,84,86)`, `PASS (120 frames)`** (`rc=0`).
+- **Remaining 3 SKIP & Non-Pass Categorization (`AMD Radeon RX 6750 GRE`)**:
+  - **`SKIP` (`3`)**: `d3d12_logic` (OutputMergerLogicOp gated on `Apple7`), `d3d12_alias_chain`, `d3d12_alias_submissions` (placed sparse unsupported).
+  - **Upstream Test/Apple-GPU Assumptions (`5`)**: `dxgi/dxgi_adapter` (23/24 pass; expects `"Apple"` name), `d3d12_depthbounds` (cases 0–20 pass; case 21 needs `ConservativeRasterizationTier`), `d3d12_vrs` (expects `reportEmulatedFeatures=true`), `d3d12_raytracing` (expects Tier 1.1; GPU supports Tier 1.0 compute RT), `d3d12_archive_memory` (RSS growth heuristic >2x archive size on AMD), plus `d3d11/d3d11_depth_stencil` (Wine `d3dcompiler_47.dll` fails `SV_DepthLessEqual` `E5013`).
+  - **Hardware / Driver Numerics & Presentation (`5`)**: `d3d12_blending` (AMD hardware `-0.0` canonicalized to `+0.0`), `d3d12_clear_values` (`224` vs `224.61` sRGB clear truncation), `d3d12_depth_stencil` (`D24_UNORM_S8_UINT` emulated equality boundary on `0x400000`), `d3d12_atomic64_fallback` (`aliased_add` lock contention), `dxgi/dxgi_present` (missing vblank QPC on frame statistics).
+  - **AMD Metal Driver / `MTLCompilerService` Mesh & GS Emulation Limits (`6`)**: `d3d12_mesh` (GPU timeout in indirect-mesh sequence without `MULLION_D3D12_GPU_ERRORS=1`, passes 3/3 with `MULLION_D3D12_GPU_ERRORS=1`), `d3d12_mesh_groups`, `d3d12_streamout`, `d3d11/d3d11_formats` (`XPC_ERROR_CONNECTION_INTERRUPTED`), `d3d10/d3d10_draw` (streamout DrawAuto zeros), `d3d12_rayquery` (`supportsRaytracingFromRender == false`).
+- **Host CrossOver & Symlink Integrity**: Verified zero symlinks into `/Applications/CrossOver.app` and `codesign --verify --deep --strict /Applications/CrossOver.app` exited `0`.
+
+### Phase 4 (Completed: 2026-11-22)
+- **Engine Compatibility Patch (`engine/mullion`, branch `x86-d3dmetal`, commit `0809b6044ead7fbe8a5d74d0b6cd3fd7dc98a03b`)**:
+  - [`dxgi.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/dxgi/dxgi.cpp) & [`nvapi.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/nvapi/nvapi.cpp): Added `D3DM_ENABLE_METALFX` fallback when `MULLION_ENABLE_NVEXT` is unset.
+  - [`d3d12_device.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/d3d12/d3d12_device.cpp): Added `D3DM_SUPPORT_DXR=0` fallback when `MULLION_D3D12_RAYTRACING` is unset (`D3D12_RAYTRACING_TIER_NOT_SUPPORTED`).
+  - Rebuilt with `ninja -C engine/mullion/build-x86_64` and installed cleanly into [`build/install-x86`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/build/install-x86).
+- **CrossOver 26.3 `cxcompatdb.so` Discovery (`set_graphics_backend`)**:
+  - Inspected `/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/lib/wine/x86_64-unix/cxcompatdb.so`: `d3dmetal` and `dxmt` reject native Intel `x86_64` (`sysctl.proc_translated == 0`) and fall back to `wined3d`; `dxvk` has no Rosetta check and prepends `$CX_ROOT/lib/dxvk` then `$CX_ROOT/lib/vkd3d-proton`.
+- **GPTK-x86 Tooling, Native Probe & Packaging Deliverables**:
+  - [`gptk_x86_doctor.m`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/tools/gptk-x86/src/gptk_x86_doctor.m) -> compiled [`gptk-x86-doctor`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/tools/gptk-x86/bin/gptk-x86-doctor) (`-Wall -Wextra -Werror`, native x86_64 ObjC/ARC, guards `newResidencySetWithDescriptor:` on `Apple7` and `supportsPlacementSparse` on `Apple9`).
+  - [`gptk-x86`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/tools/gptk-x86/gptk-x86) CLI (`doctor`, `install`, `uninstall`, `status`, `run`, `cache status/clean/export/import`, lossless `cxbottle.conf` editor, CrossOver bundle write guard) + [`gameportingtoolkit-x86`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/tools/gptk-x86/gameportingtoolkit-x86).
+  - [`package-release.sh`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/tools/package-release.sh) & [`GPTK_X86_GUIDE.md`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/docs/GPTK_X86_GUIDE.md).
+  - Generated release bundle: `build/dist/D3DMetal-x86-v0.5-alpha.4-87-g0809b60-macos-x86_64.tar.gz` (SHA-256: `e28eba0071ca571f3785d0d9fb50b8cb718854bffbc1ccad4e3b7b320d3907bc`).
+- **End-to-End Verification (`AMD Radeon RX 6750 GRE`, macOS `26.7.2`)**:
+  - `gptk-x86 doctor` & `gptk-x86-doctor --json` & `MTL_DEBUG_LAYER=1 gptk-x86-doctor`: all exited `0` (reported RX 6750 GRE `0x1002:0x73df`, `Mac2`, `Metal3`, non-UMA, `Tier 1.0 (Compute)` DXR, MetalFX Spatial+Temporal, `MTLBinaryArchive` OK).
+  - Safety guard: `gptk-x86 install --wine /Applications/CrossOver.app/...` refused with exit `1`.
+  - Real CrossOver 26.3 `bin/wine` isolated bottle (`gptk_e2e` + `CX_ROOT` overlay):
+    - `d3d12_draws.exe` -> `rc=0` (`passed:0 wrong values over4 views and6 draws`)
+    - `d3d12_metalfx.exe` -> `rc=0` (`passed:0 wrong results`, `Vendor extension enabled: NVEXT`)
+    - `hello_triangle.exe --selftest` with `MTL_HUD_ENABLED=1` -> `rc=0` (`144.1 fps`, `selftestPASS`, `libMTLHud` active)
+    - Verified `shaders_310.v126.db` + `pipelines_310_v126_{0,1,2}.metallib` populated in custom `--cache-dir`, and `uninstall --crossover` restored original `cxbottle.conf` byte-for-byte (SHA-256 `5cfe43a3...`).
+  - Standard Wine root/prefix E2E & Apple GPTK fallbacks:
+    - `install --wine --prefix`, `status --wine`, `run --wine` (`d3d12_draws.exe` `rc=0`), `D3DM_ENABLE_METALFX=1` (`NVEXT` enabled, `d3d12_metalfx.exe` `rc=0`), `D3DM_SUPPORT_DXR=0` (`d3d12_raytracing.exe` reported `tier0`), `gameportingtoolkit-x86 --dry-run` (`rc=0`), `uninstall --wine` (restored `dxgi.dll` SHA-256 `43adf30f...`).
+  - `gptk-x86 cache` round-trip: `status` -> `export` (`16.31 KiB`) -> `clean --all` -> `import` restored `.db` + `.metallib` cleanly.
+  - Standalone tarball unpack verification: all 15 files passed `shasum -a 256 -c SHA256SUMS.txt`; unpacked `bin/gptk-x86 doctor` exited `0`.
+  - CrossOver integrity after cleanup: `codesign --verify --deep --strict /Applications/CrossOver.app` exited `0`.
+
+### Phase 5 (Completed: 2026-11-22)
+- **Residency Optimization & Performance Profiling (`engine/mullion`, branch `x86-d3dmetal`, commit `b84266ff46dfc8cffaf8ee802dde49d37fa2c7b6`)**:
+  - [`winemetal_unix.c`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/winemetal/unix/winemetal_unix.c), [`winemetal.h`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/winemetal/winemetal.h), [`winemetal_thunks.h`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/winemetal/winemetal_thunks.h), [`winemetal_thunks.c`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/winemetal/winemetal_thunks.c), [`Metal.hpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/winemetal/Metal.hpp):
+    - Implemented `classify_mtl_allocation` class cache, generation-tracked `MullionFallbackResidencySet`, `MullionQueueResidencyState` with 64-slot `(cmdbuf_ptr, applied_gen)` command-buffer residency deduplication + `clear_cmdbuf_fallback_residency` on `commandBuffer` / `commit` (opt-out: `MULLION_RESIDENCY_PER_ENCODER=1`), `WMTGetFallbackResidencyStats`, and atomic `pending_counter_samples_active` fast guard in `_MTLCommandEncoder_endEncoding`.
+  - Native AMD RX 6750 GRE Metal probes proved `MTLIOAccelCommandBuffer` pins `useResources:` command-buffer-wide (`8.0×` wall / `10.2×` encode / `13.0×` under `MTL_DEBUG_LAYER=1` for 1,033 resources across 32 encoders), while a `7.86M`-pixel hazard test (`7,864,320` bad pixels without fences) confirmed `MTLFence` cross-encoder barriers are strictly mandatory on untracked AMD RDNA2 resources.
+  - Microbenchmarks ([`d3d12_overhead_bench.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/tools/bench/d3d12_overhead_bench.cpp) -> `build/bench/d3d12_overhead_bench.exe`, `build/test-cxwine` + `build/test-prefix`, see [`PHASE5_BENCHMARKS.md`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/docs/PHASE5_BENCHMARKS.md)):
+    - `residency_passes` (53 res, 2,560 encoders): BEFORE `122.466 ms` -> AFTER `PER_ENCODER=1` `140.661 ms` -> AFTER once-per-cmdbuf **`121.427 ms`** (`1.16×` vs `PER_ENCODER=1`; Stock CrossOver `vkd3d+MoltenVK` `46.889 ms`).
+    - `residency_heavy` (536 res, 2,560 encoders): `PER_ENCODER=1` `276.415 ms` -> once-per-cmdbuf **`148.505 ms`** (**`1.86×`** speedup; 53→536 resource delta reduced `+135.75 ms` -> `+27.08 ms`).
+    - `draw_calls` (120,000 draws): BEFORE `55.117 ms` -> AFTER **`46.754 ms`** (`2,566,625.3 draws/s`, `-15.2%`, faster than Stock CrossOver `52.351 ms`).
+    - `pso_compile` (16 PSOs): AFTER `NoCache=38.646 ms`, `Populate=19.820 ms`, `Warm1=18.424 ms`, **`Warm2=6.351 ms`** (`0.397 ms/pso`).
+    - Alloy: `hello_triangle --selftest` improved **`144.9 fps` -> `148.8 fps`** (Stock CrossOver `149.4 fps`); `hello_samples constbuffers` & `texture` (`1748` texels, `0` wrong) **PASS**.
+- **Release Extended Metal Performance HUD**:
+  - Updated [`mullion_info.hpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/mullion/mullion_info.hpp), [`mullion_info.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/mullion/mullion_info.cpp), [`mullion_hud_state.hpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/mullion/mullion_hud_state.hpp), [`mullion_hud_state.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/mullion/mullion_hud_state.cpp), [`d3d12_device.hpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/d3d12/d3d12_device.hpp), [`d3d12_command_queue.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/d3d12/d3d12_command_queue.cpp), [`d3d12_swapchain.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/d3d12/d3d12_swapchain.cpp), and [`d3d11_swapchain.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion/src/d3d11/d3d11_swapchain.cpp).
+  - Verified live `MTL_HUD_ENABLED=1 MULLION_HUD_LOG=1` output: `HUD[D3DMetal-x86 | D3D12 FL_12_1 | Metal 3]: FPS: 157.2 (6.36 ms) | GPU: 0.02 ms || VRAM: 38/12272 MB (Non-UMA) | PSO: 1H/0M || Res: Batched(7R/0H) | MetalFX: Ready | DXR: T1.0`, `D3DM_SUPPORT_DXR=0` switching to `DXR: Off`, `MULLION_HUD_EXTENDED=0` emitting `0` lines, and `MTL_DEBUG_LAYER=1 MTL_HUD_ENABLED=1` exiting `0` with zero validation errors.
+- **`GPTK-x86 Patcher.app` & CLI Enhancements**:
+  - Extended [`gptk-x86`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/tools/gptk-x86/gptk-x86) (`bottles [--json]`, `../runtime` auto-discovery, full ON/OFF toggle pairs on `install` and `run`, plus CrossOver `--native-vcruntime`/`--no-native-vcruntime` `HKCU\Software\Wine\DllOverrides` fix for UE5 VC++ 2015–2022 redist checks such as *Phantom Blade Zero*, verified compatible with macOS `/usr/bin/python3` 3.9.6).
+  - Built SwiftUI app [`apps/GPTK-x86-Patcher/`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/apps/GPTK-x86-Patcher/Package.swift), icon generator [`make-app-icon.swift`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/tools/make-app-icon.swift), and bundler [`build-app.sh`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/tools/build-app.sh) + [`package-release.sh`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/tools/package-release.sh) with inside-out `adhoc` signing (`codesign -s -` across `gptk-x86-doctor`, `winemetal.so`, and `.app` bundle), adding [`Localization.swift`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/apps/GPTK-x86-Patcher/Sources/GPTKx86Patcher/Localization.swift) for full `简体中文` / `English` dual-language UI and zero-overflow fixed-sidebar / wrapping switch layouts, plus the `Prefer Native VC++ 2015–2022 Runtime` bottle toggle in [`BottlesView.swift`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/apps/GPTK-x86-Patcher/Sources/GPTKx86Patcher/BottlesView.swift).
+  - Final Release Bundles (`v0.5-alpha.4-88-gb84266f`):
+    - `build/dist/D3DMetal-x86-v0.5-alpha.4-88-gb84266f-macos-x86_64.tar.gz` (SHA-256: `d1bb2a38b72826807c94101e1dc81fd5b3d66602697d1600e12984f86a6f9816`, `Signature=adhoc` on `gptk-x86-doctor` & `winemetal.so`, 15/15 `SHA256SUMS.txt` OK).
+    - `build/dist/GPTK-x86 Patcher.app` & `build/dist/GPTK-x86-Patcher-v0.5-alpha.4-88-gb84266f-macos-x86_64.zip` (SHA-256: `a458564509bb7e6295ae648a46a5f807534917fc44084b3b76ebf838b48ef571`, `Signature=adhoc` on outer `.app` + inner `gptk-x86-doctor` & `winemetal.so`, `codesign --verify --deep --strict` `rc=0`, `Mach-O 64-bit executable x86_64`).
+  - Final E2E & Regression Verification:
+    - Embedded CLI `doctor` & `bottles --json` resolved `Contents/Resources/runtime` with `GPTK_X86_RUNTIME_DIR` unset (`rc=0`); inside-out `codesign -dvv` confirmed `Signature=adhoc` on outer `.app`, `Contents/Resources/bin/gptk-x86-doctor`, `Contents/Resources/runtime/x86_64-unix/winemetal.so`, and tarball Mach-O binaries; live GUI launch smoke tests passed in both `zh-Hans` (`简体中文`) and `en` (`alive=True`); disposable `/tmp` CrossOver bottle round-trip verified stopped & live `--native-vcruntime` / `--no-native-vcruntime` (`reg query` + `user.reg` flush) and clean uninstall; `MTL_DEBUG_LAYER=1` passed (`rc=0`) across D3D12/D3D11/Alloy tests; full regression sweep (`10/10` tests) exited `0`; `/Applications/CrossOver.app` `codesign --verify --deep --strict` exited `0` (user's `Steam` and `通用软件容器` bottles left untouched).
+
+
+## 2026-11-23 02:09 +0800 · Phase 5 follow-up（《影之刃零》场景黑屏）
+
+- **候选 shader 修复与对照**：在 RX 6750 GRE / `AMDRadeonX6000MTLDriver` 实机上完成已发布 v126 与候选 v128 的对照。独立像素探针确认 16×16 全覆盖像素中 `simd_is_helper_thread()` 错误返回 `true`，旧 DXIL 64 位像素原子锁因此跳过真实像素；候选新增 `SM50_SHADER_FLAG_NO_HELPER_QUERY`，默认仅对设备名精确为 `AMD Radeon RX 6750 GRE` 且无 Apple7 family 的设备启用。活动 lane 的 count、sum/prefix、mask 断言恢复通过；helper 标记和 waterfall 语义仍有剩余诊断失败，不能据此宣称所有 AMD/Intel GPU 已兼容。
+- **缓存与构建**：`AIRCONV_VERSION` 已由正式版 `126` 提升到 `128`；执行 `/usr/local/bin/ninja -C engine/mullion/build-x86_64 -j 6`、Meson `install --no-rebuild`，并用 `tools/build-app.sh --runtime-dir "$PWD/build/install-x86" --candidate pbz-air128` 构建独立候选。候选包为 [`GPTK-x86 Patcher (pbz-air128).app`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/build/dist/GPTK-x86%20Patcher%20%28pbz-air128%29.app) 与 [`GPTK-x86-Patcher-v0.5-alpha.4-88-gb84266f-dirty-pbz-air128-macos-x86_64.zip`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/build/dist/GPTK-x86-Patcher-v0.5-alpha.4-88-gb84266f-dirty-pbz-air128-macos-x86_64.zip)。ZIP SHA-256：`c1e34f620204fd5fe381471e1729aa45dbd44feebf061a1f845de151f56a655b`。
+- **签名与隔离验证**：`.app`、内置 `gptk-x86-doctor` 与 `winemetal.so` 均为 ad-hoc 签名；`codesign --verify --deep --strict` 通过，Mach-O 架构为 `x86_64`。系统 Python 3.9.6 下内置 doctor 自动发现候选运行时，`zh-Hans` 与 `en` GUI 启动烟测均通过。隔离 CrossOver 配置中完成安装、状态校验、卸载和原配置恢复，未修改 `/Applications/CrossOver.app`。
+- **GPU 回归**：最终包中的 `d3d12_atomic64_pixels` 默认及 `MULLION_SHADER_CACHE=0 MTL_DEBUG_LAYER=1` 均 `EXIT=0` 且无错误；关闭新 flag 的 A/B 测试按预期重现 80 项错误、`EXIT=1`。`d3d12_ps_writes`、`d3d12_atomic64_parts`、`d3d12_visibility` 均通过；高争用计算原子在默认线程并发度仍不稳定，`MULLION_D3D12_THREADS_AT_ONCE=2048` 的诊断配置可通过，尚未作为默认修复。
+- **真实 Steam 容器部署**：停用游戏/Wine 后归档旧 v126 覆盖层及 `cxbottle.conf`，再通过候选 CLI 安装到 `Steam` 容器。当前状态命令为 `/usr/bin/python3 tools/gptk-x86/gptk-x86 status --crossover Steam --json`，结果为 `installed=true`、`airconv_version=128`、`checksum_ok=true`、`CX_GRAPHICS_BACKEND=dxvk`；保留 HUD、DXR 关闭、msync、原生 VC++ 和 GPU 错误诊断，缓存/日志分别位于 `build/pbz-regression/live-pbz-cache` 与 `build/pbz-regression/live-pbz-log`。回滚归档位于 [`live-backup-v126`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/build/pbz-regression/live-backup-v126)。
+- **当前结论/待办**：用户截图已确认游戏可进入画面但 3D 场景主体黑屏；候选已部署但尚未完成从 Steam 进入与原截图相同存档/位置的实机场景复测。因此像素 helper 查询缺陷是已验证的高可信根因线索，尚不能作为最终游戏修复结论。下一步只做同场景复测；若仍黑屏，保留 `live-pbz-log`、`live-pbz-cache`，重点检查 PSO/Metal 编译失败、设备丢失、可见性 pass 与 RenderThread/延迟编译阻塞。
+
+
+## 2026-11-23 Phase 5 Follow-up：PBZ M0–M1
+
+- **M0 源码与产物**：根仓库 `main` 初始化后无提交/暂存；引擎基于 `b84266ff46dfc8cffaf8ee802dde49d37fa2c7b6`，原有 10 个修改保留。可恢复差异 SHA-256 `640cca0a2aef62ff2bf05fcf70c5d2a408ee2b91c42db968e71ef529e31c65f8`，`git apply --reverse --check` 退出 0（仅检查）。正式 v126 和独立 v128 候选包指纹复核一致；`shasum -a 256 -c` 校验旧 v126 回滚文件，两项 `OK`。
+- **M0 Steam 基线**：`/usr/bin/python3 -B tools/gptk-x86/gptk-x86 status --crossover Steam --json` 退出 0，`installed=true`、`airconv_version=128`、`checksum_ok=true`；Steam AppID `4115450`、BuildID `26367565`。源码/CLI v129 和暂存模块不等于该部署，磁盘哈希也不等于进程加载轨迹。原日志和缓存保持原址。
+- **M1 实机与历史回读**：`MTL_DEBUG_LAYER=1 gptk-x86-doctor --json` 在标准系统 `PATH` 和 15 秒上限下退出 0，确认 RX 6750 GRE（Mac2、Metal 3、非 UMA）。历史 `task-4928` 的 `dxil narrow` 读取普通与索引邻接共 80/80 正确且退出 0，补正原路线报告的“回读未知”；`task-4935` 的 v128 `dxil distances` 读回 80 项不匹配并退出 1。更早的两个 v129 诊断配置各通过五个正例，默认裁剪配置仍失败。DXBC 与距离负例尚未验证。
+- **M1 应用日志**：普通 varying 超限 118 条/33 种 hash 组合；GS 缺字段 10 条/10 种；compute XPC 中断 10 条/10 种。不是唯一 PSO 数，也没有同场景、加载模块与字体管线的闭环证据。
+- **交付与门禁**：[PBZ M0–M1 基线与能力矩阵](docs/PBZ_M0_M1_BASELINE.md)包含完整指纹、回读口径、原始证据与验收标准。此次只整理证据与文档，未改业务代码、构建、部署、启动 PBZ 或改 Steam 容器与 CrossOver；下一步等待 M2 单独批准。
