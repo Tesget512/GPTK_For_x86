@@ -12,6 +12,12 @@
 
 ## Log Entries
 
+### 2026-11-23 L1 ExecuteIndirect 双模式 GPU 回读通过
+
+- 从 `b62f840` 新开 `test/dxil-l1-indirect-animated-20261123`。用原 `OnUpdate` 将初始场景推进到第 190 次更新，正常执行首个绘制帧；记录原 GPU 裁剪计数，不改变着色器、项目、资产或引擎，也不调整比较阈值。Windows `Release|x64` 0 警告/错误，16 个导出哈希一致，DXIL payload 与原版相同。
+- [开启裁剪](build/dxil-mainline-20261123/parallels-system.jgZmKF/next-samples/animated/compare-indirect-on.json)：两端 GPU 计数均为 **456 / 1,024**，各 229,255 非清屏像素，中心裁剪窗外完全清屏；RGB MAE 0.01237/255。[关闭裁剪](build/dxil-mainline-20261123/parallels-system.jgZmKF/next-samples/animated/compare-indirect-off.json)：两端均在两侧外带绘制，RGB MAE 0.02834/255，15 像素覆盖掩码差。各轮正常退出并核对模块和帧哈希。
+- DynamicIndexing、ExecuteIndirect、Multithreading 均有固定帧参考证据，详见 [L1 验收](docs/L1_MICROSOFT_SAMPLES.md)。参考为 Windows WARP 软件路径；不等于 Windows 实卡对照、长时间稳定性或性能验证，MiniEngine 单独验收。
+
 ### 2026-11-23 L1 Multithreading 回读通过；ExecuteIndirect 起始帧不具备验收条件
 
 - 在 `test/dxil-l1-next-readbacks-20261123` 构建两个独立观测版，`Release|x64` 均 0 警告、0 错误。每例 16 个 Windows 导出哈希一致，着色器的 `DXIL` chunk 和 `SquidRoom.bin` 与原构建一致。两端各三轮均完成 1280×720 RGBA8 GPU 回读且正常退出；已核对来宾传输哈希和 Mac 实际模块路径/哈希。

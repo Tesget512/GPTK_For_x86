@@ -47,21 +47,63 @@ def instrument(src, name):
         edit('Win32Application.cpp', f'pSample->{operation}(static_cast<UINT8>(wParam));', '(void)wParam; // Fixed-frame test ignores live input.')
 
     if name == 'D3D12ExecuteIndirect':
+        edit(header, '    FrameReadback m_readback;', '''    FrameReadback m_readback;
+    Microsoft::WRL::ComPtr<ID3D12Resource> m_countReadback;
+    UINT m_animationUpdates = 0;''')
         edit(code, '    LoadAssets();\n}', '''    LoadAssets();
     if (GetEnvironmentVariableW(L"L1_CULL_OFF", nullptr, 0))
         OnKeyDown(VK_SPACE); // Same toggle as the original sample.
+    // All triangles start left of the culling window. Advance only the original
+    // CPU animation; the first paint calls OnUpdate once more before rendering.
+    for (UINT i = 0; i < 189; ++i)
+        OnUpdate();
     fprintf(l1Log, "L1_INIT_OK culling=%d\\n", m_enableCulling);
 }''')
+        edit(code, 'void D3D12ExecuteIndirect::OnUpdate()\n{', '''void D3D12ExecuteIndirect::OnUpdate()
+{
+    ++m_animationUpdates;''')
         edit(code, '    // Describe and create the command queues.', '''    LogAdapter(l1Log, factory.Get(), m_device.Get());
     // Describe and create the command queues.''')
         edit(code, '        MoveToNextFrame();', '''        const UINT64 submittedFence = m_fenceValues[m_frameIndex];
         MoveToNextFrame();
         m_readback.Save(l1Log, m_device.Get(), m_fence.Get(), submittedFence, m_fenceEvent);
+        fprintf(l1Log, "L1_ANIMATION updates=%u\\n", m_animationUpdates);
+        if (m_enableCulling)
+        {
+            void* mapped = nullptr;
+            const D3D12_RANGE read = {0, sizeof(UINT)};
+            ThrowIfFailed(m_countReadback->Map(0, &read, &mapped));
+            const UINT count = *static_cast<const UINT*>(mapped);
+            const D3D12_RANGE written = {0, 0};
+            m_countReadback->Unmap(0, &written);
+            fprintf(l1Log, "L1_INDIRECT_COUNT gpu=%u max=%u\\n", count, TriangleCount);
+            if (!count || count >= TriangleCount)
+                throw std::runtime_error("Expected a nonempty, partially culled command buffer");
+        }
+        else
+            fprintf(l1Log, "L1_INDIRECT_COUNT gpu=unused max=%u\\n", TriangleCount);
         PostQuitMessage(0);''')
         edit(code, '''        barriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
 
         m_commandList->ResourceBarrier(_countof(barriers), barriers);''', '''        barriers[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        if (m_enableCulling)
+            barriers[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
         m_commandList->ResourceBarrier(_countof(barriers), barriers);
+        if (m_enableCulling)
+        {
+            // Observe the exact counter already consumed by ExecuteIndirect,
+            // on the graphics queue after its original wait on compute.
+            const auto heap = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_READBACK);
+            const auto desc = CD3DX12_RESOURCE_DESC::Buffer(sizeof(UINT));
+            ThrowIfFailed(m_device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&m_countReadback)));
+            auto* processed = m_processedCommandBuffers[m_frameIndex].Get();
+            m_commandList->CopyBufferRegion(m_countReadback.Get(), 0, processed,
+                CommandBufferCounterOffset, sizeof(UINT));
+            const auto reset = CD3DX12_RESOURCE_BARRIER::Transition(processed,
+                D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+            m_commandList->ResourceBarrier(1, &reset);
+        }
         ID3D12Resource* target = m_renderTargets[m_frameIndex].Get();
         m_readback.Copy(m_device.Get(), m_commandList.Get(), target);
         const auto toPresent = CD3DX12_RESOURCE_BARRIER::Transition(target,

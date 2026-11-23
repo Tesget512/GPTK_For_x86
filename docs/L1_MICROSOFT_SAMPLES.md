@@ -31,6 +31,19 @@
 - **ExecuteIndirect 起始帧不足以验收**：[开启裁剪](../build/dxil-mainline-20261123/parallels-system.jgZmKF/next-samples/fixed/compare-indirect-on.json)时两端都只读到清屏；[关闭裁剪](../build/dxil-mainline-20261123/parallels-system.jgZmKF/next-samples/fixed/compare-indirect-off.json)时都只有左侧 25,909 个非清屏像素。两种结果均被比较器拒绝，不能算引擎错误或通过。场景的初始横向偏移为 `[-5,-1.5]`，随样例的 `OnUpdate` 向右推进。
 - [成对比较工具](../tools/l1/compare_next_frames.py)要求 1280×720 紧密 RGBA8、足量非清屏像素/颜色/块，比较完整帧 RGB 和 alpha MAE（各 ≤0.75/255）、任一通道误差超过 2 或 8 的比例（≤1% / 0.5%）、非清屏掩码差（≤0.5%）以及 8×6 网格各通道 MAE（≤2/255）。间接绘制路径额外检查中心裁剪 `[320,960)`（开启时两侧必须清屏，关闭时两个外侧带各 ≥1,000 非清屏像素）。Multithreading 使用实际黑色清屏值，直接比较 alpha 而不假定其为 255。[Multithreading JSON](../build/dxil-mainline-20261123/parallels-system.jgZmKF/next-samples/fixed/compare-threads.json)：RGB MAE **0.30053/255**，alpha MAE **0**，24 像素掩码差，最大块误差 **0.77901/255**。
 
+### ExecuteIndirect：推进原动画后双模式通过
+
+首帧纯清屏源自测试选点：三角形从左侧入场。[新版观测生成器](../tools/l1/instrument_next_samples.py)保留 `srand(1)`，用原 `OnUpdate` 在初始化后推进 189 次，再由首个 `WM_PAINT` 正常执行一次更新和原渲染。仅在原 `ExecuteIndirect` 之后、同一 graphics queue 上复制它刚消费的 UAV 计数（保留原 compute → graphics fence），并等待该帧提交 fence 后读取。关闭裁剪仍走原 `OnKeyDown(VK_SPACE)`，使用原始命令缓冲，无计数缓冲。没有替换着色器、draw 或运行时，也没有放宽比较门槛。
+
+| 模式 | 路径验证（WARP / Radeon） | 1280×720 RGBA8 对照 |
+| --- | --- | --- |
+| 开启 GPU 裁剪 | 两端 `gpu=456 max=1024`、各 229,255 非清屏像素；`[320,960)` 外完全清屏 | [通过](../build/dxil-mainline-20261123/parallels-system.jgZmKF/next-samples/animated/compare-indirect-on.json)：888,775 / 921,600 像素完全一致，RGB MAE 0.01237/255，alpha 无差异，掩码完全一致 |
+| 关闭 GPU 裁剪 | 两端 `gpu=unused max=1024`；两外侧带非清屏数 WARP `[98,538, 92,152]` / Radeon `[98,523, 92,152]` | [通过](../build/dxil-mainline-20261123/parallels-system.jgZmKF/next-samples/animated/compare-indirect-off.json)：852,955 / 921,600 像素完全一致，RGB MAE 0.02834/255，alpha 无差异，15 像素掩码差 |
+
+[构建与导出](../build/dxil-mainline-20261123/parallels-system.jgZmKF/next-samples/animated/build-and-export.log)：同一 Windows `Release|x64`、0 警告/错误、16 个跨端 SHA-256 匹配，三份 SM 6.0 `DXIL` chunk 与原版相同。[模块、输入、计数和帧哈希](../build/dxil-mainline-20261123/parallels-system.jgZmKF/next-samples/animated/verified-inputs-and-runs.json)；[Windows 启动脚本](../build/dxil-mainline-20261123/parallels-system.jgZmKF/next-samples/animated/run-warp.cmd)、[Mac 启动脚本](../build/dxil-mainline-20261123/parallels-system.jgZmKF/next-samples/animated/run-mac.sh)。四轮均记录 `updates=190`、`L1_READBACK_OK`、`L1_EXIT 0` 和 `L1_CHILD_EXIT 0`。
+
+**阶段边界：**三个独立桌面样例已通过各自的固定帧软件参考对照。不是逐字节一致、Windows 实卡或性能结论；MiniEngine 及其他独立门槛仍需验证。
+
 ## 固定输入
 
 - 仓库：[microsoft/DirectX-Graphics-Samples](https://github.com/microsoft/DirectX-Graphics-Samples)，固定提交 `68a2b1e97f71642924e74c7757ca21756ad221b5`，不使用浮动分支产物。
