@@ -94,7 +94,9 @@
 | compute PSO | 未知独立中间产物 | 失败 | 未知 / 未知 | 10 条、10 种 hash，重试后编译服务 XPC 中断。不能据此定为 GPU hang。[例](/Users/tesget/Downloads/GPTK_For_IntelChip/build/pbz-regression/live-pbz-log/PBZ_d3d12.log:4405) |
 | 字体/UI | 未知 | 未知 | 未知 / 未知 | 没有相同文本的 glyph、atlas 与 UI 像素链路。截图的 `E` 不验证字体回退或字形材质。 |
 
-## 下一审批门：只进入 M2
+## 历史建议：M2 及后续阶段
+
+> 此节保留 M0–M1 交付时的建议。审批及用例归属以 [新版路线图](../PLAN.md)为准：下一次仅请审批 M2A 的契约和独立合成复现；距离用例归 M3，游戏验收归 M6。
 
 建议先重构普通 VS→PS 的显式接口契约：阶段读写掩码、类型与插值、系统值及字段/分量预算、普通与邻接共享的校验，以及绑定版本和真实 GPU 能力的缓存键。优先以合成管线验证，不把 GS、compute、UI 和 Steam 部署混入同一变更。
 

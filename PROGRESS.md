@@ -176,3 +176,9 @@
 - **M1 实机与历史回读**：`MTL_DEBUG_LAYER=1 gptk-x86-doctor --json` 在标准系统 `PATH` 和 15 秒上限下退出 0，确认 RX 6750 GRE（Mac2、Metal 3、非 UMA）。历史 `task-4928` 的 `dxil narrow` 读取普通与索引邻接共 80/80 正确且退出 0，补正原路线报告的“回读未知”；`task-4935` 的 v128 `dxil distances` 读回 80 项不匹配并退出 1。更早的两个 v129 诊断配置各通过五个正例，默认裁剪配置仍失败。DXBC 与距离负例尚未验证。
 - **M1 应用日志**：普通 varying 超限 118 条/33 种 hash 组合；GS 缺字段 10 条/10 种；compute XPC 中断 10 条/10 种。不是唯一 PSO 数，也没有同场景、加载模块与字体管线的闭环证据。
 - **交付与门禁**：[PBZ M0–M1 基线与能力矩阵](docs/PBZ_M0_M1_BASELINE.md)包含完整指纹、回读口径、原始证据与验收标准。此次只整理证据与文档，未改业务代码、构建、部署、启动 PBZ 或改 Steam 容器与 CrossOver；下一步等待 M2 单独批准。
+
+## 2026-11-23 通用转译路线修订（仅规划）
+
+- **基线与保全**：根仓库从 `1d45009` 开 `docs/contract-driven-roadmap`；引擎仍为 `x86-d3dmetal` / `b84266ff46dfc8cffaf8ee802dde49d37fa2c7b6`。用 `git --no-optional-locks -C engine/mullion diff HEAD --no-ext-diff --no-textconv --binary --full-index` 与 M0 快照经 `cmp` 比对，退出 0，原有 10 个文件的差异保持不变。
+- **复用点核对**：用 `git -C engine/mullion show b84266ff:tests/d3d12/d3d12_varyings.cpp` 核对干净基线，已有普通 `many`、`kinds`、`narrow`、`pair`、`distances`，无单独的索引邻接用例；现有测试前端可以选择 DXBC SM5.1 与 DXIL SM6.0。M2 继续复用 graphics PSO、airconv 签名解析及现有缓存，不新增转译层。
+- **交付与审批**：[新版路线图](PLAN.md)将 M2 拆为契约与合成复现、共享阶段接口、缓存与默认路径验收，并明确各自的 Git 检查点和停线条件。距离、GS/mesh、compute、字体分别验证，PBZ 留在应用验收。下一次只请审批 M2A。此轮仅修订文档，未改运行时或测试代码，未构建、运行 GPU 测试、访问 Steam 或改动部署。

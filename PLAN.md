@@ -58,16 +58,45 @@ Extend the Game Porting Toolkit (GPTK) ecosystem to `x86_64` macOS 26 (Tahoe) wi
 - [x] Build self-contained native macOS SwiftUI app `build/dist/GPTK-x86 Patcher.app` (`apps/GPTK-x86-Patcher/`, `tools/build-app.sh`, `tools/make-app-icon.swift`) and extend `tools/gptk-x86/gptk-x86` (`bottles [--json]`, `../runtime` auto-discovery, full ON/OFF toggle pairs on `install` and `run`).
 - [x] Produce final signed `.app` `.zip` + `.tar.gz` bundles, complete E2E / GUI / `MTL_DEBUG_LAYER=1` / regression verification, and verify `/Applications/CrossOver.app` remains unmodified (`codesign --verify --deep --strict` exits `0`).
 
-### Phase 5 Follow-up · 《影之刃零》场景黑屏
+### Phase 5 Follow-up: 已记录的基线
 
-- [x] 在 RX 6750 GRE 上复现并隔离像素着色器的 64 位原子写入失败。
-- [x] 对照测试已发布运行时，核对像素 helper、波宽和高争用计算原子操作，确定候选补丁的适用范围；结果记录于 `PROGRESS.md`，候选默认仅门控 RX 6750 GRE。
-- [x] 同步缓存版本并构建独立的 ad-hoc 签名测试版，在隔离前缀验证安装、运行和卸载；候选版本为 `AIRCONV_VERSION=128`，使用独立缓存与日志目录。
-- [x] **M0 冻结基线**：记录源码快照、正式 v126、已部署 v128 与暂存 v129 的区别、Steam AppID/BuildID、模块哈希以及缓存/日志身份。未构建、部署或启动游戏。
-- [x] **M1 能力矩阵**：按设备、DXBC/DXIL 和管线分开记录转换、Metal PSO、提交和 GPU 回读。在 [M0–M1 基线与能力矩阵](docs/PBZ_M0_M1_BASELINE.md)记录历史勘误、未测试格和原始证据；完成矩阵不等于通过回归。
-- [ ] **M2 普通 VS→PS 阶段接口**：待单独批准。验证 DXBC/DXIL 的普通、索引邻接、字段/分量预算、距离正负例和冷热缓存，并对齐 PBZ 普通失败的 shader hash。
-- [ ] **M3 GS/mesh**：独立验真 GS、streamout、真实 AS/MS 和间接 mesh；单列无 GS 的 mesh-only 与 object+mesh 诊断路径。
-- [ ] **M4 compute 与同步**：按 shader hash 跟踪编译服务中断、有限重试和最终状态，独立验证跨 encoder 的显式同步。
-- [ ] **M5 字体/UI**：固定中英文字符串，分阶段验证字体回退、glyph、atlas 读回、采样/混合与最终像素。
-- [ ] **M6 游戏验收**：使用 `gptk-x86 run --crossover Steam` 以 AppID `4115450` 启动，不直接从游戏目录运行。相同存档、位置和设置至少三次限时复测，记录实际加载的 VC++、Steam API、D3D DLL、Unix 模块、缓存、三类 PSO 和场景/字体结果。
-- [ ] **M7 可选 Vulkan 对照**：仅在 provider 和必需能力获证后做独立探针，不接入 D3D12 主线。
+- [x] 在 RX 6750 GRE 上独立复现 DXIL 像素 helper 查询使 64 位原子写入被跳过；v128 候选仅门控该实测设备，波操作和高争用计算另列。
+- [x] 构建并隔离验证 v128 候选；保留正式 v126、Steam 磁盘部署 v128、暂存 v129 和未提交实验的区别。
+- [x] **M0 冻结基线、M1 能力矩阵**：[基线与能力矩阵](docs/PBZ_M0_M1_BASELINE.md)保留模块指纹、命令、历史回读及未验证项。历史 v129 `narrow` 的普通与索引邻接各 40/40 只覆盖一次 DXIL 诊断配置，不证明默认路径、DXBC、真 GS、compute 或游戏已通过。
+
+## 通用转译能力路线（待审批）
+
+### 主线与范围
+
+- **目标**：按 Windows、D3D 和 Metal 的接口契约建设通用转译层，优先完善 D3D12，复用 DXGI、Wine 和 Metal 底座，后续按各 API 的独立证据扩展。PBZ 仅在验收阶段提供真实负载。游戏身份、资产、场景和 shader hash 不参与实现选路；hash 只用于证据关联与缓存身份。
+- **保留现有边界**：Wine 处理 Win32、PE 装载和系统 API；DXGI/D3D12 与 Mullion 处理设备、资源、PSO 和提交；airconv 负责 DXBC/DXIL 到 AIR；Unix thunk 通向原生 Metal。保留 Metal 3、非 UMA、显式同步和隔离 overlay。先复用现有组件，不重写 Wine、不引入新的转译中间层。
+- **以真实能力为准**：复用现有设备查询；只在需要的 PSO 边界使用已验证的能力值。RX 6750 GRE 的 32 字段、124 分量（含系统值）是当前普通链接探针观察到的约束，不是所有 GPU 的统一上限。单独记录原生能力、已验证模拟、未知和不支持；查询到 API/Tier 不能当作回读通过。硬件门控须先有独立原生探针、最小作用范围和回归对照。
+
+### M2：普通阶段接口
+
+- [ ] **M2A，先定契约和最小复现（下一次审批仅覆盖此项）**。从干净 `b84266ff46dfc8cffaf8ee802dde49d37fa2c7b6` 开独立引擎分支和 worktree。复用 [varying 测试](engine/mullion/tests/d3d12/d3d12_varyings.cpp)和 [DXBC/DXIL 前端](engine/mullion/tests/d3d12/d3d12_test.hpp)，只补合成用例和断言，例如基线测试尚未覆盖的索引邻接；不搬入 v129 运行时代码。按规范为 DXBC（SM5.1）和 DXIL（SM6.0）明确普通 VS→PS、无 GS 的索引邻接、分量掩码与接口预算的预期。提交可重复的基线结果：输入、实际加载模块、最早失败阶段及预期和实测像素。装载失败、编译器缺失、跳过和超时需单列；若问题无法稳定复现或只在历史游戏日志出现，停下来复核，不写运行时补丁。
+- [ ] **M2B，统一普通 VS/PS 接口（另行批准）**。在 [现有 graphics PSO 路径](engine/mullion/src/d3d12/d3d12_pipeline_graphics.cpp)复用 airconv 的签名解析和反射，在 VS/PS 编译前形成一份两端共享的接口布局。按语义和索引匹配类型、实际读写分量及插值，区分系统值与用户数据；只删除消费者不需要且不影响固定功能的输出。只有复现确实超预算时，才在合法同类字段内做确定性打包。保持普通与索引邻接同一接口规则；不为解决预算而把普通 draw 改走 GS 或 mesh。覆盖合法贴边正例、不能合法装入 Metal 预算的字段与分量负例，以及不兼容签名；区分 D3D 输入违规与后端能力限制，不擅自填补缺失分量。
+- [ ] **M2C，缓存和默认路径验收（逐项提交）**。沿用 [现有 shader/PSO 缓存](engine/mullion/src/mullion/mullion_shader_cache.cpp)，核对键和设备命名空间，只补尚未覆盖、确实影响产物的依赖。改动代码生成时递增 `AIRCONV_VERSION`，同步解析该版本的工具；不覆盖旧 v126/v128/v129 证据。RX 6750 GRE 上 DXBC、DXIL 的 `narrow` 分别要求普通 40/40、索引邻接 40/40；同时覆盖四个颜色分量、类型、插值及普通接口中保留的系统值。默认设置下，每种格式至少做 3 对冷、热缓存运行，分别在新进程填充和读取，实测命中、改变产物身份后不复用旧键，以及无缓存时输出一致。另用 Metal 验证层和既有 D3D12 基础用例复查；若改动共享代码，加入 D3D11/DXGI 冒烟对照。
+
+**M2 验收口径**：正例须有明确的像素断言、GPU 回读和成功退出；预期拒绝的用例须在预定阶段给出正确原因且不提交 draw，无需回读。D3D 合法但后端无法表达的输入记为能力限制，不算支持。历史 `PIXEL_CULL=all`、`CULL_MESH_ONLY=0` 仅供定位，不能替代默认验收；距离正负例归 M3。PBZ 普通 PSO 留到 M6 核对，只有已有合法可复现的同输入材料才额外做离线对照。缺少材料时标“未知”，既不阻塞合成验收，也不算游戏通过。
+
+### 后续独立里程碑
+
+| 阶段 | 首选路径 | 通过标准与边界 |
+| --- | --- | --- |
+| **M3：几何、裁剪与 mesh** | 先补负裁剪/剔除用例。分别验证普通 VS→PS 的适用裁剪、无 GS 的 mesh-only 与 object+mesh、真 GS/细分/streamout、真实 DXIL AS/MS 和间接 mesh；复用 M2 的数据定义，不强制共用装箱规则。 | 依据 API 验证正例输出、负例应保留及应剔除的像素、streamout 内容/计数、直接与间接子用例。缺失输入追溯合法生产者，不能任意填零。GPU timeout、XPC 和未支持组合单列，不改全局选路掩盖失败。 |
+| **M4：编译与同步** | 先利用 [compute PSO](engine/mullion/src/d3d12/d3d12_pipeline_compute.cpp)和 [现有延迟编译](engine/mullion/src/d3d12/d3d12_deferred_pipeline.hpp)打通按 shader/PSO 身份记录的阶段结果；单独对照同步/异步编译与 untracked 跨 encoder 可见性。 | 用有限时合成任务记录转换、Metal 编译、XPC、提交、读回、耗时及最终状态。只考虑有 API 依据的有限重试；不能取消的驱动调用不伪报成功或宣称已解决等待。在对应 encoder 验证显式 fence/事件，不把驻留等同同步，不以降低线程并发掩盖默认原子读回错误。 |
+| **M5：字体与 UI** | 用固定且可复现的中英文、字体集和窗口尺寸，复用 Wine 的字体路径，逐层检查字体回退、glyph、CPU 栅格、atlas 上传/回读、采样、混合及最终 UI。 | 三次一致的 glyph/像素结果；独立包含故意缺字和 atlas/渲染对照，定位第一个失败层。单独验证 UI，不等待 3D 主体恢复，不修改游戏字体或资源。 |
+| **M6：应用与通用回归** | 先跑现有 D3D12 测试与 Alloy（显式有限帧和超时）。另获授权后，用 `gptk-x86 run` 在 `Steam` 瓶内经 Steam 以 AppID `4115450` 启动；先核验启动参数、超时和进程收尾，不从游戏目录直启。 | 存档、位置和设置固定，限时复测至少 3 次。核对实际加载的 VC++、Steam API、D3D/Unix 模块、缓存与候选指纹；对比同输入普通、GS、compute 的错误及场景、字体结果。`Failed to load SteamAPI` 记为启动阻塞，不能用来判断渲染。未加载候选、缺少同场景基线或只见 HUD，均不能算通过。Steam 改装和回滚需另行授权。 |
+| **M7：可选对标，不是主线依赖** | DXVK、DXMT 只作为适用 D3D10/11 的对照；vkd3d-proton/MoltenVK 或 NVK 不引入当前 Metal 3 主线。 | 仅当目标设备有可核实 provider，并验证实际需要的 descriptor、robustness、push descriptor、稀疏/布局和 denorm 语义后，才独立评估 Vulkan。能力或维护成本不成立则停止。 |
+
+非目标 AMD/Intel GPU 没有实测就保留“未知”。新增设备或 D3D10/11、系统 API 能力时，先运行同一通用基准并逐层记录，不因某个游戏可启动而宣称扩大了兼容范围。功能和回读正确后才比较性能；不混入同一个修复提交。
+
+### Git 检查点与停线规则
+
+1. **开工前**：记录 API 契约、最小复现、已有入口、基线 commit、测试目标和超时；在所属仓库从已知基线开分支。引擎实验放独立 worktree、构建目录、Wine 前缀和日志/缓存目录。保留 v129 差异与原文件，不默认应用、提交、回退或 stash；不得写入正式 CrossOver、Steam 或旧证据。若需修改根仓库尚未跟踪的源码，先审查相应文件并建立独立范围的基线，不把整个未跟踪目录入库。
+2. **每个独立节点**：先核对差异及验证输出，再 `git add -- <paths>`、`git diff --cached --check`、`git commit`。建议分别交付“最小复现与预期”“阶段接口”“缓存契约与回归”；仅证据验证节点在根仓库提交 [PROGRESS.md](PROGRESS.md) 中的命令、环境、commit、结果与限制，不作空提交。源码、测试和项目文档按所有权入各自仓库，排除构建目录、缓存、游戏资产、工具链、原始日志和敏感信息。未获授权不推送。
+3. **遇阻即停**：如果最短路线必须叠加兼容层、引入大范围临时逻辑、借特定游戏数据改默认语义、虚报能力，或在已有探针和有限排查后仍无法稳定复现/规避挂起，停止该路线。报告最小复现、实际失败、原因的证据边界、已提交的回滚点与更简单的可选路线；未获方向不加变通逻辑。
+
+> [!IMPORTANT]
+> 计划修订不授权代码实现。首个审批只开放 M2A 的隔离分支、合成测试和实机验证；M2B/M2C 的运行时代码、M3 以后及 Steam 操作不随之获批。
