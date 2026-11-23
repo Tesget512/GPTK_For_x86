@@ -74,7 +74,7 @@ Extend the Game Porting Toolkit (GPTK) ecosystem to `x86_64` macOS 26 (Tahoe) wi
 
 ### M2：普通阶段接口
 
-- [ ] **M2A，先定契约和最小复现（下一次审批仅覆盖此项）**。从干净 `b84266ff46dfc8cffaf8ee802dde49d37fa2c7b6` 开独立引擎分支和 worktree。复用 [varying 测试](engine/mullion/tests/d3d12/d3d12_varyings.cpp)和 [DXBC/DXIL 前端](engine/mullion/tests/d3d12/d3d12_test.hpp)，只补合成用例和断言，例如基线测试尚未覆盖的索引邻接；不搬入 v129 运行时代码。按规范为 DXBC（SM5.1）和 DXIL（SM6.0）明确普通 VS→PS、无 GS 的索引邻接、分量掩码与接口预算的预期。提交可重复的基线结果：输入、实际加载模块、最早失败阶段及预期和实测像素。装载失败、编译器缺失、跳过和超时需单列；若问题无法稳定复现或只在历史游戏日志出现，停下来复核，不写运行时补丁。
+- [x] **M2A，先定契约和最小复现（仅基线交付完成）**。从干净 `b84266ff46dfc8cffaf8ee802dde49d37fa2c7b6` 开独立引擎分支和 worktree。复用 [varying 测试](engine/mullion/tests/d3d12/d3d12_varyings.cpp)和 [DXBC/DXIL 前端](engine/mullion/tests/d3d12/d3d12_test.hpp)，只补合成用例和断言，不搬入 v129 运行时代码。[实机基线](docs/M2A_VARYING_BASELINE.md)覆盖两种格式的普通 VS→PS、无 GS 的索引邻接、分量掩码和接口预算，记录输入、实际加载模块、最早失败阶段及预期和实测像素，单列非渲染结果。超预算例仍失败；运行时修复不属于本项。
 - [ ] **M2B，统一普通 VS/PS 接口（另行批准）**。在 [现有 graphics PSO 路径](engine/mullion/src/d3d12/d3d12_pipeline_graphics.cpp)复用 airconv 的签名解析和反射，在 VS/PS 编译前形成一份两端共享的接口布局。按语义和索引匹配类型、实际读写分量及插值，区分系统值与用户数据；只删除消费者不需要且不影响固定功能的输出。只有复现确实超预算时，才在合法同类字段内做确定性打包。保持普通与索引邻接同一接口规则；不为解决预算而把普通 draw 改走 GS 或 mesh。覆盖合法贴边正例、不能合法装入 Metal 预算的字段与分量负例，以及不兼容签名；区分 D3D 输入违规与后端能力限制，不擅自填补缺失分量。
 - [ ] **M2C，缓存和默认路径验收（逐项提交）**。沿用 [现有 shader/PSO 缓存](engine/mullion/src/mullion/mullion_shader_cache.cpp)，核对键和设备命名空间，只补尚未覆盖、确实影响产物的依赖。改动代码生成时递增 `AIRCONV_VERSION`，同步解析该版本的工具；不覆盖旧 v126/v128/v129 证据。RX 6750 GRE 上 DXBC、DXIL 的 `narrow` 分别要求普通 40/40、索引邻接 40/40；同时覆盖四个颜色分量、类型、插值及普通接口中保留的系统值。默认设置下，每种格式至少做 3 对冷、热缓存运行，分别在新进程填充和读取，实测命中、改变产物身份后不复用旧键，以及无缓存时输出一致。另用 Metal 验证层和既有 D3D12 基础用例复查；若改动共享代码，加入 D3D11/DXGI 冒烟对照。
 

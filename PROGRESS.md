@@ -182,3 +182,12 @@
 - **基线与保全**：根仓库从 `1d45009` 开 `docs/contract-driven-roadmap`；引擎仍为 `x86-d3dmetal` / `b84266ff46dfc8cffaf8ee802dde49d37fa2c7b6`。用 `git --no-optional-locks -C engine/mullion diff HEAD --no-ext-diff --no-textconv --binary --full-index` 与 M0 快照经 `cmp` 比对，退出 0，原有 10 个文件的差异保持不变。
 - **复用点核对**：用 `git -C engine/mullion show b84266ff:tests/d3d12/d3d12_varyings.cpp` 核对干净基线，已有普通 `many`、`kinds`、`narrow`、`pair`、`distances`，无单独的索引邻接用例；现有测试前端可以选择 DXBC SM5.1 与 DXIL SM6.0。M2 继续复用 graphics PSO、airconv 签名解析及现有缓存，不新增转译层。
 - **交付与审批**：[新版路线图](PLAN.md)将 M2 拆为契约与合成复现、共享阶段接口、缓存与默认路径验收，并明确各自的 Git 检查点和停线条件。距离、GS/mesh、compute、字体分别验证，PBZ 留在应用验收。下一次只请审批 M2A。此轮仅修订文档，未改运行时或测试代码，未构建、运行 GPU 测试、访问 Steam 或改动部署。
+
+
+## 2026-11-23 M2A：D3D12 普通阶段接口基线（完成）
+
+- **隔离与构建**：根仓库从 `4b38109` 开 `docs/m2a-varying-evidence`；引擎从 `b84266ff46dfc8cffaf8ee802dde49d37fa2c7b6`（v126）开 `test/m2a-varying-contract` 和 worktree，`affb732` 仅提交合成测试。原引擎 10 个差异与 M0 快照经 `cmp` 一致。用 Meson `debugoptimized`、原生 Clang 21 和 PE 交叉 Clang 23.1.1 构建，使用 Ninja 的 `.postproc` 目标得到 Wine builtin DLL。运行时源码未改。
+- **命令与环境**：macOS 26.7.2 x86_64、RX 6750 GRE（Mac2 / Metal 3、非 UMA），隔离 CrossOver 26.3 Wine 副本与两个前缀。用 `gptk-x86 run --wine <隔离 runner> --prefix <隔离前缀> --no-cache --timeout 30 -- <测试程序> <dxbc|dxil> <用例>` 在默认 PSO 设置逐例运行。已校验发布包、安装模块指纹与实际 Wine/dyld 加载路径；FXC/DXC 反汇编逐项确认 SM5.1/SM6.0，共 32 个 shader blob。
+- **GPU 结果**：发布 v126 上两种格式均为 `narrow` 普通 40/40、索引邻接 40/40，`kinds`、`pair`、`field-fit` 各 80/80，退出 0。`field-over`、`component-fit`、`component-over`、`many` 最早在 Metal 链接失败（33、121、125、125 > 32 字段），0/80，首像素为清屏值，退出 1。重建 v126 复现 `narrow`、`field-fit`、`field-over`、`component-fit`；两种格式在同步 `field-over` 对照均于 `CreateGraphicsPipelineState` 返回 `0x80004005`，不提交 draw。两个分量用例先撞字段限制，未独立复现 D3D12 路径上的分量拒绝。
+- **非渲染结果**：未经 `.postproc` 的 PE 初始化报 `c0000142`；旧 SDK CAB 的 DLL 报 `X3506`，改用微软 SDK CPP 10.0.26100.4654 的 x64 DLL 后可生成 SM5.1。旧编译器和一次同步 DXIL 对照的 launcher 退出 0 与测试报错不一致，已单列。最终矩阵未跳过或执行超时。
+- **交付与门禁**：[M2A 实机基线](docs/M2A_VARYING_BASELINE.md)含输入、实际模块、RGBA、原始日志及复现命令。仅完成基线，不改引擎运行时、缓存或发布产物，未访问 Steam 或修改 CrossOver。M2B/M2C 等待另行批准。
