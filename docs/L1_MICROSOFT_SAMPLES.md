@@ -1,13 +1,19 @@
 # L1：微软 D3D12 样例构建与实机验收
 
-**当前状态：原版 DynamicIndexing 已在 Parallels Windows 11 构建，已通过 RX 6750 GRE 上的 Mullion 启动冒烟；GPU 回读未验收。** 既有 `SYSTEM` 通道用于在来宾 `C:\work` 下编译，交互会话仅用于运行。记录：[证据目录](../build/dxil-mainline-20261123/parallels-system.jgZmKF/)。
+**当前状态：原版 DynamicIndexing 已在 Parallels Windows 11 构建，已通过 RX 6750 GRE 上的 Mullion 启动冒烟和首帧 GPU 回读（对照 Windows WARP 软件参考）。** 既有 `SYSTEM` 通道用于在来宾 `C:\work` 下编译，交互会话仅用于运行。记录：[证据目录](../build/dxil-mainline-20261123/parallels-system.jgZmKF/)。
 
 | DynamicIndexing 检查 | 已证实的结果 |
 | --- | --- |
 | 原项目 `Release\|x64` | VS Build Tools `17.14.42` / MSVC `14.44.35207` / Windows SDK `10.0.26100.0`；DXC `1.8.2505.32` (`b106a961d`, `ce11bb02…`)；MSBuild 0 警告、0 错误，[构建脚本](../build/dxil-mainline-20261123/parallels-system.jgZmKF/build-native.cmd) / [日志](../build/dxil-mainline-20261123/parallels-system.jgZmKF/windows-build-native.log)。外层执行返回 1，故另以导出与本地解析验证产物，不以 `BUILD_OK` 作为唯一依据。 |
 | 传输校验 | 来宾与 Mac 的 [16 个输出 SHA-256](../build/dxil-mainline-20261123/parallels-system.jgZmKF/output-sha256.txt) 全部一致，PE `8664`，VS/PS 均含 SM 6.0 DXIL，`occcity.bin` 匹配固定资产，原 Windows Agility `D3D12/` 布局保留。 |
 | Mac 冒烟 | [运行记录](../build/dxil-mainline-20261123/parallels-system.jgZmKF/smoke/run.r9RuJv/run.log) 中可见样例窗口、`SMOKE_CHILD_EXIT 0` 和 RX 6750 GRE；候选 `d3d12.dll` / `d3d12core.dll` / `dxgi.dll` / `winemetal.so` 指纹为 `5495b454` / `f689f5e7` / `d0fdccd6` / `ec25847d`。未加载微软 app-local Agility。启动日志非全净：隔离 Wine 中存在 `cxcompatdb` 和 `winebth` 诊断，未阻止此轮运行。 |
-| GPU 回读 | 待固定帧 GPU 数据与 Windows D3D12 参考比较。ExecuteIndirect、Multithreading 尚未进入构建和运行验收。 |
+| GPU 回读 | 同一测试 EXE 在 RX 6750 GRE 和 Windows WARP 均正常退出。Windows 默认 Parallels WDDM 适配器能创建设备，但加载资源返回 `0x80004005`，未产出硬件参考帧。结果只覆盖该场景首帧，不代表 L1 整体通过。 |
+
+### DynamicIndexing 首帧回读
+
+- [测试版生成脚本](../tools/l1/instrument_dynamic_indexing.py)只改隔离样例副本：固定默认相机、忽略键盘，在原交换链回缓冲 `RENDER_TARGET → COPY_SOURCE → PRESENT` 之间插入回读，等待提交 fence，按 row pitch 输出紧密 RGBA8，再正常结束消息循环。未改 draw/bundle、资产、着色器或翻译运行时。原版和测试版 `.cso` 的 `DXIL` chunk 相同，差异仅在 `ILDB` 调试块。
+- [Windows 默认路径](../build/dxil-mainline-20261123/parallels-system.jgZmKF/fixed-frame/reference-default.log)使用 Parallels Display Adapter (`1ab8:4005`)；[WARP 参考](../build/dxil-mainline-20261123/parallels-system.jgZmKF/fixed-frame/reference-warp.log)使用 Microsoft Basic Render Driver (`1414:008c`, `software=1`) 及原 Agility `D3D12Core.dll`。对照 [Radeon 实卡回读](../build/dxil-mainline-20261123/parallels-system.jgZmKF/fixed-frame/mac.vnFZF1/frame-status.txt) 的候选 Mullion（无需、也没有在 Mac 使用 `-warp`）。两端均产出 `1280×720`、row pitch `5120`、`L1_EXIT 0`。
+- [比较脚本](../tools/l1/compare_dynamic_frame.py)用总像素误差、非清屏区域掩码、分块 RGB 均值和最低空间对比度一起校验。[实测 JSON](../build/dxil-mainline-20261123/parallels-system.jgZmKF/fixed-frame/compare-confirmed.json)：两端非清屏像素各 **224,033**，掩码无差异；**848,024 / 921,600** 像素完全一致（92.0165%）；RGB 平均绝对误差 **0.03334 / 255**（上限 0.75），35 像素任一 RGB 通道差值超过 2（0.00380%，上限 1%）；22 个场景块最大 RGB 均值误差 0.1992（上限 3）。不是逐字节相同，也不是 Windows 实卡或性能结论。
 
 ## 固定输入
 

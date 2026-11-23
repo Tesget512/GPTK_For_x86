@@ -12,6 +12,11 @@
 
 ## Log Entries
 
+### 2026-11-23 L1 DynamicIndexing 首帧 GPU 回读（Windows WARP 参考）
+
+- 在 `test/dxil-l1-fixed-frame-20261123` 上从原样例单独构建观测版。未改 `.vcxproj`、着色器、资源、bundle 或候选运行时。Windows 默认 Parallels WDDM 路径可创建设备，加载资源时报 `0x80004005`，未取得该设备的参考帧；微软 WARP 成功。RX 6750 GRE 候选 Mullion 和 Windows WARP 使用同一个测试 EXE，均完成首帧 GPU 回读并正常退出。
+- [比较报告](build/dxil-mainline-20261123/parallels-system.jgZmKF/fixed-frame/compare-confirmed.json)通过：921,600 像素中 848,024 完全匹配（92.0165%），非清屏区域掩码完全相同（各 224,033 像素），RGB MAE 为 0.03334（满量程 255）。比较脚本自检拒绝纯清屏和候选漏绘。仅 DynamicIndexing 首帧通过软件参考对照，其余 L1 样例及已知引擎问题独立验收。
+
 ### 2026-11-23 L1 DynamicIndexing 原版构建、导出与 Mullion 冒烟
 
 - Windows 11 `SYSTEM` 在 `C:\work\gptk-l1-jgZmKF` 用原 `.vcxproj` 构建 `Release|x64`，VS Build Tools `17.14.42`，MSVC `14.44.35207`，SDK `10.0.26100.0`，项目锁定 DXC `1.8.2505.32` (`b106a961d`)。MSBuild 报 0 警告、0 错误；外层任务退出 1，之后用独立 `export-native.cmd` 退出 0，来宾和 Mac 对 16 个产物逐一做 SHA-256 验证。确认 PE `8664`、两份 SM 6.0 DXIL 和固定 `occcity.bin`。原始导出保留微软 Agility 布局。
