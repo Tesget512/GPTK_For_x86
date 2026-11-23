@@ -12,6 +12,13 @@
 
 ## Log Entries
 
+### 2026-11-23：P0 DXIL 代表性正例
+
+- 基于引擎 `3b023c5` 开 `test/dxil-p0-positive-20261123`，复用原有测试，未改运行时代码。`ninja -C build/dxil-mainline-20261123/build -j 4 tests/d3d12/d3d12_{half,view_threads,atomic64}.exe` 构建成功。实机使用上一节点的隔离候选、DXC、`Z:` 路径，每例 `--no-cache --timeout 45`；`runner.kqlFd6/logs/p0-dxil.I0l4ry/` 保留运行日志、退出码、shader 转储和指纹核验。
+- `d3d12_view_threads.exe dxil`：SM 6.0 非一致描述符表索引，纹理/缓冲视图的多线程创建和 StructuredBuffer 写入，零错误。
+- `d3d12_half.exe dxil`：SM 6.2 的原生 `float16_t`、`int16_t`、`uint16_t`，覆盖常量、结构化与原始缓冲、纹理及图形输出，零失配。
+- `d3d12_atomic64.exe dxil`：SM 6.6 的 16,384 线程争用正例，核对缓冲、纹理和 groupshared 原子操作的返回值及最终值，通过。与 Wave 正例一并构成 P0 代表性证据，不外推为整个 SM 6.6 已通过；像素 helper 失配单列。
+
 ### 2026-11-23：DXIL 上游同步与实机对照
 
 - **隔离合并**：引擎 `integrate/dxil-upstream-20261123` 提交 `3b023c5`，父项 `786cd97`、`11e77a8`。Meson/Ninja `debugoptimized` 构建通过；`meson test -C build/dxil-mainline-20261123/build --timeout-multiplier 0.5 --print-errorlogs host_format` 通过 1/1。
