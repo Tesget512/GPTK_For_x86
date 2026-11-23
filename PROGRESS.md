@@ -12,6 +12,12 @@
 
 ## Log Entries
 
+### 2026-11-23 P2 多线程录制与 DXGI 翻转交换链
+
+- 根仓库 `test/dxil-p2-positive-20261123` 基于 `b11c5a6`，同名隔离引擎分支固定于 `3b023c5`。`ninja -C build/dxil-mainline-20261123/build -j 4 tests/d3d12/d3d12_{clear_threads,swapchain_rendering,capture}.exe` 完成。两项实机测试在 RX 6750 GRE 上串行运行，使用 `gptk-x86 run --wine <runner>/wine --prefix <runner>/prefix --no-cache --timeout 45 --log-dir <case> -- 'Z:\…\pe\<fixture>.exe' dxil`。Wine 和 dyld 确认加载隔离 `d3d12core.dll`（`f689f5e7`）、`winemetal.so`（`ec25847d`）及 DXC（`0689e2fe`）。
+- `d3d12_clear_threads.exe`（`26b11e97`）由 8 个线程同时录制独立列表，随后提交并逐通道回读 8 张 8×8 的 RGBA8/RGBA16F 目标。2048/2048 通道值正确，退出 0。[录制日志](build/dxil-mainline-20261123/runner.kqlFd6/logs/clear_threads.default.YtjNWW/run.log)
+- `d3d12_swapchain_rendering.exe`（`296bca93`）显式设置 `dxgi.presentThroughGDI=True`，覆盖 flip sequential/discard、2 至 16 个背缓冲、直接、bundle、间接和 bundle 间接绘制。共 2280 帧，每帧核对 17×13 的 GPU 读回与 GDI 窗口像素，以及持有的 RTV、`GetBuffer` 身份和当前索引，零错误，退出 0。转储的 VS、PS 容器均含 `DXIL` chunk。[交换链日志](build/dxil-mainline-20261123/runner.kqlFd6/logs/swapchain_rendering.default.eu9k3r/run.log)
+
 ### 2026-11-23 L1 微软样例 HLSL 编译预检
 
 - 根仓库 `test/l1-microsoft-shaders-20261123` 基于 `7ae7e2e`。从 DirectX-Graphics-Samples `68a2b1e97f71642924e74c7757ca21756ad221b5` 读取原始 HLSL，按各 `.vcxproj` 的 `Debug|x64` 目标及入口参数运行 `dxc.exe -nologo -T<profile> -E<entry> -Zi -Qembed_debug -Fo<output> <source>`。隔离 Wine 以 `Z:` 路径调用，每次上限 20 秒。实际加载本地 `dxc.exe`（`aa7965b3`）和 `dxcompiler.dll`（`0689e2fe`），版本为 `1.9.2609.5`，工程固定依赖为 `1.8.2505.32`。
