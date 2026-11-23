@@ -12,6 +12,12 @@
 
 ## Log Entries
 
+### 2026-11-24 游戏验收：复现 DXGI Composition 缺口
+
+- 同一 x64 探针：Intel Mac RX 6750 GRE 候选运行时的 HWND 交换链、描述符和 buffer 0 通过，两个 Composition 变体均为 `E_NOTIMPL`；原生 Windows 11 DXGI（Parallels WDDM 与 WARP）两种创建接口均通过。探针不调用 `Present`。
+- 官方 Godot 4.5.1 x64 在 Mac 确认 D3D12 Forward+ / SM 6.6，回退已禁用；固定 TPS 的 Play 回调已发出，但没有进入关卡或采到帧。独立记录交换链缺口与 Metal PSO XPC 错误。Windows 默认适配器无法提供游戏所需的 SM 6.0–6.6，不是游戏参考帧。
+- 固定输入、接口结果和复现见 [D3D12 游戏验收](docs/D3D12_GAMEPLAY_VALIDATION.md)。隔离 HWND 版只作为后续对照，未计为官方版或游戏通过。
+
 ### 2026-11-24 L1 MiniEngine 默认 Sponza 固定帧验收通过
 
 - 从原版检查点 `7797716` 继续，在 `test/dxil-l1-miniengine-readback-20261124` 仅添加隔离观察器。首版两端都拒绝缓冲区尺寸/格式；固定版保留上游的 1920×1080 交换链，不调整桌面或运行时。[构建](build/dxil-mainline-20261123/parallels-system.jgZmKF/miniengine-preflight/guest-observer-fixed-build.log)退出 0，0 警告、0 错误；76 个跨端产物 / 70 个固定资产、177 份与原版相同的着色器头文件均核验通过。
