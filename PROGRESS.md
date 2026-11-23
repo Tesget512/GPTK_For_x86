@@ -12,6 +12,12 @@
 
 ## Log Entries
 
+### 2026-11-23 L1 Parallels 构建前置检查（来宾会话未建立）
+
+- 经用户授权，从根仓库 `ab178a1` 和隔离引擎 `3b023c5` 开 `test/dxil-l1-parallels-20261123`。Parallels `26.5.0 (57613)` 的 `prlctl start 'Windows 11'` 成功，`prlctl list -i 'Windows 11'` 显示 `State: running` 和 `GuestTools: state=possibly_installed version=26.5.0-57613`。只启动 Windows 11，未操作其他 VM。
+- 两次 `prlctl exec 'Windows 11' --current-user cmd.exe /d /c 'ver'` 均退出 255：`Unable to open new session in this virtual machine`。该错误同时提示检查来宾启动、Parallels Tools 和隔离设置，不能据此区分具体原因；`running` 也不证明 Windows 桌面已就绪。
+- 停在来宾会话检查，未改隔离/共享/账号设置，未进入来宾、核对工具链、安装依赖或构建样例。VM 保持运行，待用户在 Parallels 窗口登录并确认桌面就绪后，在原用户会话检查 MSBuild/MSVC 和 Windows SDK，再按 [L1 构建说明](docs/L1_MICROSOFT_SAMPLES.md) 先构建 DynamicIndexing；引擎和部署均未改变。
+
 ### 2026-11-23 L1 官方样例构建交接（待 Windows x64 产物）
 
 - 从根仓库 `357160a`、隔离引擎 `3b023c5` 开 `test/dxil-l1-handoff-20261123`。经配置代理执行 `git fetch --no-tags origin main` 得 `11e77a859d7c0e11aac75bb798585a1db2e9a96d`；`git rev-list --left-right --count HEAD...FETCH_HEAD` 为 `11 / 0`，祖先检查通过，无需新合并或重建候选。
