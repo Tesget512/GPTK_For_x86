@@ -12,6 +12,11 @@
 
 ## Log Entries
 
+### 2026-11-23 L1 微软样例 HLSL 编译预检
+
+- 根仓库 `test/l1-microsoft-shaders-20261123` 基于 `7ae7e2e`。从 DirectX-Graphics-Samples `68a2b1e97f71642924e74c7757ca21756ad221b5` 读取原始 HLSL，按各 `.vcxproj` 的 `Debug|x64` 目标及入口参数运行 `dxc.exe -nologo -T<profile> -E<entry> -Zi -Qembed_debug -Fo<output> <source>`。隔离 Wine 以 `Z:` 路径调用，每次上限 20 秒。实际加载本地 `dxc.exe`（`aa7965b3`）和 `dxcompiler.dll`（`0689e2fe`），版本为 `1.9.2609.5`，工程固定依赖为 `1.8.2505.32`。
+- DynamicIndexing 的 VS/PS、ExecuteIndirect 的 VS/PS/CS、Multithreading 的 VS/PS 共 7 个 SM 6.0 入口编译成功。逐份核对 `.cso` 容器大小、DXIL chunk 与 SHA-256。[编译矩阵](build/dxil-mainline-20261123/l1-shaders.oa2oyG/compile-matrix.tsv)和[产物指纹](build/dxil-mainline-20261123/l1-shaders.oa2oyG/objects-sha256.txt)可定位编译日志与输入。该节点完成 HLSL 预检。官方样例的 x64 PE 构建和画面读回仍需要带 `Microsoft.Cpp.targets` 的 Windows MSBuild、Windows SDK 和工程指定的 NuGet 依赖。
+
 ### 2026-11-23 P1 GPU 生成的 ExecuteIndirect 参数与计数
 
 - 引擎 `test/dxil-p1-indirect-20261123` 固定于 `3b023c5`。`ninja -C build/dxil-mainline-20261123/build -j 4 tests/d3d12/d3d12_{indirect_draw,indirect_written}.exe` 成功。沿用隔离运行时、`Z:` PE 路径、`dxil`、`--no-cache --timeout 45`，每例独立进程，确认 core `f689f5e7`、Unix `ec25847d`、DXC `0689e2fe`。
