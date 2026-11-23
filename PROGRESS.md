@@ -12,6 +12,12 @@
 
 ## Log Entries
 
+### 2026-11-23 P1 ExecuteIndirect 参数复用与列表重录
+
+- 根仓库 `test/dxil-p1-indirect-reuse-20261123` 基于 `e90261e`，同名隔离引擎分支固定于 `3b023c5`。用原 PE `e75be146` 和原 DXC `0689e2fe`，逐例独立运行 `d3d12_indirect_written.exe dxil CASE=<n>`，每例 45 秒上限。六次的候选 core `f689f5e7`、Unix `ec25847d` 和先前检查点一致。
+- `CASE=5` 至 `10` 均 `passed: 0 wrong results`，退出 0。覆盖同列表替换参数缓冲、逐命令调用、间接后续直接绘制、顶点和索引视图边界的约定行为，以及同 allocator 上重新录制后两批参数仍各自有效。[CASE=5](build/dxil-mainline-20261123/runner.kqlFd6/logs/indirect_written.default.3WAnVo/run.log)、[6](build/dxil-mainline-20261123/runner.kqlFd6/logs/indirect_written.default.2dRWAh/run.log)、[7](build/dxil-mainline-20261123/runner.kqlFd6/logs/indirect_written.default.Pwy6lF/run.log)、[8](build/dxil-mainline-20261123/runner.kqlFd6/logs/indirect_written.default.ZsptY1/run.log)、[9](build/dxil-mainline-20261123/runner.kqlFd6/logs/indirect_written.default.PdQViU/run.log)、[10](build/dxil-mainline-20261123/runner.kqlFd6/logs/indirect_written.default.n8grvv/run.log)
+- 同一引擎与 PE 的 `CASE=0` 至 `4` 已在前序检查点通过。代码审查确认普通 compute dispatch 在无计数缓冲等条件成立时使用原生 Metal 间接 dispatch，进入 compute ICB 的非 Apple7 路径分离 resolver 和执行 encoder。带计数的 GPU 写入参数子项见先前的 `CASE=3` 读回。
+
 ### 2026-11-23 P2 DXIL/AIR 导出与 Metal 抓帧对照
 
 - 在根仓库和隔离引擎开 `test/dxil-p2-diagnostics-20261123`，基线分别为 `6062eeb` 和 `3b023c5`。用系统 `PATH`、`xcrun -sdk macosx clang++` 对应的 Ninja 目标 `src/airconv/darwin/airconv` 构建原生 x86_64 转译工具。用 `airconv -metal-version=310 [-S|-A] -o <output> <input.dxbc>` 离线转换 `d3d12_sm66` 转储的像素 DXIL（SHA-256 `cae5cb6d…`），三次退出 0，得到 LLVM 文本、AIR bitcode 和 `.metallib`。LLVM 文本包含 `air.fragment` 和 `air.simd_is_helper_thread()`。这是 CLI 以默认管线参数离线生成的产物。[文本与指纹](build/dxil-mainline-20261123/air-diagnostics.KE5CWy/sm66-ps.ll) · [SHA-256](build/dxil-mainline-20261123/air-diagnostics.KE5CWy/sha256.txt)
