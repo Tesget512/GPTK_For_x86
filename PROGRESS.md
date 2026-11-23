@@ -12,6 +12,12 @@
 
 ## Log Entries
 
+### 2026-11-23 P0 DXIL Bindless 描述符
+
+- 引擎验证分支 `test/dxil-bindless-20261123` 固定于 `3b023c5`。构建目标为 `ninja -C build/dxil-mainline-20261123/build -j 4 tests/d3d12/d3d12_heap.exe`。在 RX 6750 GRE 上用隔离 Wine/prefix 执行 `gptk-x86 run --wine <runner>/wine --prefix <runner>/prefix --no-cache --timeout 45 --log-dir <case> -- 'Z:\…\pe\d3d12_heap.exe' dxil`，实际退出 0。
+- SM 6.6 统一描述符堆索引 9/9，核对 CBV、typed/structured/raw 缓冲、比较采样和 UAV counter。`NonUniformResourceIndex` 的 36 组变体全部通过，覆盖 3 轮堆切换、两种 UAV 一致性声明、3 种索引旋转、直接和间接 dispatch。逐字核对结果及 UAV 内容，也验证了 command list 关闭后的 volatile 描述符替换。
+- Wine 与 dyld 日志确认实际加载候选 `d3d12core.dll`（`f689f5e7`）、`winemetal.so`（`ec25847d`）、测试 PE（`5c7327df`）和 `dxcompiler.dll`（`0689e2fe`）。完整 SHA-256、3 份 shader 转储、退出码和运行日志位于 [p0-bindless.Cl8Uxi](build/dxil-mainline-20261123/runner.kqlFd6/logs/p0-bindless.Cl8Uxi)。本轮验证描述符正确性，驻留 CPU 开销待测。
+
 ### 2026-11-23：P0 DXIL 代表性正例
 
 - 基于引擎 `3b023c5` 开 `test/dxil-p0-positive-20261123`，复用原有测试，未改运行时代码。`ninja -C build/dxil-mainline-20261123/build -j 4 tests/d3d12/d3d12_{half,view_threads,atomic64}.exe` 构建成功。实机使用上一节点的隔离候选、DXC、`Z:` 路径，每例 `--no-cache --timeout 45`；`runner.kqlFd6/logs/p0-dxil.I0l4ry/` 保留运行日志、退出码、shader 转储和指纹核验。
