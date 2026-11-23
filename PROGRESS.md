@@ -12,6 +12,11 @@
 
 ## Log Entries
 
+### 2026-11-23 L1 ExecuteIndirect / Multithreading 原版构建与冒烟
+
+- 基于 `68e6761` 新开 `test/dxil-l1-next-samples-20261123`。从微软固定提交分别校验 17 / 23 个源码与资产 blob；用同一 VM 本地工具链及离线依赖构建原版 `Release|x64`（两例均 0 警告、0 错误）。分别对 16 个导出文件核对 SHA-256、x64 PE 与 SM 6.0 DXIL；`SquidRoom.bin` 与固定源一致。
+- 两例在 RX 6750 GRE 上确认加载候选 Mullion，窗口可见后正常退出。详见 [L1 证据表](docs/L1_MICROSOFT_SAMPLES.md)。ExecuteIndirect 双模式和 Multithreading 原线程/barrier 路径的 GPU 回读仍待验收。
+
 ### 2026-11-23 L1 DynamicIndexing 首帧 GPU 回读（Windows WARP 参考）
 
 - 在 `test/dxil-l1-fixed-frame-20261123` 上从原样例单独构建观测版。未改 `.vcxproj`、着色器、资源、bundle 或候选运行时。Windows 默认 Parallels WDDM 路径可创建设备，加载资源时报 `0x80004005`，未取得该设备的参考帧；微软 WARP 成功。RX 6750 GRE 候选 Mullion 和 Windows WARP 使用同一个测试 EXE，均完成首帧 GPU 回读并正常退出。

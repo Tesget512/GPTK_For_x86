@@ -15,6 +15,15 @@
 - [Windows 默认路径](../build/dxil-mainline-20261123/parallels-system.jgZmKF/fixed-frame/reference-default.log)使用 Parallels Display Adapter (`1ab8:4005`)；[WARP 参考](../build/dxil-mainline-20261123/parallels-system.jgZmKF/fixed-frame/reference-warp.log)使用 Microsoft Basic Render Driver (`1414:008c`, `software=1`) 及原 Agility `D3D12Core.dll`。对照 [Radeon 实卡回读](../build/dxil-mainline-20261123/parallels-system.jgZmKF/fixed-frame/mac.vnFZF1/frame-status.txt) 的候选 Mullion（无需、也没有在 Mac 使用 `-warp`）。两端均产出 `1280×720`、row pitch `5120`、`L1_EXIT 0`。
 - [比较脚本](../tools/l1/compare_dynamic_frame.py)用总像素误差、非清屏区域掩码、分块 RGB 均值和最低空间对比度一起校验。[实测 JSON](../build/dxil-mainline-20261123/parallels-system.jgZmKF/fixed-frame/compare-confirmed.json)：两端非清屏像素各 **224,033**，掩码无差异；**848,024 / 921,600** 像素完全一致（92.0165%）；RGB 平均绝对误差 **0.03334 / 255**（上限 0.75），35 像素任一 RGB 通道差值超过 2（0.00380%，上限 1%）；22 个场景块最大 RGB 均值误差 0.1992（上限 3）。不是逐字节相同，也不是 Windows 实卡或性能结论。
 
+### ExecuteIndirect / Multithreading 原版构建与冒烟
+
+两例均使用同一固定提交和锁定工具链，原 `.vcxproj` 的 `Release|x64` 均为 0 警告、0 错误。分别校验 16 个来宾输出的 SHA-256、x64 PE、SM 6.0 DXIL 各阶段及所需资产。隔离 Wine 在 RX 6750 GRE 上实际加载相同候选 Mullion；两例检测到样例窗口后均正常关闭，退出 0。正式回读仍未通过验收。
+
+| 样例 | 构建日志 | 产物清单 | 启动冒烟 |
+| --- | --- | --- | --- |
+| ExecuteIndirect | [Windows](../build/dxil-mainline-20261123/parallels-system.jgZmKF/next-samples/D3D12ExecuteIndirect-build.log) | [SHA-256](../build/dxil-mainline-20261123/parallels-system.jgZmKF/next-samples/D3D12ExecuteIndirect-sha256.txt) | [Mac](../build/dxil-mainline-20261123/parallels-system.jgZmKF/next-samples/smoke/D3D12ExecuteIndirect.run.C95PIX/run.log) |
+| Multithreading | [Windows](../build/dxil-mainline-20261123/parallels-system.jgZmKF/next-samples/D3D12Multithreading-build.log) | [SHA-256](../build/dxil-mainline-20261123/parallels-system.jgZmKF/next-samples/D3D12Multithreading-sha256.txt) | [Mac](../build/dxil-mainline-20261123/parallels-system.jgZmKF/next-samples/smoke/D3D12Multithreading.run.L35Z9e/run.log) |
+
 ## 固定输入
 
 - 仓库：[microsoft/DirectX-Graphics-Samples](https://github.com/microsoft/DirectX-Graphics-Samples)，固定提交 `68a2b1e97f71642924e74c7757ca21756ad221b5`，不使用浮动分支产物。
