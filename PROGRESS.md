@@ -12,6 +12,12 @@
 
 ## Log Entries
 
+### 2026-11-23 L1 MiniEngine ModelViewer 构建预检
+
+- 基于 `78870ea` 新开 `test/dxil-l1-miniengine-preflight-20261123`。固定源提交的 `ModelViewer.slnx` 使用解决方案 `Release|Windows`，映射 Core / Model / ModelViewer 三个 `Release|x64` 工程，默认 Sponza PBR 场景；不改工程或素材。
+- 已确认来宾 VS 内置 vcpkg 和 MSBuild 集成，未找到来宾 SYSTEM 的 registry 缓存。通过主机项目代理取得固定 zlib NuGet 包与 vcpkg baseline JSON，但没有还原依赖。
+- **阻塞在取得固定源码**：扩展 sparse checkout 超时（95 秒，外层退出 124）；固定提交的官方归档通过同一代理返回 curl 35（TLS `SSL_ERROR_SYSCALL`，0 字节）。未换版本、改网络设置或启动构建。恢复时先校验固定源码及默认资产，再还原固定 registry/依赖、构建并验收。前置条件与证据见 [L1 验收](docs/L1_MICROSOFT_SAMPLES.md)。
+
 ### 2026-11-23 L1 ExecuteIndirect 双模式 GPU 回读通过
 
 - 从 `b62f840` 新开 `test/dxil-l1-indirect-animated-20261123`。用原 `OnUpdate` 将初始场景推进到第 190 次更新，正常执行首个绘制帧；记录原 GPU 裁剪计数，不改变着色器、项目、资产或引擎，也不调整比较阈值。Windows `Release|x64` 0 警告/错误，16 个导出哈希一致，DXIL payload 与原版相同。

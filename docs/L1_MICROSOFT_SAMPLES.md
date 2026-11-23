@@ -44,6 +44,13 @@
 
 **阶段边界：**三个独立桌面样例已通过各自的固定帧软件参考对照。不是逐字节一致、Windows 实卡或性能结论；MiniEngine 及其他独立门槛仍需验证。
 
+### 下一目标：MiniEngine ModelViewer
+
+- 同一微软提交的入口是 `MiniEngine/ModelViewer/ModelViewer.slnx`，由 Core / Model / ModelViewer 三个项目组成。解决方案 `Release|Windows` 映射到项目 `Release|x64`；桌面属性启用 SM 6.2，公共属性指定 HLSL 2021。默认场景由 `ModelViewer.cpp` 加载固定源树中的 `Sponza/PBR/sponza2.gltf`；不改用随手下载的模型。
+- [固定 manifest](../build/dxil-mainline-20261123/parallels-system.jgZmKF/miniengine-preflight/vcpkg.json)指定 vcpkg baseline `3af1d1e60af2b2abf55760538cd607829029b07a`，仓库 overlay 提供 DirectXTK12 `2025-10-27#1`，另依赖启用 `dx12` 的 DirectXTex / DirectXMesh；上游 props 选 `x64-windows-static-md`。NuGet 继续使用固定 Agility / PIX，并新增 `zlib-msvc-x64` `1.2.11.8900`。
+- [来宾探测](../build/dxil-mainline-20261123/parallels-system.jgZmKF/miniengine-preflight/guest-restore-confirmed.log)已确认 VS 内置 vcpkg / MSBuild targets，但来宾 `SYSTEM` 环境未配置 HTTPS 代理，也无 vcpkg registry 缓存。通过主机已配置代理从官方来源取得 zlib 包与固定 baseline JSON，并记录 [下载](../build/dxil-mainline-20261123/parallels-system.jgZmKF/miniengine-preflight/approved-proxy-inputs.log)；拿到 baseline 文件不等于已还原 registry 或构建依赖。正式构建前需在来宾隔离目录完成固定依赖还原，不能改项目配置或替换依赖来绕过它。
+- **当前阻塞：固定源码未齐。** 原 sparse checkout 中该范围 706 个文件条目在补齐前只有 23 个本地 blob。[按固定提交扩展 checkout](../build/dxil-mainline-20261123/parallels-system.jgZmKF/miniengine-preflight/sparse-checkout.log)在 95 秒内无输出，外层返回 124；备用[官方归档](../build/dxil-mainline-20261123/parallels-system.jgZmKF/miniengine-preflight/pinned-source-archive.log)经同一代理返回 curl 35（TLS `SSL_ERROR_SYSCALL`，0 字节）。没有切换提交、镜像或网络配置；尚未启动 ModelViewer 构建。恢复时先取得并验证同一提交的完整源码与默认资产，再还原固定依赖并执行 `Release|Windows`。
+
 ## 固定输入
 
 - 仓库：[microsoft/DirectX-Graphics-Samples](https://github.com/microsoft/DirectX-Graphics-Samples)，固定提交 `68a2b1e97f71642924e74c7757ca21756ad221b5`，不使用浮动分支产物。
