@@ -12,6 +12,12 @@
 
 ## Log Entries
 
+### 2026-11-24 L1 MiniEngine 固定源码与 Sponza 资产校验
+
+- 从 `2a16872` 新开 `test/dxil-l1-miniengine-clash-20261124`。显式 Clash `7890` 后 Mac 和 Windows 来宾访问 GitHub 的 CONNECT / HTTP 均为 `200`。官方全仓归档传至 324,915,205 字节后达到 160 秒限时；Range 探测返回 `200` 而非 `206`，未使用残包。
+- 只读使用原 partial clone 的本地对象库，不要求 sparse 工作树完整。逐一重算固定提交 `68a2b1e` 的 **708 个 Git blob**，确认默认 H3D 场景、粒子配置及 IBL 纹理，并核对单独 PBR 输入的 65 个外部资源引用。Windows 在隔离目录内再次比较全部 708 个 Git blob；[源树报告](build/dxil-mainline-20261123/parallels-system.jgZmKF/miniengine-preflight/source-verification.json)与[来宾日志](build/dxil-mainline-20261123/parallels-system.jgZmKF/miniengine-preflight/guest-stage-pristine.log)。
+- 纠正上一条的默认场景描述：编译启用了 `LEGACY_RENDERER`，所以无参数走 `Sponza/sponza.h3d`，PBR glTF 需显式 `-model`。此检查点仅表示源码、资产与网络路径已验证，不表示还原、构建或 GPU 回读通过。
+
 ### 2026-11-23 L1 MiniEngine ModelViewer 构建预检
 
 - 基于 `78870ea` 新开 `test/dxil-l1-miniengine-preflight-20261123`。固定源提交的 `ModelViewer.slnx` 使用解决方案 `Release|Windows`，映射 Core / Model / ModelViewer 三个 `Release|x64` 工程，默认 Sponza PBR 场景；不改工程或素材。
