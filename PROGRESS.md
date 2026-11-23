@@ -12,6 +12,12 @@
 
 ## Log Entries
 
+### 2026-11-24 L1 MiniEngine 默认 Sponza 固定帧验收通过
+
+- 从原版检查点 `7797716` 继续，在 `test/dxil-l1-miniengine-readback-20261124` 仅添加隔离观察器。首版两端都拒绝缓冲区尺寸/格式；固定版保留上游的 1920×1080 交换链，不调整桌面或运行时。[构建](build/dxil-mainline-20261123/parallels-system.jgZmKF/miniengine-preflight/guest-observer-fixed-build.log)退出 0，0 警告、0 错误；76 个跨端产物 / 70 个固定资产、177 份与原版相同的着色器头文件均核验通过。
+- Windows `-warp 1` 和 Intel Mac RX 6750 GRE 各两次输出第 32 号 SDR RGB10A2 原始帧，同平台两次逐字节相同。WARP 帧跨端哈希核验，四轮均 33 次 `S_OK` 且退出 0。用 [比较器](tools/l1/compare_miniengine_frames.py)对照两组结果：[A](build/dxil-mainline-20261123/parallels-system.jgZmKF/miniengine-preflight/compare-miniengine-warp-a-mac-a.json) / [B](build/dxil-mainline-20261123/parallels-system.jgZmKF/miniengine-preflight/compare-miniengine-warp-b-mac-b.json)，RGB MAE `2.30626 / 1023`，超过 32 的像素占 `0.60571%`，最大块均值误差 `1.72285 / 1023`，均在预设阈值内。
+- Windows 默认 Parallels 适配器报告 SM 5.1 / FL 11.1，测试版 `CreateComputePipelineState` 返回 `0x80004005`，无默认适配器参考帧；原版崩溃原因仍未确认。详见 [L1 验收与复现](docs/L1_MICROSOFT_SAMPLES.md#miniengine-固定帧-gpu-回读)。计划所列四个 L1 样例的限定场景已验收；不含 Windows 实卡、可选 PBR、HDR、性能或 L2–L4。
+
 ### 2026-11-24 L1 MiniEngine 原版构建与冒烟
 
 - 原版 `Release|Windows` 三项目构建退出 `0`，vcpkg 8 项安装成功；4 条下载重试警告、0 个错误。Windows SDK x86 DXC `1.8.2502.11` 编译 177 个 SM 6.2 / HLSL 2021 入口。76 个导出 SHA-256 跨端一致，70 个资产匹配固定源树。
