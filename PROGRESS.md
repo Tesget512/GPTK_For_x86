@@ -12,6 +12,12 @@
 
 ## Log Entries
 
+### 2026-11-23 L1 Multithreading 回读通过；ExecuteIndirect 起始帧不具备验收条件
+
+- 在 `test/dxil-l1-next-readbacks-20261123` 构建两个独立观测版，`Release|x64` 均 0 警告、0 错误。每例 16 个 Windows 导出哈希一致，着色器的 `DXIL` chunk 和 `SquidRoom.bin` 与原构建一致。两端各三轮均完成 1280×720 RGBA8 GPU 回读且正常退出；已核对来宾传输哈希和 Mac 实际模块路径/哈希。
+- **Multithreading 通过**：Windows WARP 与 RX 6750 GRE 均启用增强屏障、保持 3 个工作上下文（非单线程）。[JSON](build/dxil-mainline-20261123/parallels-system.jgZmKF/next-samples/fixed/compare-threads.json) 记录 RGB MAE 0.30053/255，alpha 无差异，24 像素的非清屏掩码不一致（共 921,600 像素）。
+- **ExecuteIndirect 暂不验收**：默认裁剪两端一致但均为纯清屏；关闭裁剪两端都只在左侧绘制 25,909 像素。对照工具正确拒绝这两种不足以验证路径的输入。原样例初始三角形偏移为 `[-5,-1.5]`，每次更新增加 `[0.01,0.02]`；后续以原动画推进到固定时刻再比较，不放宽像素门槛。
+
 ### 2026-11-23 L1 ExecuteIndirect / Multithreading 原版构建与冒烟
 
 - 基于 `68e6761` 新开 `test/dxil-l1-next-samples-20261123`。从微软固定提交分别校验 17 / 23 个源码与资产 blob；用同一 VM 本地工具链及离线依赖构建原版 `Release|x64`（两例均 0 警告、0 错误）。分别对 16 个导出文件核对 SHA-256、x64 PE 与 SM 6.0 DXIL；`SquidRoom.bin` 与固定源一致。

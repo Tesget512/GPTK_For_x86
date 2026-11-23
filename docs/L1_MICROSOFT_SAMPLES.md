@@ -17,12 +17,19 @@
 
 ### ExecuteIndirect / Multithreading 原版构建与冒烟
 
-两例均使用同一固定提交和锁定工具链，原 `.vcxproj` 的 `Release|x64` 均为 0 警告、0 错误。分别校验 16 个来宾输出的 SHA-256、x64 PE、SM 6.0 DXIL 各阶段及所需资产。隔离 Wine 在 RX 6750 GRE 上实际加载相同候选 Mullion；两例检测到样例窗口后均正常关闭，退出 0。正式回读仍未通过验收。
+两例均使用同一固定提交和锁定工具链，原 `.vcxproj` 的 `Release|x64` 均为 0 警告、0 错误。分别校验 16 个来宾输出的 SHA-256、x64 PE、SM 6.0 DXIL 各阶段及所需资产。隔离 Wine 在 RX 6750 GRE 上实际加载相同候选 Mullion；两例检测到样例窗口后均正常关闭，退出 0。下节记录独立的固定帧验收，冒烟本身不证明渲染正确性。
 
 | 样例 | 构建日志 | 产物清单 | 启动冒烟 |
 | --- | --- | --- | --- |
 | ExecuteIndirect | [Windows](../build/dxil-mainline-20261123/parallels-system.jgZmKF/next-samples/D3D12ExecuteIndirect-build.log) | [SHA-256](../build/dxil-mainline-20261123/parallels-system.jgZmKF/next-samples/D3D12ExecuteIndirect-sha256.txt) | [Mac](../build/dxil-mainline-20261123/parallels-system.jgZmKF/next-samples/smoke/D3D12ExecuteIndirect.run.C95PIX/run.log) |
 | Multithreading | [Windows](../build/dxil-mainline-20261123/parallels-system.jgZmKF/next-samples/D3D12Multithreading-build.log) | [SHA-256](../build/dxil-mainline-20261123/parallels-system.jgZmKF/next-samples/D3D12Multithreading-sha256.txt) | [Mac](../build/dxil-mainline-20261123/parallels-system.jgZmKF/next-samples/smoke/D3D12Multithreading.run.L35Z9e/run.log) |
+
+### ExecuteIndirect / Multithreading 固定帧对照（Windows WARP）
+
+- [观测生成器](../tools/l1/instrument_next_samples.py)在样例副本回读原交换链，不替换绘制、着色器或资产。Windows 和 Radeon 使用同一观测 EXE、字节码与资产；参考为 Windows WARP (`1414:008c`，软件适配器)，Mac 为 RX 6750 GRE 加载隔离 Mullion。测试版构建均为 0 警告、0 错误，来宾和 Mac 的导出逐文件核对，`DXIL` chunk 不变。见[构建/导出日志](../build/dxil-mainline-20261123/parallels-system.jgZmKF/next-samples/fixed/rebuild-observers.log)、[运行与哈希校验](../build/dxil-mainline-20261123/parallels-system.jgZmKF/next-samples/fixed/verified-inputs-and-runs.json)。
+- **Multithreading 通过**：[WARP](../build/dxil-mainline-20261123/parallels-system.jgZmKF/next-samples/fixed/ref-threads.log)及 [Radeon](../build/dxil-mainline-20261123/parallels-system.jgZmKF/next-samples/fixed/mac-threads/runner.log) 均选择增强屏障（由 `D3D12_OPTIONS12` 决定），原来的 3 个工作上下文、阴影与场景批次不变。
+- **ExecuteIndirect 起始帧不足以验收**：[开启裁剪](../build/dxil-mainline-20261123/parallels-system.jgZmKF/next-samples/fixed/compare-indirect-on.json)时两端都只读到清屏；[关闭裁剪](../build/dxil-mainline-20261123/parallels-system.jgZmKF/next-samples/fixed/compare-indirect-off.json)时都只有左侧 25,909 个非清屏像素。两种结果均被比较器拒绝，不能算引擎错误或通过。场景的初始横向偏移为 `[-5,-1.5]`，随样例的 `OnUpdate` 向右推进。
+- [成对比较工具](../tools/l1/compare_next_frames.py)要求 1280×720 紧密 RGBA8、足量非清屏像素/颜色/块，比较完整帧 RGB 和 alpha MAE（各 ≤0.75/255）、任一通道误差超过 2 或 8 的比例（≤1% / 0.5%）、非清屏掩码差（≤0.5%）以及 8×6 网格各通道 MAE（≤2/255）。间接绘制路径额外检查中心裁剪 `[320,960)`（开启时两侧必须清屏，关闭时两个外侧带各 ≥1,000 非清屏像素）。Multithreading 使用实际黑色清屏值，直接比较 alpha 而不假定其为 255。[Multithreading JSON](../build/dxil-mainline-20261123/parallels-system.jgZmKF/next-samples/fixed/compare-threads.json)：RGB MAE **0.30053/255**，alpha MAE **0**，24 像素掩码差，最大块误差 **0.77901/255**。
 
 ## 固定输入
 
