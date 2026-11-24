@@ -12,6 +12,20 @@
 
 ## Log Entries
 
+### 2026-11-24 阶段 2 收口与方案 B：逐编码器批量驻留默认化、Placed 可写资源显式驻留与 L3 正式验收
+- **Option 1（逐编码器批量驻留默认落地，引擎 `213ff53` / 根仓库 `436bab3`）**:
+  - `src/winemetal/unix/winemetal_unix.c` 中 `apply_fallback_residency` 默认逐 Render/Compute/AccelStruct 编码器发射去重批量 `useHeaps:` / `useResources:`（`MULLION_RESIDENCY_PER_ENCODER=0` 仅保留作调试开关）。
+  - 原生探针 [`tools/probes/metal_residency_load_probe.m`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/tools/probes/metal_residency_load_probe.m) 在 RX 6750 GRE 实测确认：`F6A`/`F6B`（仅首编码器注册）在 `MTLLoadActionLoad` + 无绑定 RT 链触发 ~13% 像素陈旧块损坏，`F6C`（逐编码器）`0 / 1,048,576` 通过；`F7A`（Placed `MTLHeap` `RT|ShaderRead` 仅走 `useHeaps:`）失败，而 `F7B`（显式追加 `useResources:`）`0 / 1,048,576` 通过。
+- **阶段 2B L3 正式验收（`FSR2_Sample_DX12.exe` / `AbandonedWarehouse`，引擎 `213ff53`）**:
+  - **分辨率与档位**：`presentationMode: 1`（无边框）在应用内部 `FSR2_Sample_DX12.exe+0x22ad4` 空指针崩溃（`rc=5`），回退 `presentationMode: 0`（实际交换链输出 `1920x1043`）；内部 HDR/Depth 为 `960x521`（FSR 2.0 `Performance (2x)` 默认档位）。
+  - **多视角实机画面**：[`01-visual-multiview`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/build/stage2-l3-fsr2-20261124/runs/stage2b-final/01-visual-multiview) 采集 3 视角 JPG 与 frame #120 swapchain PNG，PBR、阴影、透明体与 FSR2 时域重建清晰无花屏，`D3D12_ERRORS=NONE`。
+  - **1200 帧稳态基准（[`summary_l3.json`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/build/stage2-l3-fsr2-20261124/runs/stage2b-final/summary_l3.json)）**：`02-clean-default` HUD `29` 个稳态窗口 FPS `mean=187.37` / `p50=192.50` / `p95=198.42`（`frame_ms p50=5.20 ms` / `p95=6.99 ms`，`PSO: 1228H..2337H/0M`，`Res: Batched(149R/0H)`）；`03-profile-default` `.diag` `1347` 帧稳态 Wall `p50=5.878 ms`（`170.12 FPS`）、`gpu_union p50=5.320 ms`（应用 DX12 时间戳 `Total GPU Time p50=5.181 ms`）、CPU `execute p50=1.330 ms`、`pass_enc p50=1.111 ms`、`EncCreate R+C p50=0.486 ms`（`C=2`, `E=27`）、IOReg `DevUtil p50=99%` / `recoveryCount=0..0`，`VCN0EncLLQ`/`GPURestart` 事件 `0` 次，`RESIDUAL_PROCESSES=NONE`。
+  - **MiniEngine Sponza 复测（`05-post-perenc-default`，`1920x1080`）**：`MINI_CHILD_EXIT 0`、`D3D12_ERRORS=NONE`、`46` 个稳态 HUD 窗口 FPS `mean=119.75` / `p50=126.75` / `p95=128.30`（`frame_ms p50=7.88 ms`，`gpu_ms p50=0.73 ms`，`Res: Batched(222R/0H)`）。
+- **方案 B：Placed 可写纹理与 Placed UAV Buffer 显式驻留补强（进入阶段 3 前置）**:
+  - 代码修复：[`d3d12_texture.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/build/stage1-varying-20261124/source/src/d3d12/d3d12_texture.cpp#L402-L435) 对 `!WMTGPUFamilyApple7` 下带 `ALLOW_RENDER_TARGET | ALLOW_DEPTH_STENCIL | ALLOW_UNORDERED_ACCESS` 的 Placed 纹理启用 `RegisterResidency`（纯只读 Placed 纹理保持仅走 `useHeaps:`）；[`d3d12_buffer.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/build/stage1-varying-20261124/source/src/d3d12/d3d12_buffer.cpp#L121-L148) 同步对 `!WMTGPUFamilyApple7` 下带 `ALLOW_UNORDERED_ACCESS` 的 Placed Buffer 启用显式 `RegisterResidency`；两者均通过 `residency_registered_` 保证与析构 `EndAfterWorkInFlight` 的严格 1:1 配对解注册。
+  - 新增 D3D12 回归用例 [`tests/d3d12/d3d12_placed_rt_rmw.cpp`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/build/stage1-varying-20261124/source/tests/d3d12/d3d12_placed_rt_rmw.cpp)（1024x1024 Placed RT 跨编码器 `LoadActionLoad` 读改写 + Placed DS 深度测试 + Placed RO Texture + Placed UAV Texture/Buffer + 32 轮在途释放 churn）：默认环境与 `MTL_DEBUG_LAYER=1` 均退出 `0`（`passed:0 wrong results`）。
+  - 零退化回归：`d3d12_placed_heap_released`（`0 wrong results`）、`d3d12_alias_enhanced`（`0 wrong results`）、`d3d12_varyings dxil packed`（`1 case`）、`d3d12_half dxil`（`0 mismatches`）均通过（`d3d12_alias_chain` 因非 Apple9 缺少 TiledResources 以 `77` 跳过）；MiniEngine `4s` 烟测（`EXIT 0`, 峰值 `122.8 FPS`, `Res: Batched(222R/0H)`）与 FSR 2.2.1 `60` 帧烟测（`194.0 FPS / 5.16 ms`, `Res: Batched(149R/0H)`）均 `D3D12_ERRORS=NONE` 且 `RESIDUAL_PROCESSES=NONE`。
+
 ### 2026-11-24 阶段 1C：XPC 白盒定性与半精度 AIR 内建命名修复
 - **状态**: 已完成（出口 A：严格 1 轮完成 `.ips` 堆栈定位、原生 Metal AIR 白盒对照、3 个标准 DXC HLSL 最小复现、通用修复、`AIRCONV_VERSION` 升级至 `132` 与 RX 6750 GRE 实机验收）
 - **根因定位**:
