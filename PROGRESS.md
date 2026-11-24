@@ -12,6 +12,35 @@
 
 ## Log Entries
 
+### 2026-11-24 阶段 1C：XPC 白盒定性与半精度 AIR 内建命名修复
+- **状态**: 已完成（出口 A：严格 1 轮完成 `.ips` 堆栈定位、原生 Metal AIR 白盒对照、3 个标准 DXC HLSL 最小复现、通用修复、`AIRCONV_VERSION` 升级至 `132` 与 RX 6750 GRE 实机验收）
+- **根因定位**:
+  - `~/Library/Logs/DiagnosticReports/MTLCompilerService*.ips`（37 份，2026-11-22）中 35/37 份为 `EXC_CRASH / SIGABRT`，崩溃于 `AMDRadeonX6000Shared!AMDMTLRelocInfo::getSymbolIndex(std::__1::basic_string<...>) const` <- `buildAMDMTLRelocInfo` <- `AMDMTLSerializeCompilerOutput::Serialize`（另有 1 份为 `AIRMeshEmulationLowerQualifiedFunctionsPass::run`，1 份为 `PostTessType::PostTessType`）。
+  - 使用 `/usr/bin/xcrun -sdk macosx metal -std=metal3.1 -O2 -S -emit-llvm` 对照 22 个单目/双目数学内建函数：`float` 输出 `@air.fast_<op>.f32`，而 `half` / `half4` 始终使用无前缀的 `@air.<op>.f16` / `@air.<op>.v4f16`（从不生成 `@air.fast_*.f16`）。
+  - `src/airconv/nt/air_builder.cpp` 中仅 `AIRBuilder::CreateFPUnOp` 与 `AIRBuilder::CreateFPBinOp` 两处拼接 `"fast_"`，且未对 `half` 标量或向量（`OperandType->getScalarType()->isHalfTy()`）做门控，导致发出非法符号 `@air.fast_*.f16` 并触发 RX 6750 GRE `MTLCompilerService` 中止（`XPC_ERROR_CONNECTION_INTERRUPTED`）。
+- **最小标准 DXC HLSL 对照（`xpc_half_probe.exe`，v131 修复前 vs v132 修复后）**:
+  - `half_fminmax`（10 行 `cs_6_2 -enable-16bit-types`）：v131 `rc=4`，`hr=0x80004005 pso=null` -> v132 `hr=0x00000000 pso=non-null`，`readback=[-1.25, 2.5, 0.5, 4]`（`airconv -S` 改为 `@air.fmin.f16` / `@air.fmax.f16`）。
+  - `half_unary`（8 行 `cs_6_2 -enable-16bit-types`）：v131 `rc=4`，`hr=0x80004005 pso=null` -> v132 `hr=0x00000000 pso=non-null`，`readback=[13.2344, -0.461426, 3.62109, 27]`（`airconv -S` 改为 `@air.fabs.f16`、`@air.saturate.f16`、`@air.floor.f16`、`@air.ceil.f16`、`@air.sqrt.f16`、`@air.exp2.f16`）。
+  - `f32_f16_legacy`（7 行 `cs_6_0`）：v131 与 v132 均 `rc=0`，`hr=0x00000000 pso=non-null`，`readback=[2.5, -1.25, 0.5, 4]`。
+- **核心改动**:
+  - `src/airconv/nt/air_builder.cpp`：`AIRBuilder::CreateFPUnOp` 与 `AIRBuilder::CreateFPBinOp` 改为 `if (FastVariant && !OperandType->getScalarType()->isHalfTy()) FnName += "fast_";`。
+  - `src/airconv/airconv_public.h` 与 `tools/gptk-x86/gptk-x86`：`AIRCONV_VERSION` 由 `131` 升至 `132`。
+  - `tests/d3d12/d3d12_half.cpp`：扩展 `fields = 12`，增加 `min`/`max`/`saturate`/`abs`/`floor`/`ceil`/`exp2` 的 `_Float16` GPU 回读断言。
+- **v132 实机与回归验收（AMD Radeon RX 6750 GRE）**:
+  - 构建与宿主测试：140 个 Ninja 目标全部通过；`host_geometry_budget`、`host_format`、`host_coherent_version`、`host_pixel_input_declarations`、`host_shader_store`、`host_texel_forms`（6/6）通过。
+  - `d3d12_half.exe dxil`：默认 `--no-cache` 与 `--debug-metal --no-cache` 均 `rc=0`（`passed: 0 mismatches`，Metal API Validation zero errors）。
+  - `d3d12_minmax.exe dxil --no-cache`：`rc=0`（`passed: 0 wrong results`）。
+  - `d3d12_varyings.exe`（`v132` 缓存冷/热 `packed`、`centroid-packed`、`clip-packed`、`component-over`）与 `gptk-x86 cache status --json`：`total_bytes=210976`，`shaders_310.v132.db` + 3 个 `pipelines_310_v132_*.metallib`，无残留 `stale_files`。
+  - L1 MiniEngine Sponza WARP 对照（v132）：`pass=true`，`equal_rgb_pixels=177096`，`rgb_mae_10bit=2.306259966563786`，`pixels_over_32_fraction=0.006057098765432099`，`max_tile_rgb_mean_error=1.7228472222222422`，`min_spatial_contrast=644.8440277777778`，`min_non_dark_fraction=0.9955391589506173`。
+  - L2 `vkd3d-proton` 5/5 套件（v132）：`test_descriptor_tables` 76/76、`test_copy_descriptors` 161/161、`test_execute_indirect` 102/102、`test_execute_indirect_multi_dispatch` 27/27、`test_null_descriptor_resinfo_dxil` 27/27（均为 0 failures, 0 skipped）。
+  - 可选单发对照 `FsrUpscaleShaderRD:0`（`game.dxil` 27564 B + `game.rootsig` 224 B，`--no-cache`，`MULLION_D3D12_DEFER_PIPELINES=0`）：`CreateRootSignature=0x00000000`，`CreateComputePipelineState=0x00000000`，`pso=non-null`，`rc=0`；收尾确认 `RESIDUAL_PROCESSES=NONE`。
+- **关键产出 SHA-256 与提交**:
+  - 隔离引擎分支 `feat/mac2-varying-default` 提交：`bad7d25f31850610ace10c4ec55d75fb27dca385`（父提交 `8e84d075`）。
+  - `winemetal.so`: `e5adf47a7530831d83035b6907b9ece99e67d8066c53e2fc28eb6cb537cf7af9`
+  - `winemetal.dll`: `a2dee721bc678e6fec77c95db222af861f12b787582f40c843f7034d080adfa7`
+  - `d3d12.dll`: `470ef801ebb61728a4156e431e21735d44c885524f271010291ee5a0f44b928c`
+  - `d3d12core.dll`: `17a4a6693e129d9ff7b13eb79f78404d38c6f92718bbe36ef03445995e63fbe8`
+
 ### 2026-11-24 阶段 1A–1B：上游同步校验与 Mac2 普通 varying 默认落地
 
 - **上游轻量同步校验（阶段 1A）**：经显式 Clash 代理 `http://127.0.0.1:7890` 拉取 `origin/main` 得 `11e77a859d7c0e11aac75bb798585a1db2e9a96d`；在基线 `3b023c502e5a2cdbe56ff3647f6d0aae4ef99856` 执行 `rev-list --left-right --count` 得 `11 / 0`，上游增量已包含在基线中。保留脏工作区 [`engine/mullion`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion) 与 [`/Applications/CrossOver.app`](file:///Applications/CrossOver.app) 未改动。
