@@ -12,6 +12,28 @@
 
 ## Log Entries
 
+### 2026-11-25 阶段 3 全程预编译与主菜单 3D 实机验收（洁净 `f6f0487` / `v132`）
+- **隔离边界与运行配置**:
+  - 全程仅运行于 [`build/stage3-pbz-20261124/`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/build/stage3-pbz-20261124/)（`bottles/Steam-Stage3` + `cache-v132` + [`run_stage3_full.py`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/build/stage3-pbz-20261124/run_stage3_full.py)），零引擎代码修改（worktree 保持 `f6f0487` 洁净，`AIRCONV_VERSION=132`），零触碰 `/Applications/CrossOver.app` 与正式 `Steam` 瓶（`cxbottle.conf` SHA-256 保持 `8e09062e97511a625e612edde5a95c4b5fe55a73aef1acadfa4e678e9fd6770c`）。
+  - 隔离瓶 `GameUserSettings.ini` 为窗口模式 `1887x1041`（`FullscreenMode=2`）、`bUseVSync=True`、`FrameRateLimit_InMenu=144.0`、`FrameRateLimit_WhenBackgrounded=30.0`。
+- **分段持久化跨过 100% 预编译**:
+  - `08b-precache-seg1`（`1214.05s`）：复用 `242` shards 推进至 `20,994` PSO（`3,086` 图形 + `17,908` 计算），DB 增至 `795.9 MiB` / `387` shards（`RESIDUAL_PROCESSES=NONE`）。
+  - `08c-precache-seg2`（`1140.09s`）：在 `~946s` 完成 `76,594` 加载期 PSO，于 `1066–1077s` 跨过 100% 脱离 `Batched(146R/26H)` 进入主菜单状态（最终达 `78,254` PSO：`46,777` 图形 + `31,477` 计算，`VRAM=2579 MB`，`Res: Batched(377R/29H)`）。
+  - 全部 8 轮验收后最终持久化缓存状态：`shaders_310.v132.db` **`2,045,976,576 B`（`1,951.2 MiB`）**、`cache_132` 共 `141,681` 行（`25,258` 个 1B 归档标记）、`824` 个 `pipelines_310_v132_*.metallib` 分片。
+- **全量 PSO 与崩溃日志对照（对比旧版 v128 `76,541` 基线）**:
+  - 单轮最高编译（`08c`）：`78,254` PSO（`46,777` 图形 + `31,477` 计算）；跨 `08b`–`13` 全部 8 轮按哈希去重共 `54,537` 个唯一管线（`24,636` 图形 + `29,901` 计算）。
+  - **`32-varying` 失败**：全程 **`0`**（旧版 v128 为 `118`）。
+  - **GS `user(reg0_0)` 失败**：每轮固定 `12` 条，全属同组 `ff4b4120ddb2c652... + 435212b33bf3c02b...`（旧版 v128 为同组 `10` 条）。
+  - **Compute `XPC_ERROR_CONNECTION_INTERRUPTED`**：每轮 `4–10` 条、跨 8 轮合计 `18` 个唯一 Hash（Graphics/Mesh XPC 为 **`0`**）：其中 **`4` 个 8/8 确定性必现**（`0ad5e99958ce`、`5c92ec848e38`、`89e54677bc24`、`9522acb615b2`，全部与旧版 v128 前 4 项一致），其余 `14` 个仅在 `1–6/8` 轮出现属并发抖动；`09-mainmenu-clean` 全程仅报这 `4` 个固定 Hash。
+  - **DiagnosticReports**：自 `2026-11-24 22:37` 起 `~/Library/Logs/DiagnosticReports` 与 `/Library/Logs/DiagnosticReports` **新增 `0` 份 `MTLCompilerService*.ips` 崩溃报告**（仅有 4 份 `root:_analyticsusers` 属主的 `.cpu_resource.diag`/`.diag` 采样文件）。
+- **主菜单实机画面（`R10G10B10A2_UNORM` 解码）与 3D 黑屏定位**:
+  - [`10-mainmenu-shots`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/build/stage3-pbz-20261124/10-mainmenu-shots/shots/PBZ_swap_1424_1_00000000000000012200.png)（帧 `12200–12203`，警告叠加期）：全篇中文《光敏性癫痫警告》及保存提示文字锐利完整、零错字/零块状损坏。
+  - [`12-mainmenu-shots`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/build/stage3-pbz-20261124/12-mainmenu-shots/shots/PBZ_swap_1428_1_00000000000000013600.png)（帧 `13600–13603`，后警告主菜单）：左上《影之刃零》Logo、左下《继续游戏 / 新游戏 / 载入游戏 / 设置 / 退出游戏》及右下版权标识全部清晰锐利；**但主菜单 UI 背后的 3D 场景背景呈纯黑（`mean=3.42, unique=1100`）**。
+  - 输入权限与稳定性边界：只读核查 `System Events` 返回 `-1743`、`CGPreflightPostEventAccess()` 为 `False`，按绝不绕过 macOS TCC 权限红线未注入外部键鼠输入进入关卡；另 `11-title-menu-check` 在 `320.7s`（`124R/26H` 切屏瞬间）发生 1 次偶发退出并生成 `PBZCrashes/reports/a9f185c3-aede-45fb-b186-29798f729cda.dmp`（D3D12 日志无报错，其余 4 轮热启动 `09`/`09b`/`10`/`12`/`13` 均正常通过该切换点）。
+- **主菜单真实 3D 负载性能拆解（[`summary_stage3.json`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/build/stage3-pbz-20261124/summary_stage3.json)）**:
+  - **洁净稳态 HUD（`09b-mainmenu-clean`，无 `.diag` 探针）**：主菜单总窗口（`n=70`）`FPS p50=35.7` / `p95=38.2`（`frame_ms p50=27.99 ms` / `p95=36.36 ms`）；后警告阶段（`496R/26-27H`, `n=42`）**`FPS p50=36.15`（`frame_ms p50=27.64 ms` / `p95=31.62 ms`）**，`VRAM=2060/12272 MB`（`IOReg inUseVidMemoryBytes` 峰值 `3087 MB`，`Device Utilization 29–52%`，`recoveryCount=0..0`）。
+  - **`.diag` 深度拆解（`13-mainmenu-profile-diag`，剥离加载页后稳态 `2,334` 帧）**：尽管输出视觉背景全黑，GPU 实际每帧仍在内部 `900x496` G-Buffer MRT + Depth32F_S8、`1024x1024`/`1796x992` 超分与 `1887x1041` 输出管线上提交 **`50.7` CmdBuf**、**`88.6` Render/Compute 编码器（`R=23.2, C=65.4`）** + `56.3` Blit、`Res: Batched(497R/27H)`；`GPU union p50=24.46 ms`（`p95=27.96 ms`，`gpu_sum p50=36.53 ms`），CPU `execute p50=29.95 ms`、`pass_enc p50=11.32 ms`（含 `.diag` 采样桥调用 `sampleTimestamps mean=26.16 ms`），**批量驻留 + 编码器创建 `EncCreate R+C p50=8.50 ms`（`p95=11.74 ms`，均值 `95.3` 次/帧）**；IOReg 峰值 `inUseVidMemoryBytes=3480 MB`、`recoveryCount=0..0`、近 90 分钟系统日志 `VCN0EncLLQ`/`GPURestart` 事件 `0` 次。
+
 ### 2026-11-24 阶段 3 前置缺陷清障：统一构建脚本、通用字体图集修复与 GS 限时 1 轮排查
 - **优先 0（统一构建部署脚本与校验防呆）**:
   - 新增 [`tools/build-runtime.sh`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/tools/build-runtime.sh) 并加固 [`tools/package-release.sh`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/tools/package-release.sh)：统一编译 `winemetal.so` 与全部 8 个 PE DLL 及 8 个 `.postproc` Wine 内建目标，强制校验 Mach-O `x86_64`、ad-hoc 签名与全部 8 个 `"Wine builtin DLL"` 标记后同步 runner 并部署至隔离 CrossOver overlay（绝不触碰 `/Applications/CrossOver.app` 与正式 `Steam` 瓶）。
