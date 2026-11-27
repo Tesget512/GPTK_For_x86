@@ -130,14 +130,16 @@ def discover_runtime_dir(explicit: str | None = None) -> Path:
     candidates.extend([
         sdir.parent / "runtime",
         sdir.parent / "lib",
+        rroot / "build" / "runtime",
         rroot / "build" / "dist" / "D3DMetal-x86-latest" / "lib",
         rroot / "build" / "install-x86",
     ])
-    nested = rroot / "build" / "install-x86"
-    if nested.is_dir():
-        for p in nested.rglob("x86_64-unix"):
-            if (p / "winemetal.so").is_file():
-                candidates.append(p.parent)
+    for parent_name in ("runtime", "install-x86"):
+        nested = rroot / "build" / parent_name
+        if nested.is_dir():
+            for p in nested.rglob("x86_64-unix"):
+                if (p / "winemetal.so").is_file():
+                    candidates.append(p.parent)
 
     for cand in candidates:
         found = _check_runtime_candidate(cand)
