@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Run Ghostrunner Demo (AppID 1249200) under isolated CrossOver bottle for DX12 and DX11 on clean v133."""
+from __future__ import annotations
+
 import argparse
 import json
 import os
@@ -501,6 +503,8 @@ def run_pass(
     timeout_s: int = 180,
     gpu_errors: bool = False,
     isolate: bool = False,
+    log_gs_draws: bool = False,
+    cache_dir_override: str | None = None,
     dump_shaders_dir: str | None = None,
     no_cache: bool = False,
     splash_delay_s: float = 10.0,
@@ -515,7 +519,7 @@ def run_pass(
     diag_dir = pass_dir / "diag"
     log_dir.mkdir(parents=True)
     diag_dir.mkdir(parents=True)
-    cache_dir = GR_DIR / f"cache-{api}"
+    cache_dir = Path(cache_dir_override).resolve() if cache_dir_override else (GR_DIR / f"cache-{api}")
     cache_dir.mkdir(parents=True, exist_ok=True)
     trigger_path = pass_dir / "dump.trigger"
 
@@ -531,6 +535,7 @@ def run_pass(
         "MULLION_DIAG",
         "MULLION_DIAG_PATH",
         "MULLION_D3D12_ISOLATE",
+        "MULLION_D3D12_LOG_GS_DRAWS",
         "MULLION_SHADER_DUMP_ALL",
         "MULLION_SHADER_DUMP_PATH",
         "MULLION_SHADER_CACHE",
@@ -540,6 +545,8 @@ def run_pass(
         env["MULLION_D3D12_DUMP_TRIGGER"] = str(trigger_path)
     if isolate:
         env["MULLION_D3D12_ISOLATE"] = "1"
+    if log_gs_draws:
+        env["MULLION_D3D12_LOG_GS_DRAWS"] = "1"
     if dump_shaders_dir:
         dump_p = Path(dump_shaders_dir).resolve()
         dump_p.mkdir(parents=True, exist_ok=True)
@@ -846,6 +853,8 @@ def main():
     ap.add_argument("--pass-name", default=None)
     ap.add_argument("--gpu-errors", action="store_true")
     ap.add_argument("--isolate", action="store_true")
+    ap.add_argument("--log-gs-draws", action="store_true")
+    ap.add_argument("--cache-dir", default=None)
     ap.add_argument("--dump-shaders", default=None)
     ap.add_argument("--no-cache", action="store_true")
     ap.add_argument("--timeout", type=int, default=180)
@@ -860,7 +869,7 @@ def main():
 
     print(
         f"=== Running Ghostrunner {pass_name} (api={args.api}, mode={args.mode}, "
-        f"gpu_errors={args.gpu_errors}, isolate={args.isolate}, no_cache={args.no_cache}) ==="
+        f"gpu_errors={args.gpu_errors}, isolate={args.isolate}, log_gs_draws={args.log_gs_draws}, no_cache={args.no_cache}) ==="
     )
     r = run_pass(
         api=args.api,
@@ -869,6 +878,8 @@ def main():
         timeout_s=args.timeout,
         gpu_errors=args.gpu_errors,
         isolate=args.isolate,
+        log_gs_draws=args.log_gs_draws,
+        cache_dir_override=args.cache_dir,
         dump_shaders_dir=args.dump_shaders,
         no_cache=args.no_cache,
         splash_delay_s=args.splash_delay_s,
