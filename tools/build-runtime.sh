@@ -9,12 +9,18 @@ SYS_PATH="/usr/bin:/bin:/usr/sbin:/sbin"
 TOOLCHAIN_PATH="$REPO_ROOT/toolchains/llvm-mingw-20260908-ucrt-macos-universal/bin:$REPO_ROOT/toolchains/wine/bin:$REPO_ROOT/toolchains/venv/bin:/usr/local/bin:$SYS_PATH"
 
 BUILD_DIR="$REPO_ROOT/engine/mullion/build-x86_64"
-STAGE_DIR=""
+MESON_SRC="$REPO_ROOT/engine/mullion"
+CROSS_FILE="$MESON_SRC/build-win64.txt"
+LLVM_PATH="$REPO_ROOT/toolchains/llvm-darwin"
+WINE_PATH="$REPO_ROOT/toolchains/wine"
+PREFIX_PATH="$REPO_ROOT/build/install-x86"
+STAGE_DIR="$REPO_ROOT/build/runtime"
 SYNC_RUNNER=""
 DEPLOY_CROSSOVER=""
 OVERLAY_ROOT=""
 ALLOW_FORMAL_BOTTLE=0
 SKIP_BUILD=0
+RECONFIGURE=0
 EXTRA_TARGETS=""
 
 usage() {
@@ -23,7 +29,9 @@ Usage: build-runtime.sh [options] [-- extra_ninja_targets...]
 
 Options:
   --build-dir <path>         Meson/Ninja build directory (default: engine/mullion/build-x86_64)
-  --stage-dir <path>         Stage verified x86_64-windows/*.dll + x86_64-unix/winemetal.so
+  --reconfigure              Wipe and re-run meson setup before building
+  --stage-dir <path>         Stage verified x86_64-windows/*.dll + x86_64-unix/winemetal.so (default: build/runtime)
+  --no-stage                 Skip staging outputs to build/runtime
   --sync-runner <path>       Sync verified runtime DLLs/SO into an isolated test runner (wine/ + prefix/)
   --deploy-crossover <path>  Run gptk-x86 install --crossover <bottle> --runtime-dir <stage-dir>
   --overlay-root <path>      Explicit CX_ROOT overlay directory for --deploy-crossover
@@ -40,10 +48,18 @@ while [ "$#" -gt 0 ]; do
       BUILD_DIR=$2
       shift 2
       ;;
+    --reconfigure)
+      RECONFIGURE=1
+      shift
+      ;;
     --stage-dir)
       [ "$#" -ge 2 ] || { echo "build-runtime: --stage-dir requires an argument" >&2; exit 2; }
       STAGE_DIR=$2
       shift 2
+      ;;
+    --no-stage)
+      STAGE_DIR=""
+      shift
       ;;
     --sync-runner)
       [ "$#" -ge 2 ] || { echo "build-runtime: --sync-runner requires an argument" >&2; exit 2; }
@@ -91,8 +107,71 @@ abs_path() {
   PATH="$SYS_PATH" /usr/bin/python3 -c 'import os,sys; print(os.path.realpath(os.path.expanduser(sys.argv[1])))' "$1"
 }
 
-[ -d "$BUILD_DIR" ] || { echo "build-runtime: missing build dir: $BUILD_DIR" >&2; exit 1; }
 BUILD_DIR=$(abs_path "$BUILD_DIR")
+if [ "$SKIP_BUILD" -eq 1 ] && [ ! -d "$BUILD_DIR" ]; then
+  echo "build-runtime: missing build dir: $BUILD_DIR" >&2
+  exit 1
+fi
+
+needs_meson_setup() {
+  bdir=$1
+  msrc=$(abs_path "$2")
+  [ "$RECONFIGURE" -eq 1 ] && return 0
+  [ -f "$bdir/build.ninja" ] || return 0
+  [ -f "$bdir/meson-info/meson-info.json" ] || return 0
+  PATH="$SYS_PATH" /usr/bin/python3 -c '
+import json, os, sys
+bdir, msrc = os.path.realpath(sys.argv[1]), os.path.realpath(sys.argv[2])
+try:
+    with open(os.path.join(bdir, "meson-info", "meson-info.json"), encoding="utf-8") as fh:
+        info = json.load(fh)
+    dirs = info.get("directories", {})
+    if os.path.realpath(dirs.get("source", "")) != msrc:
+        sys.exit(0)
+    if os.path.realpath(dirs.get("build", "")) != bdir:
+        sys.exit(0)
+    with open(os.path.join(bdir, "build.ninja"), encoding="utf-8", errors="replace") as fh:
+        ninja_head = fh.read(65536)
+    if msrc not in ninja_head:
+        sys.exit(0)
+except Exception:
+    sys.exit(0)
+sys.exit(1)
+' "$bdir" "$msrc"
+}
+
+run_meson_setup() {
+  bdir=$1
+  msrc=$(abs_path "$MESON_SRC")
+  case "$bdir" in
+    "/"|"$REPO_ROOT"|"$msrc")
+      echo "build-runtime: refusing to wipe unsafe build dir: $bdir" >&2
+      exit 1
+      ;;
+    "$REPO_ROOT"/*) ;;
+    *)
+      echo "build-runtime: refusing to wipe build dir outside repo root: $bdir" >&2
+      exit 1
+      ;;
+  esac
+  MESON_BIN=$(PATH="$TOOLCHAIN_PATH" command -v meson || true)
+  [ -n "$MESON_BIN" ] || { echo "build-runtime: meson not found on toolchain PATH" >&2; exit 1; }
+  [ -f "$CROSS_FILE" ] || { echo "build-runtime: missing cross file: $CROSS_FILE" >&2; exit 1; }
+  [ -d "$LLVM_PATH" ] || { echo "build-runtime: missing native LLVM path: $LLVM_PATH" >&2; exit 1; }
+  [ -d "$WINE_PATH" ] || { echo "build-runtime: missing wine install path: $WINE_PATH" >&2; exit 1; }
+  echo "[build-runtime] Configuring Meson build dir $bdir from $msrc..."
+  rm -rf "$bdir"
+  PATH="$TOOLCHAIN_PATH" "$MESON_BIN" setup "$bdir" "$msrc" \
+    --cross-file="$CROSS_FILE" \
+    -Denable_nvapi=true \
+    -Denable_nvngx=true \
+    -Denable_d3d12=true \
+    -Denable_tests=true \
+    -Dnative_llvm_path="$LLVM_PATH" \
+    -Dwine_install_path="$WINE_PATH" \
+    -Dprefix="$PREFIX_PATH" \
+    -Dbuildtype=debugoptimized
+}
 
 RUNTIME_DLL_RELS="
 src/d3d10/d3d10core.dll
@@ -148,6 +227,9 @@ sign_and_verify_build_outputs() {
 }
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
+  if needs_meson_setup "$BUILD_DIR" "$MESON_SRC"; then
+    run_meson_setup "$BUILD_DIR"
+  fi
   NINJA_BIN=$(PATH="$TOOLCHAIN_PATH" command -v ninja || true)
   [ -n "$NINJA_BIN" ] || { echo "build-runtime: ninja not found on toolchain PATH" >&2; exit 1; }
   BUILD_TARGETS="$UNIX_SO_REL"
