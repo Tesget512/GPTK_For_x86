@@ -387,7 +387,7 @@ int main(int argc, char **argv) {
                    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_D32_FLOAT,
                    D3D12_CULL_MODE_NONE, true, 6, "b5_1rtv_discard");
   }
-  if ((which == "b6" || which == "b6_seeded" || which == "all_seeded") && !dump_dir.empty()) {
+  if ((which == "b6" || which == "b6_seeded" || which == "b7" || which == "all_seeded") && !dump_dir.empty()) {
     // Replay actual dumped Ghostrunner triples using a generic descriptor-table root signature + matching InputLayout
     D3D12_DESCRIPTOR_RANGE ranges[4] = {
         {D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 14, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND},
@@ -543,6 +543,54 @@ int main(int argc, char **argv) {
       rc |= test_pso(device.Get(), queue.Get(), grs.Get(), vs2, gs2, ps2_fail4, 0,
                      DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_D32_FLOAT,
                      D3D12_CULL_MODE_NONE, true, 6, "b6_dumped_pair2_fail_bed0", il2, 2, true, false,
+                     D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                     1, 0, false, false, false, true);
+    }
+    if (!vs0.empty() && !gs0.empty() && !ps0_fail.empty() && !ps0_fail2.empty()) {
+      std::string ps0_5341;
+      read_file_bytes(dump_dir + "/534171716a445bf2b4372f809269bed25ef85dad.dxbc", ps0_5341);
+      rc |= test_pso(device.Get(), queue.Get(), grs.Get(), vs0, gs0, ps0_fail, 2,
+                     DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_UNKNOWN,
+                     D3D12_CULL_MODE_NONE, true, 64, "b7_1f3d6dbc_30c4_2xrgba16f_nodsv_list", il0, 2, true, false,
+                     D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                     1, 0, false, false, false, true);
+      rc |= test_pso(device.Get(), queue.Get(), grs.Get(), vs0, gs0, ps0_fail, 2,
+                     DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_UNKNOWN,
+                     D3D12_CULL_MODE_NONE, true, 64, "b7_1f3d6dbc_30c4_2xrgba16f_nodsv_strip", il0, 2, true, false,
+                     D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                     1, 0, false, false, false, true);
+      if (!ps0_5341.empty()) {
+        rc |= test_pso(device.Get(), queue.Get(), grs.Get(), vs0, gs0, ps0_5341, 2,
+                       DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_UNKNOWN,
+                       D3D12_CULL_MODE_NONE, true, 64, "b7_1f3d6dbc_5341_2xrgba16f_nodsv_list", il0, 2, true, false,
+                       D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                       1, 0, false, false, false, true);
+      }
+      rc |= test_pso(device.Get(), queue.Get(), grs.Get(), vs0, gs0, ps0_fail2, 2,
+                     DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_UNKNOWN,
+                     D3D12_CULL_MODE_NONE, true, 64, "b7_1f3d6dbc_fc0d_2xrgba16f_nodsv_list", il0, 2, true, false,
+                     D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                     1, 0, false, false, false, true);
+    }
+    if (!vs2.empty() && !gs2.empty() && !ps2_fail.empty() && !ps2_fail2.empty()) {
+      rc |= test_pso(device.Get(), queue.Get(), grs.Get(), vs2, gs2, ps2_fail, 0,
+                     DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_D16_UNORM,
+                     D3D12_CULL_MODE_NONE, true, 6, "b7_c0ba2dbd_139d_d229_0rtv_d16", il2, 2, true, false,
+                     D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                     1, 0, false, false, false, true);
+      rc |= test_pso(device.Get(), queue.Get(), grs.Get(), vs2b, gs2, ps2_fail2, 0,
+                     DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_D16_UNORM,
+                     D3D12_CULL_MODE_NONE, true, 6, "b7_c0ba2dbd_e359_0c03_0rtv_d16", il2, 2, true, false,
+                     D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                     1, 0, false, false, false, true);
+      rc |= test_pso(device.Get(), queue.Get(), grs.Get(), vs2, gs2, ps2_fail3, 0,
+                     DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_D16_UNORM,
+                     D3D12_CULL_MODE_NONE, true, 6, "b7_c0ba2dbd_139d_a0cd_0rtv_d16", il2, 2, true, false,
+                     D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                     1, 0, false, false, false, true);
+      rc |= test_pso(device.Get(), queue.Get(), grs.Get(), vs2, gs2, ps2_fail4, 0,
+                     DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_D16_UNORM,
+                     D3D12_CULL_MODE_NONE, true, 6, "b7_c0ba2dbd_139d_bed0_0rtv_d16", il2, 2, true, false,
                      D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
                      1, 0, false, false, false, true);
     }

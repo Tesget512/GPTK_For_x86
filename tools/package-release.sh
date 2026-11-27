@@ -32,16 +32,15 @@ PATH="$SYS_PATH" xcrun -sdk macosx clang -Wall -Wextra -Werror -O2 -arch x86_64 
   -o "$TOOLS_DIR/bin/gptk-x86-doctor"
 PATH="$SYS_PATH" codesign --force -s - "$TOOLS_DIR/bin/gptk-x86-doctor"
 
-echo "[2/5] Staging freshly built D3DMetal-x86 runtime from $MULLION_BUILD..."
-meson install -C "$MULLION_BUILD" --no-rebuild --destdir "$TMP_STAGE" >/dev/null
+echo "[2/5] Staging verified D3DMetal-x86 runtime via build-runtime.sh..."
+"$REPO_ROOT/tools/build-runtime.sh" --skip-build --build-dir "$MULLION_BUILD" --stage-dir "$TMP_STAGE/runtime"
 
-UNIX_SO=$(find "$TMP_STAGE" -type f -name "winemetal.so" | head -n 1)
-WIN_D3D12=$(find "$TMP_STAGE" -type f -name "d3d12.dll" | head -n 1)
-[ -n "$UNIX_SO" ] && [ -n "$WIN_D3D12" ] || {
-  echo "package-release: failed to locate staged winemetal.so / d3d12.dll in $TMP_STAGE" >&2
+UNIX_SO="$TMP_STAGE/runtime/x86_64-unix/winemetal.so"
+WIN_DIR="$TMP_STAGE/runtime/x86_64-windows"
+[ -f "$UNIX_SO" ] && [ -f "$WIN_DIR/d3d12.dll" ] || {
+  echo "package-release: failed to locate staged winemetal.so / d3d12.dll in $TMP_STAGE/runtime" >&2
   exit 1
 }
-WIN_DIR=$(dirname "$WIN_D3D12")
 
 echo "[3/5] Verifying binary formats (Mach-O x86_64 + PE32+)..."
 SO_DESC=$(file "$UNIX_SO")

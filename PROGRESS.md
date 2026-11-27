@@ -12,6 +12,26 @@
 
 ## Log Entries
 
+### 2026-11-28 路线 A（迭代 1）：Case A 方案 1/2 实测证伪、Case B `gs_func` 真身实证与 `TD-04` 工具链对齐（保持 `e977d0e` / `AIRCONV_VERSION=133`）
+- **严格守约**：全程零修改 `engine/mullion/src/airconv/*`（`AIRCONV_VERSION=133` 不变）、未触碰 TD-05/TD-06、完整保留 `1490626` 已推送的 GPL-3.0 `LICENSE`、双语 `README.md` / `README.zh-CN.md` 与 `docs/EXTERNAL_TECH_BRIEF.md`，未执行 `git push`。
+- **Case A（`TD-01` `Code=2` GPU 超时）A/B 实测——方案 1 与方案 2 均被证伪**：
+  - **方案 2 对照（`MULLION_MAX_MESH_THREADGROUPS` 调低 `MeshBytesPerDraw` 拆分 `max_object_threadgroups`，零引擎改动）**：在 `d3d12_gs_cubemap_timeout.exe dxbc s7` 上实测，`CAP=64`（`131,072 < 180,224` B/object）触发 `Omitted mesh draw`；`CAP=256`（`max_parts=2`，极端拆至每批仅 2 个 object threadgroups）仍在 `s7_exact_smalltri_a1a2_d16` 触发 `Code=2`（`0x887a0006`）；`CAP=1024`（`max_parts=11`）在 `s7_exact_fulltri_a1a2_d16` 仍触发 `Code=2`。
+  - **方案 1 对照（`!WMTGPUFamilyApple7` 跨 Mesh/GS PSO 拆分 `MTLRenderCommandEncoder`）**：
+    - L2 `s7` 上，将 `d1cea162`（`pass=2`）与 `5be4b31c`（`pass=3`）拆进独立 RenderEncoder 后仍触发 `Code=2`；即便开启 `MULLION_D3D12_ISOLATE=1` 拆为两个独立且串行 `waitUntilCompleted` 的 `MTLCommandBuffer`（CB 3 `d1cea162` `Completed` -> CB 4 单独 `5be4b31c`），CB 4 依然触发 `Code=2`，而 `s7_a2_only`（`a1=0, full_tri=1`）多次稳定在 `0.05s` 内通过（进程总耗时 `3.22s`）。
+    - Ghostrunner `-dx12` 实机（`dx12_scheme1_enter`）中，方案 1 成功将 `d1cea162`（`pass=182902`）与 `5be4b31c`（`pass=182903`）拆分为独立 RenderEncoder（此前 `d1cea162` 已连续成功 7 次），但在关卡内**首次**执行 `5be4b31c`（`count=207618, warps=6921, 1024x1024x6 D16_UNORM`）时仍在 `command buffer 20960` 立即触发 `Code=2` 超时。
+  - **回退与探针就绪**：已彻底撤销方案 1 引擎修改，将 `engine/mullion` 恢复至洁净 `x86-d3dmetal`（`e977d0e`）并重新同步 `build/runtime`、`build/runner` 与隔离 CrossOver 覆盖层；已在 [d3d12_gs_cubemap_timeout.cpp](tools/probes/d3d12_gs_cubemap_timeout.cpp) 新增并编译 5 项 L2 消融用例（`s7_ab1`–`s7_ab5`，区分 `full_tri` / `D32_FLOAT` / 独立 DSV / `count=6`）。
+- **Case B（`TD-02` `user(reg)` 链接失败）`gs_func` 真身 100% 实证**：
+  - 通过临时仅失败路径 `gs_key=` 诊断在 `dx12_scheme1_enter` 捕获全部 8 条失败 `Deferred` 几何管线的 4 个唯一 `cache_133` 键并逐一查库验证：
+    - `bf5c577c+1f3d6dbc+{30c415e0, 53417171, fc0d9b94}` -> `gs_key=7e52d49a838afaafa27a8c7e141531d5c87d1abd`（`ROW[1471]`, `5821 B`, `rtai=True`, `nregs=4`, 完整含 `user(reg0_0..0_3)`, `2x RGBA16F (rt0=115 rt1=115)`, `dsv_fmt=0`, `nopersp=0x1`, `strip=0`, `layout_type=0`；同组 `30c415e0` 在 `topo=5` `strip=1` 路径链接成功并正常绘制）。
+    - `139d8204/e359ee22+c0ba2dbd+{d22956c3, 0c03fd09, bed00d2e, a0cdd94c}` -> `gs_key=7d68674915d5c30327c8a47c8d48574b42953fd4` / `baa27a75141cf4eaec8e388455d56a52243da077` / `3c6a274c2fe83b9f4e84bbf2fecca2aaecd2b8ad`（`ROW[1579/1580/1582]`, `25965–26061 B`, `rtai=True`, `nregs=20`, 完整含 `user(reg0_0..4_3)`, `0 RTV`, `D16_UNORM (dsv_fmt=250)`, `strip=0`, `layout_type=0`）。
+  - 彻底排除了“传入 `regs=[]` 空输出变体”的假说；已在 [d3d12_gs_discard_link.cpp](tools/probes/d3d12_gs_discard_link.cpp) 新增并编译精确格式 `b7` 用例。
+- **`TD-04` 工具链漂移清理完成**：
+  - [gptk-x86](tools/gptk-x86/gptk-x86) 将 `AIRCONV_VERSION` 更新为 `133`（`/usr/bin/python3 tools/gptk-x86/gptk-x86 doctor --json` 实测输出 `"airconv_version": 133`）。
+  - [package-release.sh](tools/package-release.sh) 改为调用 `tools/build-runtime.sh --skip-build --build-dir ... --stage-dir ...` 复用完整 `.postproc` / Mach-O / PE32+ / `"Wine builtin DLL"` / codesign 校验（`sh -n` 通过）。
+- **宿主 AMDGPU 间接加速结构驱动阻塞记录（需重启宿主机后执行 `s7_ab1..5` 与 `b7`）**：
+  - 连续多次 GPU `Code=2` 超时后，宿主 `AMDRadeonX6000_AMDNavi23GraphicsAccelerator` 空载仍处于 `GPU Activity=72%`、`Total Power=51W`、`orphanedReusableVidMemoryBytes=9.72 GB` 状态，导致全部 D3D12 进程卡死在 `D3D12CreateDevice`（`d3d12_device.cpp:476-496` `null_scene_` 初始化），而 `d3d11_varyings.exe` 在 `3s` 内正常通过。
+  - 独立 25 行原生 Metal 探针（零 Wine/Mullion）证实：原生 `blit`/`mesh`/`compute` 与直接 `MTLInstanceAccelerationStructureDescriptor (instanceCount=0)` 均 `<0.2s` 返回 `status=4`，唯独间接 `MTLIndirectInstanceAccelerationStructureDescriptor (maxInstanceCount=0)` 在 `[cb waitUntilCompleted]` 挂死（`TIMEOUT > 8s`）。需重启 macOS 复位驱动后再执行已编译的 `s7_ab1..5` 消融与 `b7` 探针。
+
 ### 2026-11-27 工作区规范化整理与迁移前准备
 - **统一引擎主源码树 (`engine/mullion`)**：确认原主工作树 `b84266f` 上 10 处未提交改动均为已被 `e333c29`（`v133`）完全覆盖的早期 `v129` 草稿，按规程为旧基线创建不可变备份标签 `archive/pre-stage1-baseline`（`b84266ff`），清理旧脏改动后将 `x86-d3dmetal` 快进合并至 [`e333c29`](file:///Users/tesget/Downloads/GPTK_For_IntelChip/engine/mullion)（`AIRCONV_VERSION=133`），注销并移除 `build/stage1-varying-20261124/source` worktree（`git -C engine/mullion worktree list` 仅剩单一主目录，`git status` 洁净）。
 - **迁移工具与脚本并消除硬编码路径**：

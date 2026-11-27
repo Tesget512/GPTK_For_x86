@@ -875,6 +875,239 @@ static int run_casea_s7(
   return SUCCEEDED(hr) ? 0 : 12;
 }
 
+static int run_casea_s7_diff_dsv(
+    ID3D12Device *device, ID3D12CommandQueue *queue, const std::string &dump_dir,
+    UINT draw2_count, UINT tex_size, DXGI_FORMAT dsv_fmt, bool fullscreen_tris, const char *label
+) {
+  printf("[case %s] a1_diff_dsv count2=%u tex=%ux%ux6 dsv_fmt=%d full_tri=%d\n",
+         label, draw2_count, tex_size, tex_size, int(dsv_fmt), fullscreen_tris ? 1 : 0);
+  fflush(stdout);
+
+  D3D12_DESCRIPTOR_RANGE ranges[4] = {
+      {D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 14, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND},
+      {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 64, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND},
+      {D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 16, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND},
+      {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 16, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND},
+  };
+  D3D12_ROOT_PARAMETER params[4]{};
+  for (int i = 0; i < 4; ++i) {
+    params[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[i].DescriptorTable = {1, &ranges[i]};
+    params[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+  }
+  D3D12_ROOT_SIGNATURE_DESC grs_desc{4, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
+  auto grs = root_signature(device, grs_desc);
+
+  std::string vs1, gs1, ps1, vs2, gs2, ps2;
+  if (!read_file_bytes(dump_dir + "/5918024cd57c852ebe712eea8bdb632f7dad3011.dxbc", vs1) ||
+      !read_file_bytes(dump_dir + "/d1cea162edf2dc02664c060263bba248ebe53d42.dxbc", gs1) ||
+      !read_file_bytes(dump_dir + "/f364efa2307a16e221b18b4c1ed848a3a23c2ec9.dxbc", ps1) ||
+      !read_file_bytes(dump_dir + "/5f18523f0f682973df278c3ac8ed239d65d262d0.dxbc", vs2) ||
+      !read_file_bytes(dump_dir + "/5be4b31cdc234551d90708c5ff05b46091577c68.dxbc", gs2) ||
+      !read_file_bytes(dump_dir + "/1bc36127a873520fbe7253d104064374b03b93d2.dxbc", ps2)) {
+    return 1;
+  }
+
+  auto make_pso = [&](const std::string &vs, const std::string &gs, const std::string &ps,
+                      const D3D12_INPUT_ELEMENT_DESC *il, UINT il_n) -> ComPtr<ID3D12PipelineState> {
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+    desc.pRootSignature = grs.Get();
+    desc.InputLayout = {il, il_n};
+    desc.VS = bytecode(vs);
+    desc.GS = bytecode(gs);
+    desc.PS = bytecode(ps);
+    desc.SampleMask = ~0u;
+    desc.RasterizerState = {D3D12_FILL_MODE_SOLID, D3D12_CULL_MODE_NONE};
+    desc.RasterizerState.DepthClipEnable = TRUE;
+    desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    desc.SampleDesc = {1, 0};
+    desc.DSVFormat = dsv_fmt;
+    desc.DepthStencilState.DepthEnable = TRUE;
+    desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+    desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    ComPtr<ID3D12PipelineState> pso;
+    HRESULT phr = device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pso));
+    if (FAILED(phr) || !pso)
+      printf("  make_pso diff_dsv failed: hr=0x%08lx\n", (unsigned long)phr);
+    return pso;
+  };
+  D3D12_INPUT_ELEMENT_DESC il1[] = {
+      {"ATTRIBUTE", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+      {"ATTRIBUTE", 1, DXGI_FORMAT_R32G32_FLOAT, 0, 8, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+  };
+  D3D12_INPUT_ELEMENT_DESC il2[] = {
+      {"ATTRIBUTE", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+  };
+  auto pso1 = make_pso(vs1, gs1, ps1, il1, 2);
+  auto pso2 = make_pso(vs2, gs2, ps2, il2, 1);
+  if (!pso1 || !pso2) return 2;
+
+  ComPtr<ID3D12DescriptorHeap> cbv_heap, samp_heap, dsv_heap;
+  {
+    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 256, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    CHECK(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&cbv_heap)));
+    D3D12_DESCRIPTOR_HEAP_DESC shd{D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 16, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
+    CHECK(device->CreateDescriptorHeap(&shd, IID_PPV_ARGS(&samp_heap)));
+    D3D12_DESCRIPTOR_HEAP_DESC dhd{D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 2};
+    CHECK(device->CreateDescriptorHeap(&dhd, IID_PPV_ARGS(&dsv_heap)));
+  }
+
+  auto cbuf = buffer(device, D3D12_HEAP_TYPE_UPLOAD, 4096, D3D12_RESOURCE_STATE_GENERIC_READ);
+  {
+    float *f = nullptr;
+    CHECK(cbuf->Map(0, nullptr, (void **)&f));
+    for (int i = 0; i < 1024; ++i) f[i] = 1.0f;
+    auto write_id = [&](int base_v4) {
+      for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c)
+          f[(base_v4 + r) * 4 + c] = (r == c) ? 1.0f : 0.0f;
+    };
+    write_id(0);
+    for (int face = 0; face < 6; ++face) write_id(39 + face * 4);
+    cbuf->Unmap(0, nullptr);
+  }
+  UINT inc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+  auto cstart = cbv_heap->GetCPUDescriptorHandleForHeapStart();
+  for (UINT i = 0; i < 14; ++i) {
+    D3D12_CONSTANT_BUFFER_VIEW_DESC cv{cbuf->GetGPUVirtualAddress(), 4096};
+    device->CreateConstantBufferView(&cv, {cstart.ptr + i * inc});
+  }
+
+  D3D12_HEAP_PROPERTIES def_heap{D3D12_HEAP_TYPE_DEFAULT};
+  ComPtr<ID3D12Resource> cube_tex;
+  {
+    D3D12_RESOURCE_DESC td{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 64, 64, 6, 1,
+                           DXGI_FORMAT_R16G16B16A16_FLOAT, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
+    CHECK(device->CreateCommittedResource(&def_heap, D3D12_HEAP_FLAG_NONE, &td, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(&cube_tex)));
+  }
+  auto tbuf = buffer(device, D3D12_HEAP_TYPE_UPLOAD, 65536 * 16, D3D12_RESOURCE_STATE_GENERIC_READ);
+  {
+    float *tf = nullptr;
+    CHECK(tbuf->Map(0, nullptr, (void **)&tf));
+    for (int i = 0; i < 65536 * 4; i += 4) {
+      int k = (i / 4) % 3;
+      tf[i + 0] = fullscreen_tris ? (k == 2 ? 3.0f : -1.0f) : (k == 2 ? 0.05f : -0.05f);
+      tf[i + 1] = fullscreen_tris ? (k == 1 ? 3.0f : -1.0f) : (k == 1 ? 0.05f : -0.05f);
+      tf[i + 2] = 0.5f;
+      tf[i + 3] = 1.0f;
+    }
+    tbuf->Unmap(0, nullptr);
+  }
+  for (UINT i = 0; i < 64; ++i) {
+    D3D12_SHADER_RESOURCE_VIEW_DESC sv_cube{};
+    sv_cube.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sv_cube.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    sv_cube.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+    sv_cube.TextureCube = {0, 1, 0.0f};
+    device->CreateShaderResourceView(cube_tex.Get(), &sv_cube, {cstart.ptr + (16 + i) * inc});
+    D3D12_SHADER_RESOURCE_VIEW_DESC sv_buf{};
+    sv_buf.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sv_buf.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    sv_buf.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    sv_buf.Buffer = {0, 65536, 0, D3D12_BUFFER_SRV_FLAG_NONE};
+    device->CreateShaderResourceView(tbuf.Get(), &sv_buf, {cstart.ptr + (80 + i) * inc});
+  }
+  auto sstart = samp_heap->GetCPUDescriptorHandleForHeapStart();
+  UINT sinc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+  for (UINT i = 0; i < 16; ++i) {
+    D3D12_SAMPLER_DESC sd{D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                          D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, 0, 1,
+                          D3D12_COMPARISON_FUNC_ALWAYS, {}, 0, 1000};
+    device->CreateSampler(&sd, {sstart.ptr + i * sinc});
+  }
+
+  UINT dinc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
+  D3D12_CPU_DESCRIPTOR_HANDLE dsv_h1 = dsv_heap->GetCPUDescriptorHandleForHeapStart();
+  D3D12_CPU_DESCRIPTOR_HANDLE dsv_h2{dsv_h1.ptr + dinc};
+  ComPtr<ID3D12Resource> ds1, ds2;
+  {
+    D3D12_RESOURCE_DESC dsd{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, tex_size, tex_size, 6, 1,
+                            dsv_fmt, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL};
+    D3D12_CLEAR_VALUE dc{};
+    dc.Format = dsv_fmt;
+    dc.DepthStencil = {1.0f, 0};
+    CHECK(device->CreateCommittedResource(&def_heap, D3D12_HEAP_FLAG_NONE, &dsd, D3D12_RESOURCE_STATE_DEPTH_WRITE, &dc, IID_PPV_ARGS(&ds1)));
+    CHECK(device->CreateCommittedResource(&def_heap, D3D12_HEAP_FLAG_NONE, &dsd, D3D12_RESOURCE_STATE_DEPTH_WRITE, &dc, IID_PPV_ARGS(&ds2)));
+    D3D12_DEPTH_STENCIL_VIEW_DESC dvd{};
+    dvd.Format = dsv_fmt;
+    dvd.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
+    dvd.Texture2DArray = {0, 0, 6};
+    device->CreateDepthStencilView(ds1.Get(), &dvd, dsv_h1);
+    device->CreateDepthStencilView(ds2.Get(), &dvd, dsv_h2);
+  }
+
+  auto vb = buffer(device, D3D12_HEAP_TYPE_UPLOAD, 65536ULL * 16, D3D12_RESOURCE_STATE_GENERIC_READ);
+  {
+    float *v = nullptr;
+    CHECK(vb->Map(0, nullptr, (void **)&v));
+    const float fcoords[3][2] = {{-1.0f, -1.0f}, {-1.0f, 3.0f}, {3.0f, -1.0f}};
+    const float scoords[3][2] = {{-0.05f, -0.05f}, {-0.05f, 0.05f}, {0.05f, -0.05f}};
+    for (UINT i = 0; i < 65536; ++i) {
+      const float (*c)[2] = fullscreen_tris ? fcoords : scoords;
+      v[i * 4 + 0] = c[i % 3][0];
+      v[i * 4 + 1] = c[i % 3][1];
+      v[i * 4 + 2] = 0.5f;
+      v[i * 4 + 3] = 1.0f;
+    }
+    vb->Unmap(0, nullptr);
+  }
+  auto ib1 = buffer(device, D3D12_HEAP_TYPE_UPLOAD, 32, D3D12_RESOURCE_STATE_GENERIC_READ);
+  {
+    uint16_t *idx = nullptr;
+    CHECK(ib1->Map(0, nullptr, (void **)&idx));
+    for (UINT i = 0; i < 6; ++i) idx[i] = uint16_t(i);
+    ib1->Unmap(0, nullptr);
+  }
+  auto ib2 = buffer(device, D3D12_HEAP_TYPE_UPLOAD, (UINT64)draw2_count * 2, D3D12_RESOURCE_STATE_GENERIC_READ);
+  {
+    uint16_t *idx = nullptr;
+    CHECK(ib2->Map(0, nullptr, (void **)&idx));
+    for (UINT i = 0; i < draw2_count; ++i) idx[i] = uint16_t(i % 65535);
+    ib2->Unmap(0, nullptr);
+  }
+
+  ComPtr<ID3D12CommandAllocator> alloc;
+  ComPtr<ID3D12GraphicsCommandList> list;
+  CHECK(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc)));
+  CHECK(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&list)));
+
+  list->ClearDepthStencilView(dsv_h1, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+  list->ClearDepthStencilView(dsv_h2, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+  list->SetGraphicsRootSignature(grs.Get());
+  ID3D12DescriptorHeap *heaps[] = {cbv_heap.Get(), samp_heap.Get()};
+  list->SetDescriptorHeaps(2, heaps);
+  auto cg = cbv_heap->GetGPUDescriptorHandleForHeapStart();
+  list->SetGraphicsRootDescriptorTable(0, cg);
+  list->SetGraphicsRootDescriptorTable(2, samp_heap->GetGPUDescriptorHandleForHeapStart());
+  list->SetGraphicsRootDescriptorTable(3, {cg.ptr + 144 * inc});
+  D3D12_VIEWPORT vp{0, 0, float(tex_size), float(tex_size), 0, 1};
+  D3D12_RECT sc{0, 0, LONG(tex_size), LONG(tex_size)};
+  list->RSSetViewports(1, &vp);
+  list->RSSetScissorRects(1, &sc);
+  D3D12_VERTEX_BUFFER_VIEW vbv{vb->GetGPUVirtualAddress(), 65536 * 16, 16};
+  list->IASetVertexBuffers(0, 1, &vbv);
+  list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+  list->OMSetRenderTargets(0, nullptr, FALSE, &dsv_h1);
+  list->SetGraphicsRootDescriptorTable(1, {cg.ptr + 16 * inc});
+  list->SetPipelineState(pso1.Get());
+  D3D12_INDEX_BUFFER_VIEW ibv1{ib1->GetGPUVirtualAddress(), 12, DXGI_FORMAT_R16_UINT};
+  list->IASetIndexBuffer(&ibv1);
+  list->DrawIndexedInstanced(6, 1, 0, 0, 0);
+
+  list->OMSetRenderTargets(0, nullptr, FALSE, &dsv_h2);
+  list->SetGraphicsRootDescriptorTable(1, {cg.ptr + 80 * inc});
+  list->SetPipelineState(pso2.Get());
+  D3D12_INDEX_BUFFER_VIEW ibv2{ib2->GetGPUVirtualAddress(), draw2_count * 2, DXGI_FORMAT_R16_UINT};
+  list->IASetIndexBuffer(&ibv2);
+  list->DrawIndexedInstanced(draw2_count, 1, 0, 0, 0);
+
+  HRESULT hr = submit(device, queue, list.Get());
+  printf("  submit hr=0x%08lx\n", (unsigned long)hr);
+  fflush(stdout);
+  return SUCCEEDED(hr) ? 0 : 12;
+}
+
 static int run_draw_case(
     ID3D12Device *device, ID3D12CommandQueue *queue, ID3D12RootSignature *rs,
     const std::string &vs, const std::string &gs, const std::string &ps,
@@ -1110,6 +1343,22 @@ int main(int argc, char **argv) {
     }
     if (which == "s7_a2_only") {
       rc |= run_casea_s7(device.Get(), queue.Get(), dump_dir, false, 207618, 1024, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_D16_UNORM, true, "s7_a2_only_fulltri_d16");
+    }
+    const bool s7_abl = (which == "s7_ablate");
+    if (s7_abl || which == "s7_ab1") {
+      rc |= run_casea_s7(device.Get(), queue.Get(), dump_dir, false, 207618, 1024, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_D16_UNORM, false, "s7_ab1_a2_only_smalltri_d16");
+    }
+    if (s7_abl || which == "s7_ab2") {
+      rc |= run_casea_s7(device.Get(), queue.Get(), dump_dir, false, 207618, 1024, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_D16_UNORM, true, "s7_ab2_a2_only_fulltri_d16");
+    }
+    if (s7_abl || which == "s7_ab3") {
+      rc |= run_casea_s7(device.Get(), queue.Get(), dump_dir, true, 207618, 1024, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_D32_FLOAT, false, "s7_ab3_a1_a2_d32");
+    }
+    if (s7_abl || which == "s7_ab4") {
+      rc |= run_casea_s7_diff_dsv(device.Get(), queue.Get(), dump_dir, 207618, 1024, DXGI_FORMAT_D16_UNORM, false, "s7_ab4_a1_diff_dsv_a2_fresh_d16");
+    }
+    if (s7_abl || which == "s7_ab5") {
+      rc |= run_casea_s7(device.Get(), queue.Get(), dump_dir, true, 6, 1024, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_D16_UNORM, false, "s7_ab5_a1_a2_count6_d16");
     }
   }
   return rc;
