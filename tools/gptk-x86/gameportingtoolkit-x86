@@ -1,0 +1,105 @@
+#!/bin/sh
+# gameportingtoolkit-x86: Apple-GPTK-style launcher wrapper for D3DMetal-x86.
+# Usage:
+#   gameportingtoolkit-x86 [--hud] [--metalfx] [--cache-dir <dir>] [--dry-run] <bottle-or-prefix> <program.exe> [args...]
+set -e
+
+here=$(cd "$(dirname "$0")" && pwd)
+gptk="$here/gptk-x86"
+[ -x "$gptk" ] || { echo "gameportingtoolkit-x86: missing $gptk" >&2; exit 1; }
+
+opts=""
+usage() {
+  cat >&2 <<'EOF'
+Usage: gameportingtoolkit-x86 [options] <bottle-or-prefix> <program.exe> [args...]
+Options:
+  --hud                  Enable Metal HUD (MTL_HUD_ENABLED=1)
+  --metalfx              Enable MetalFX / NVEXT
+  --no-metalfx           Disable MetalFX / NVEXT
+  --cache-dir <dir>      Use explicit persistent MULLION_SHADER_CACHE_PATH
+  --wine <dir>           Explicit Wine root for non-CrossOver prefix
+  --no-dxr               Disable D3D12 raytracing reporting
+  --gpu-errors           Enable MULLION_D3D12_GPU_ERRORS=1
+  --dry-run              Print resolved command without executing
+  -h, --help             Show this help
+EOF
+  exit 1
+}
+
+wine_root=${GPTK_X86_WINE:-}
+set -- "$@"
+# Parse wrapper options up to <bottle-or-prefix>
+opt_hud=""
+opt_metalfx=""
+opt_cache_dir=""
+opt_no_dxr=""
+opt_gpu_errors=""
+opt_dry_run=""
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --hud) opt_hud="--hud"; shift ;;
+    --metalfx) opt_metalfx="--metalfx"; shift ;;
+    --no-metalfx) opt_metalfx="--no-metalfx"; shift ;;
+    --cache-dir)
+      [ $# -ge 2 ] || usage
+      opt_cache_dir=$2
+      shift 2
+      ;;
+    --wine)
+      [ $# -ge 2 ] || usage
+      wine_root=$2
+      shift 2
+      ;;
+    --no-dxr) opt_no_dxr="--no-dxr"; shift ;;
+    --gpu-errors) opt_gpu_errors="--gpu-errors"; shift ;;
+    --dry-run) opt_dry_run="--dry-run"; shift ;;
+    -h|--help) usage ;;
+    --) shift; break ;;
+    -*) echo "gameportingtoolkit-x86: unknown option: $1" >&2; usage ;;
+    *) break ;;
+  esac
+done
+
+[ $# -ge 2 ] || usage
+target=$1
+shift
+
+cx_bottles="$HOME/Library/Application Support/CrossOver/Bottles"
+is_crossover=0
+if [ -f "$target/cxbottle.conf" ] || [ -f "$cx_bottles/$target/cxbottle.conf" ]; then
+  is_crossover=1
+fi
+
+set -- "$@"
+if [ "$is_crossover" -eq 1 ]; then
+  exec "$gptk" run --crossover "$target" \
+    ${opt_hud:+"$opt_hud"} \
+    ${opt_metalfx:+"$opt_metalfx"} \
+    ${opt_cache_dir:+--cache-dir "$opt_cache_dir"} \
+    ${opt_no_dxr:+"$opt_no_dxr"} \
+    ${opt_gpu_errors:+"$opt_gpu_errors"} \
+    ${opt_dry_run:+"$opt_dry_run"} \
+    -- "$@"
+fi
+
+if [ -z "$wine_root" ]; then
+  wine_bin=$(command -v wine64 2>/dev/null || command -v wine 2>/dev/null || true)
+  if [ -n "$wine_bin" ]; then
+    wine_root=$(cd "$(dirname "$wine_bin")/.." && pwd)
+  fi
+fi
+
+[ -n "$wine_root" ] || {
+  echo "gameportingtoolkit-x86: '$target' is not a CrossOver bottle and no Wine root was found (pass --wine or set GPTK_X86_WINE)" >&2
+  exit 1
+}
+
+exec "$gptk" run --wine "$wine_root" --prefix "$target" \
+  ${opt_hud:+"$opt_hud"} \
+  ${opt_metalfx:+"$opt_metalfx"} \
+  ${opt_cache_dir:+--cache-dir "$opt_cache_dir"} \
+  ${opt_no_dxr:+"$opt_no_dxr"} \
+  ${opt_gpu_errors:+"$opt_gpu_errors"} \
+  ${opt_dry_run:+"$opt_dry_run"} \
+  -- "$@"

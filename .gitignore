@@ -1,0 +1,9 @@
+.DS_Store
+**/__pycache__/
+*.pyc
+build/
+engine/
+refs/
+toolchains/
+apps/GPTK-x86-Patcher/.build/
+tools/gptk-x86/bin/
