@@ -605,10 +605,11 @@ static int run_dumped_s6(
 static int run_casea_s7(
     ID3D12Device *device, ID3D12CommandQueue *queue, const std::string &dump_dir,
     bool with_a1, UINT draw2_count, UINT tex_size, DXGI_FORMAT rtv_fmt, DXGI_FORMAT dsv_fmt,
-    bool fullscreen_tris, const char *label
+    bool fullscreen_tris, const char *label, bool use_r32_ib = false, bool use_indirect = false
 ) {
-  printf("[case %s] a1=%d count2=%u tex=%ux%ux6 rtv_fmt=%d dsv_fmt=%d full_tri=%d\n",
-         label, with_a1 ? 1 : 0, draw2_count, tex_size, tex_size, int(rtv_fmt), int(dsv_fmt), fullscreen_tris ? 1 : 0);
+  printf("[case %s] a1=%d count2=%u tex=%ux%ux6 rtv_fmt=%d dsv_fmt=%d full_tri=%d r32=%d indir=%d\n",
+         label, with_a1 ? 1 : 0, draw2_count, tex_size, tex_size, int(rtv_fmt), int(dsv_fmt),
+         fullscreen_tris ? 1 : 0, use_r32_ib ? 1 : 0, use_indirect ? 1 : 0);
   fflush(stdout);
 
   D3D12_DESCRIPTOR_RANGE ranges[4] = {
@@ -821,12 +822,32 @@ static int run_casea_s7(
     for (UINT i = 0; i < 6; ++i) idx[i] = uint16_t(i);
     ib1->Unmap(0, nullptr);
   }
-  auto ib2 = buffer(device, D3D12_HEAP_TYPE_UPLOAD, (UINT64)draw2_count * 2, D3D12_RESOURCE_STATE_GENERIC_READ);
+  auto ib2 = buffer(device, D3D12_HEAP_TYPE_UPLOAD, (UINT64)draw2_count * (use_r32_ib ? 4 : 2), D3D12_RESOURCE_STATE_GENERIC_READ);
   {
-    uint16_t *idx = nullptr;
-    CHECK(ib2->Map(0, nullptr, (void **)&idx));
-    for (UINT i = 0; i < draw2_count; ++i) idx[i] = uint16_t(i % 65535);
+    void *idx = nullptr;
+    CHECK(ib2->Map(0, nullptr, &idx));
+    if (use_r32_ib) {
+      auto *p32 = static_cast<uint32_t *>(idx);
+      for (UINT i = 0; i < draw2_count; ++i) p32[i] = uint32_t(i % 65535);
+    } else {
+      auto *p16 = static_cast<uint16_t *>(idx);
+      for (UINT i = 0; i < draw2_count; ++i) p16[i] = uint16_t(i % 65535);
+    }
     ib2->Unmap(0, nullptr);
+  }
+
+  ComPtr<ID3D12CommandSignature> cmd_sig;
+  ComPtr<ID3D12Resource> arg_buf;
+  if (use_indirect) {
+    D3D12_INDIRECT_ARGUMENT_DESC arg_desc{};
+    arg_desc.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
+    D3D12_COMMAND_SIGNATURE_DESC sig_desc{sizeof(D3D12_DRAW_INDEXED_ARGUMENTS), 1, &arg_desc};
+    CHECK(device->CreateCommandSignature(&sig_desc, nullptr, IID_PPV_ARGS(&cmd_sig)));
+    arg_buf = buffer(device, D3D12_HEAP_TYPE_UPLOAD, sizeof(D3D12_DRAW_INDEXED_ARGUMENTS), D3D12_RESOURCE_STATE_GENERIC_READ);
+    D3D12_DRAW_INDEXED_ARGUMENTS *da = nullptr;
+    CHECK(arg_buf->Map(0, nullptr, (void **)&da));
+    *da = {draw2_count, 1, 0, 0, 0};
+    arg_buf->Unmap(0, nullptr);
   }
 
   ComPtr<ID3D12CommandAllocator> alloc;
@@ -865,9 +886,13 @@ static int run_casea_s7(
   }
   list->SetGraphicsRootDescriptorTable(1, {cg.ptr + 80 * inc});
   list->SetPipelineState(pso2.Get());
-  D3D12_INDEX_BUFFER_VIEW ibv2{ib2->GetGPUVirtualAddress(), draw2_count * 2, DXGI_FORMAT_R16_UINT};
+  D3D12_INDEX_BUFFER_VIEW ibv2{ib2->GetGPUVirtualAddress(), draw2_count * (use_r32_ib ? 4u : 2u),
+                                  use_r32_ib ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT};
   list->IASetIndexBuffer(&ibv2);
-  list->DrawIndexedInstanced(draw2_count, 1, 0, 0, 0);
+  if (use_indirect)
+    list->ExecuteIndirect(cmd_sig.Get(), 1, arg_buf.Get(), 0, nullptr, 0);
+  else
+    list->DrawIndexedInstanced(draw2_count, 1, 0, 0, 0);
 
   HRESULT hr = submit(device, queue, list.Get());
   printf("  submit hr=0x%08lx\n", (unsigned long)hr);
@@ -877,7 +902,8 @@ static int run_casea_s7(
 
 static int run_casea_s7_diff_dsv(
     ID3D12Device *device, ID3D12CommandQueue *queue, const std::string &dump_dir,
-    UINT draw2_count, UINT tex_size, DXGI_FORMAT dsv_fmt, bool fullscreen_tris, const char *label
+    UINT draw2_count, UINT tex_size, DXGI_FORMAT dsv_fmt, bool fullscreen_tris, const char *label,
+    bool use_r32_ib = false, bool use_indirect = false
 ) {
   printf("[case %s] a1_diff_dsv count2=%u tex=%ux%ux6 dsv_fmt=%d full_tri=%d\n",
          label, draw2_count, tex_size, tex_size, int(dsv_fmt), fullscreen_tris ? 1 : 0);
@@ -1058,12 +1084,32 @@ static int run_casea_s7_diff_dsv(
     for (UINT i = 0; i < 6; ++i) idx[i] = uint16_t(i);
     ib1->Unmap(0, nullptr);
   }
-  auto ib2 = buffer(device, D3D12_HEAP_TYPE_UPLOAD, (UINT64)draw2_count * 2, D3D12_RESOURCE_STATE_GENERIC_READ);
+  auto ib2 = buffer(device, D3D12_HEAP_TYPE_UPLOAD, (UINT64)draw2_count * (use_r32_ib ? 4 : 2), D3D12_RESOURCE_STATE_GENERIC_READ);
   {
-    uint16_t *idx = nullptr;
-    CHECK(ib2->Map(0, nullptr, (void **)&idx));
-    for (UINT i = 0; i < draw2_count; ++i) idx[i] = uint16_t(i % 65535);
+    void *idx = nullptr;
+    CHECK(ib2->Map(0, nullptr, &idx));
+    if (use_r32_ib) {
+      auto *p32 = static_cast<uint32_t *>(idx);
+      for (UINT i = 0; i < draw2_count; ++i) p32[i] = uint32_t(i % 65535);
+    } else {
+      auto *p16 = static_cast<uint16_t *>(idx);
+      for (UINT i = 0; i < draw2_count; ++i) p16[i] = uint16_t(i % 65535);
+    }
     ib2->Unmap(0, nullptr);
+  }
+
+  ComPtr<ID3D12CommandSignature> cmd_sig;
+  ComPtr<ID3D12Resource> arg_buf;
+  if (use_indirect) {
+    D3D12_INDIRECT_ARGUMENT_DESC arg_desc{};
+    arg_desc.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED;
+    D3D12_COMMAND_SIGNATURE_DESC sig_desc{sizeof(D3D12_DRAW_INDEXED_ARGUMENTS), 1, &arg_desc};
+    CHECK(device->CreateCommandSignature(&sig_desc, nullptr, IID_PPV_ARGS(&cmd_sig)));
+    arg_buf = buffer(device, D3D12_HEAP_TYPE_UPLOAD, sizeof(D3D12_DRAW_INDEXED_ARGUMENTS), D3D12_RESOURCE_STATE_GENERIC_READ);
+    D3D12_DRAW_INDEXED_ARGUMENTS *da = nullptr;
+    CHECK(arg_buf->Map(0, nullptr, (void **)&da));
+    *da = {draw2_count, 1, 0, 0, 0};
+    arg_buf->Unmap(0, nullptr);
   }
 
   ComPtr<ID3D12CommandAllocator> alloc;
@@ -1098,9 +1144,13 @@ static int run_casea_s7_diff_dsv(
   list->OMSetRenderTargets(0, nullptr, FALSE, &dsv_h2);
   list->SetGraphicsRootDescriptorTable(1, {cg.ptr + 80 * inc});
   list->SetPipelineState(pso2.Get());
-  D3D12_INDEX_BUFFER_VIEW ibv2{ib2->GetGPUVirtualAddress(), draw2_count * 2, DXGI_FORMAT_R16_UINT};
+  D3D12_INDEX_BUFFER_VIEW ibv2{ib2->GetGPUVirtualAddress(), draw2_count * (use_r32_ib ? 4u : 2u),
+                                  use_r32_ib ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT};
   list->IASetIndexBuffer(&ibv2);
-  list->DrawIndexedInstanced(draw2_count, 1, 0, 0, 0);
+  if (use_indirect)
+    list->ExecuteIndirect(cmd_sig.Get(), 1, arg_buf.Get(), 0, nullptr, 0);
+  else
+    list->DrawIndexedInstanced(draw2_count, 1, 0, 0, 0);
 
   HRESULT hr = submit(device, queue, list.Get());
   printf("  submit hr=0x%08lx\n", (unsigned long)hr);
@@ -1359,6 +1409,18 @@ int main(int argc, char **argv) {
     }
     if (s7_abl || which == "s7_ab5") {
       rc |= run_casea_s7(device.Get(), queue.Get(), dump_dir, true, 6, 1024, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_D16_UNORM, false, "s7_ab5_a1_a2_count6_d16");
+    }
+    if (which == "s7_iso_small") {
+      rc |= run_casea_s7(device.Get(), queue.Get(), dump_dir, false, 300, 1024, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_D16_UNORM, true, "s7_iso_small_300_d16", false, false);
+    }
+    if (which == "s7_iso_rtv_d32") {
+      rc |= run_casea_s7(device.Get(), queue.Get(), dump_dir, false, 207618, 1024, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_D32_FLOAT, true, "s7_iso_rtv_d32", false, false);
+    }
+    if (which == "s7_iso_r32") {
+      rc |= run_casea_s7(device.Get(), queue.Get(), dump_dir, false, 207618, 1024, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_D16_UNORM, true, "s7_iso_r32_d16", true, false);
+    }
+    if (which == "s7_iso_indirect") {
+      rc |= run_casea_s7(device.Get(), queue.Get(), dump_dir, false, 207618, 1024, DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_D16_UNORM, true, "s7_iso_indirect_d16", false, true);
     }
   }
   return rc;

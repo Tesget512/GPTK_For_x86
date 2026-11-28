@@ -12,6 +12,17 @@
 
 ## Log Entries
 
+### 2026-11-28 GravityMark 三端同口径基准与 Ghostrunner Case A/B 最终止损收口（`engine/mullion` @ `2870cfc` / `AIRCONV_VERSION=133`）
+- **第一阶段：GravityMark 1.89 三端同口径自动化基准（洁净 `e977d0e` / `AIRCONV_VERSION=133`）**：
+  - 统一口径：`1920x1080` 窗口（`sips` 实测原生 Metal 与 D3D12 `shot.png` 均为 `1920x1080` 物理像素）、`-vsync 0 -temporal 1 -raster 0 -meshlet 0 -raytracing 0 -benchmark 1 -count 1`，200,000 小行星纯光栅/计算路径；自动化脚本已沉淀至 [run_gravitymark.py](tools/suites/run_gravitymark.py)（本地提交 `ab4b356`），归档于 `build/suites/gravitymark/`。
+  - **macOS 原生 Metal**：`rc=0`，`Score=20728`，`Time=167.0s`，`FPS=124.1`（稳态 `mean=8.041 ms`, `p50=8.095 ms`, `p95=10.238 ms`），`shot.png` 画面完整锐利。
+  - **`GPTK_For_x86` D3D12**（`lsof` 实证加载 `d3d12core.dll` + `winemetal.so`）：`rc=0`，`Score=99`，`Time=196.9s`，`FPS=0.5`（转译效率 `0.40%`，稳态 `p50=1014.58 ms`）；日志报 1 条 PSO 创建失败（`c0d733013f...`: `RasterizationEnabled is true but the vertex shader's return type is void`）与 4 次 `10000 ms` 命令缓冲区超时告警；`shot.png` 小行星已绘制但地球/背景缺失且存在白色大三角。25 秒 `MULLION_DIAG=profile`（`mullion-26707.diag`）定位主帧命令缓冲区（`cb=127/134/141/148/155/162`）GPU 耗时达 `735–2830 ms/frame`（`Device Utilization %=99`）；简要验证 4 行 `!ps_func && !dsv_mask` 修复未触发消除 `c0d733013f`，按约束立刻回滚并保留洁净 `e977d0e`。
+  - **`GPTK_For_x86` D3D11**（`lsof` 实证加载 `d3d11.dll` + `winemetal.so`）：第 87/88 帧触发 `Code=2`（GPU Timeout）→ `Code=4`（SubmissionsIgnored），于 `420.53s` 超时退出（`rc=-124`），与 D3D12 共享重负载 Compute/Render 帧超时特征。
+- **第二阶段：通用 `IndirectMeshDraw` 32B 对齐修复与 Ghostrunner Case A/B 带熔断终审止损**：
+  - **通用对齐修复（`engine/mullion` `2870cfc`）**：在 [d3d12_command_allocator.hpp](engine/mullion/src/d3d12/d3d12_command_allocator.hpp) 将 `IndirectMeshDraw` 补齐 32B 对齐并加 `static_assert`（`control_points@32`, `arguments@64`, `threadgroups@84`, `zero@96`, `sizeof=128`），在 [d3d12_command_signature.cpp](engine/mullion/src/d3d12/d3d12_command_signature.cpp) 镜像 `mullion_indirect_mesh_draw`；通过 `d3d12_geometry.exe`（`passed:0 wrong results`）与 `d3d12_gs_cubemap_timeout.exe dxbc s6f`（`hr=0x00000000`, `s6f=PASS`）。
+  - **Case B（`b7`）复检**：独立进程运行 `d3d12_gs_discard_link.exe dxbc b7`（`39.45s`，熔断未触发），全部 8 条 `b7_*` 精确格式独立 PSO 均返回 `hr=0x00000000` 并成功提交（`rc=10` 仅来自既有 `b6` 负向拓扑/保守光栅子用例 `0x80070057`）。
+  - **Case A 安全隔离与硬熔断止损**：在 [d3d12_gs_cubemap_timeout.cpp](tools/probes/d3d12_gs_cubemap_timeout.cpp) 新增 `s7_iso_{small,rtv_d32,r32,indirect}` 并重新编译；首项极小规模测试 `s7_iso_small`（`draw2_count=300`, `1024x1024x6`, `0 RTV + D16_UNORM`, `R16_UINT`）即在 `45s` 超时触发硬熔断，按规程立刻终止全部后续 GPU 测试并清理 `wineserver`，将 `AMDRadeonX6000MTLDriver` 下 6-slice 立方体贴图 GS 模拟网格管线超时限制正式登记至 `AGENTS.md` 第 20 条结案。
+
 ### 2026-11-28 路线 A（迭代 1）：Case A 方案 1/2 实测证伪、Case B `gs_func` 真身实证与 `TD-04` 工具链对齐（保持 `e977d0e` / `AIRCONV_VERSION=133`）
 - **严格守约**：全程零修改 `engine/mullion/src/airconv/*`（`AIRCONV_VERSION=133` 不变）、未触碰 TD-05/TD-06、完整保留 `1490626` 已推送的 GPL-3.0 `LICENSE`、双语 `README.md` / `README.zh-CN.md` 与 `docs/EXTERNAL_TECH_BRIEF.md`，未执行 `git push`。
 - **Case A（`TD-01` `Code=2` GPU 超时）A/B 实测——方案 1 与方案 2 均被证伪**：
