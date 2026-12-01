@@ -7,6 +7,7 @@ struct LauncherView: View {
     @EnvironmentObject var l10n: L10n
     @State private var config = LauncherConfig()
     @State private var didSeedBottle = false
+    @State private var selectedWinePreset = "__custom__"
 
     private let overrideColumns = [
         GridItem(.flexible(minimum: 150), spacing: 14, alignment: .leading),
@@ -43,6 +44,12 @@ struct LauncherView: View {
             if config.selectedBottle.isEmpty {
                 seedSelectedBottle()
             }
+            seedWineEngineIfNeeded()
+        }
+        .onChange(of: config.mode) { _, newMode in
+            if newMode == .customWine {
+                seedWineEngineIfNeeded()
+            }
         }
     }
 
@@ -53,6 +60,25 @@ struct LauncherView: View {
                 config.options = matched.options
             }
         }
+    }
+
+    private func seedWineEngineIfNeeded() {
+        if config.wineRoot.isEmpty, let firstWine = service.detectedWineEngines.first {
+            config.wineRoot = firstWine.wineRoot
+            selectedWinePreset = firstWine.wineRoot
+        }
+    }
+
+    private func normalizePickedWineRoot(_ rawPath: String) -> String {
+        let fm = FileManager.default
+        let url = URL(fileURLWithPath: rawPath)
+        if url.pathExtension.lowercased() == "app" {
+            let embeddedWine = url.appendingPathComponent("Contents/Resources/wine")
+            if fm.fileExists(atPath: embeddedWine.path) {
+                return embeddedWine.path
+            }
+        }
+        return rawPath
     }
 
     private var targetCard: some View {
@@ -85,8 +111,40 @@ struct LauncherView: View {
                         }
                     }
                 } else {
-                    pathPickerRow(title: l10n.t("Wine 根目录：", "Wine Root:"), placeholder: "/path/to/wine", text: $config.wineRoot, chooseFile: false)
+                    if !service.detectedWineEngines.isEmpty {
+                        HStack(spacing: 8) {
+                            Text(l10n.t("已检测 Wine：", "Detected Wine:"))
+                                .font(.caption)
+                                .frame(width: 90, alignment: .leading)
+                            Picker("", selection: $selectedWinePreset) {
+                                ForEach(service.detectedWineEngines) { engine in
+                                    Text("\(engine.name) (v\(engine.version))")
+                                        .tag(engine.wineRoot)
+                                }
+                                Text(l10n.t("自定义路径…", "Custom Path…"))
+                                    .tag("__custom__")
+                            }
+                            .labelsHidden()
+                            .onChange(of: selectedWinePreset) { _, newValue in
+                                if newValue != "__custom__" {
+                                    config.wineRoot = newValue
+                                }
+                            }
+                        }
+                    }
+                    wineRootPickerRow(
+                        title: l10n.t("Wine 根目录：", "Wine Root:"),
+                        placeholder: "/Applications/Wine Staging.app/Contents/Resources/wine",
+                        text: $config.wineRoot
+                    )
                     pathPickerRow(title: "WINEPREFIX：", placeholder: "/path/to/prefix", text: $config.winePrefix, chooseFile: false)
+                    Text(l10n.t(
+                        "支持 Gcenx macOS_Wine_builds（/Applications/Wine *.app）或自定义 Wine 根目录；启动时通过 WINEDLLPATH + WINEDLLOVERRIDES 挂载 D3DMetal-x86，不修改 Wine .app 本体。",
+                        "Supports Gcenx macOS_Wine_builds (/Applications/Wine *.app) or custom Wine roots; mounts D3DMetal-x86 via WINEDLLPATH + WINEDLLOVERRIDES without modifying the Wine .app bundle."
+                    ))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .padding(6)
@@ -226,6 +284,30 @@ struct LauncherView: View {
             }
         }
         .background(Color(nsColor: .textBackgroundColor))
+    }
+
+    private func wineRootPickerRow(title: String, placeholder: String, text: Binding<String>) -> some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.caption)
+                .frame(width: 90, alignment: .leading)
+            TextField(placeholder, text: text)
+                .textFieldStyle(.roundedBorder)
+                .font(.caption.monospaced())
+            Button(l10n.t("浏览…", "Browse…")) {
+                let panel = NSOpenPanel()
+                panel.canChooseFiles = true
+                panel.canChooseDirectories = true
+                panel.allowsMultipleSelection = false
+                panel.allowedContentTypes = [.applicationBundle, .folder]
+                if panel.runModal() == .OK, let rawPath = panel.url?.path {
+                    let resolved = normalizePickedWineRoot(rawPath)
+                    text.wrappedValue = resolved
+                    selectedWinePreset = service.detectedWineEngines.contains(where: { $0.wineRoot == resolved }) ? resolved : "__custom__"
+                }
+            }
+            .controlSize(.small)
+        }
     }
 
     private func pathPickerRow(title: String, placeholder: String, text: Binding<String>, chooseFile: Bool) -> some View {

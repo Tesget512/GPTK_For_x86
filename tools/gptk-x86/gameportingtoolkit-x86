@@ -84,6 +84,18 @@ if [ "$is_crossover" -eq 1 ]; then
 fi
 
 if [ -z "$wine_root" ]; then
+  for app_dir in /Applications "$HOME/Applications"; do
+    for cand_app in "$app_dir"/Wine*.app; do
+      cand_root="$cand_app/Contents/Resources/wine"
+      if [ -x "$cand_root/bin/wine" ] || [ -x "$cand_root/bin/wine64" ] || [ -x "$cand_root/bin/wineloader" ]; then
+        wine_root=$cand_root
+        break 2
+      fi
+    done
+  done
+fi
+
+if [ -z "$wine_root" ]; then
   wine_bin=$(command -v wine64 2>/dev/null || command -v wine 2>/dev/null || true)
   if [ -n "$wine_bin" ]; then
     wine_root=$(cd "$(dirname "$wine_bin")/.." && pwd)

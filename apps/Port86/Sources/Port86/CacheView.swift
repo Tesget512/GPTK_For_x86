@@ -45,8 +45,8 @@ struct CacheView: View {
             if let cache = service.cacheResponse {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(l10n.t(
-                        "缓存总计：\(formatByteCount(cache.totalBytes)) · 共 \(cache.entries.count) 个目标 (AIRCONV v\(cache.airconvVersion))",
-                        "Total Cache: \(formatByteCount(cache.totalBytes)) across \(cache.entries.count) targets (AIRCONV v\(cache.airconvVersion))"
+                        "缓存总计：\(formatByteCount(cache.totalBytes)) · 共 \(cache.entries.count) 个目标 (AIRCONV v\(cache.airconvVersion) · shaders_310.v\(cache.airconvVersion).db)",
+                        "Total Cache: \(formatByteCount(cache.totalBytes)) across \(cache.entries.count) targets (AIRCONV v\(cache.airconvVersion) · shaders_310.v\(cache.airconvVersion).db)"
                     ))
                     .font(.subheadline.bold())
                     .lineLimit(1)

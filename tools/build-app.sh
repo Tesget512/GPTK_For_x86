@@ -1,10 +1,10 @@
 #!/bin/sh
-# build-app.sh: Build self-contained GPTK-x86 Patcher.app + zip archive in build/dist/.
+# build-app.sh: Build self-contained Port86.app + zip archive in build/dist/.
 set -eu
 
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 MULLION_SRC="$REPO_ROOT/engine/mullion"
-APP_SRC="$REPO_ROOT/apps/GPTK-x86-Patcher"
+APP_SRC="$REPO_ROOT/apps/Port86"
 TOOLS_DIR="$REPO_ROOT/tools/gptk-x86"
 DIST_ROOT="$REPO_ROOT/build/dist"
 DOC_GUIDE="$REPO_ROOT/docs/GPTK_X86_GUIDE.md"
@@ -56,16 +56,16 @@ VER_SAFE=$(printf "%s" "$VER" | tr '/' '_')
 SHORT_VER=$(printf "%s" "$VER" | sed 's/^v//' | cut -d'-' -f1)
 [ -n "$SHORT_VER" ] || SHORT_VER="0.5.0"
 
-APP_NAME="GPTK-x86 Patcher"
+APP_NAME="Port86"
 APP_DISPLAY_NAME="$APP_NAME"
-BUNDLE_ID="io.github.gptk-x86.patcher"
+BUNDLE_ID="com.tesget512.port86"
 if [ -n "$CANDIDATE" ]; then
   APP_DISPLAY_NAME="$APP_NAME ($CANDIDATE)"
   BUNDLE_ID="$BUNDLE_ID.candidate.$CANDIDATE"
   VER_SAFE="$VER_SAFE-$CANDIDATE"
 fi
 APP_BUNDLE="$DIST_ROOT/${APP_DISPLAY_NAME}.app"
-ZIP_NAME="GPTK-x86-Patcher-${VER_SAFE}-macos-x86_64.zip"
+ZIP_NAME="Port86-${VER_SAFE}-macos-x86_64.zip"
 ZIP_PATH="$DIST_ROOT/$ZIP_NAME"
 
 mkdir -p "$DIST_ROOT" "$TOOLS_DIR/bin"
@@ -77,16 +77,16 @@ PATH="$SYS_PATH" xcrun -sdk macosx clang -Wall -Wextra -Werror -O2 -arch x86_64 
   -o "$TOOLS_DIR/bin/gptk-x86-doctor"
 PATH="$SYS_PATH" codesign --force -s - "$TOOLS_DIR/bin/gptk-x86-doctor"
 
-echo "[2/6] Building GPTKx86Patcher SwiftUI release binary (x86_64)..."
+echo "[2/6] Building Port86 SwiftUI release binary (x86_64)..."
 (
   cd "$APP_SRC"
   PATH="$SYS_PATH" xcrun -sdk macosx swift build -c release --arch x86_64
 )
-SWIFT_BIN=$(cd "$APP_SRC" && PATH="$SYS_PATH" xcrun -sdk macosx swift build -c release --arch x86_64 --show-bin-path)/GPTKx86Patcher
+SWIFT_BIN=$(cd "$APP_SRC" && PATH="$SYS_PATH" xcrun -sdk macosx swift build -c release --arch x86_64 --show-bin-path)/Port86
 [ -x "$SWIFT_BIN" ] || { echo "build-app: missing built executable $SWIFT_BIN" >&2; exit 1; }
 
 echo "[3/6] Generating AppIcon.icns..."
-TMP_ICON=$(mktemp -d "${TMPDIR:-/tmp}/gptk-x86-icon.XXXXXX")
+TMP_ICON=$(mktemp -d "${TMPDIR:-/tmp}/port86-icon.XXXXXX")
 trap 'rm -rf "$TMP_ICON"' EXIT
 PATH="$SYS_PATH" xcrun -sdk macosx swift "$REPO_ROOT/tools/make-app-icon.swift" "$TMP_ICON/AppIcon.icns"
 
@@ -99,8 +99,8 @@ mkdir -p \
   "$APP_BUNDLE/Contents/Resources/runtime/x86_64-unix" \
   "$APP_BUNDLE/Contents/Resources/share"
 
-cp -p "$SWIFT_BIN" "$APP_BUNDLE/Contents/MacOS/GPTK-x86 Patcher"
-chmod 755 "$APP_BUNDLE/Contents/MacOS/GPTK-x86 Patcher"
+cp -p "$SWIFT_BIN" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
+chmod 755 "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 cp -p "$TMP_ICON/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 
 cp -p "$TOOLS_DIR/gptk-x86" "$APP_BUNDLE/Contents/Resources/bin/gptk-x86"

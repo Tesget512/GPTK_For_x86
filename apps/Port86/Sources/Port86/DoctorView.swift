@@ -24,8 +24,8 @@ struct DoctorView: View {
                         l10n.t("正在执行硬件探测…", "Running Hardware Probe…"),
                         systemImage: "stethoscope",
                         description: Text(l10n.t(
-                            "正在检测 Metal 3 GPU 特性、CrossOver 安装及内置 D3DMetal-x86 二进制完整性。",
-                            "Querying Metal 3 GPU capabilities, CrossOver installation, and embedded D3DMetal-x86 binaries."
+                            "正在检测 Metal 3 GPU 特性、CrossOver / 独立 Wine 安装及内置 D3DMetal-x86 二进制完整性。",
+                            "Querying Metal 3 GPU capabilities, CrossOver / standalone Wine installs, and embedded D3DMetal-x86 binaries."
                         ))
                     )
                     .frame(maxWidth: .infinity, minHeight: 360)
@@ -74,7 +74,7 @@ struct DoctorView: View {
     }
 
     private func hostAndRuntimeCard(_ doc: DoctorResponse) -> some View {
-        GroupBox(l10n.t("主机平台、CrossOver 与内置运行时", "Host Platform, CrossOver & Embedded Runtime")) {
+        GroupBox(l10n.t("主机平台、Wine 引擎与内置运行时", "Host Platform, Wine Engines & Embedded Runtime")) {
             VStack(alignment: .leading, spacing: 7) {
                 CompactInfoRow(
                     label: l10n.t("处理器 / 架构", "CPU / Arch"),
@@ -89,6 +89,12 @@ struct DoctorView: View {
                     value: doc.crossover.installed
                         ? "\(doc.crossover.path ?? "") (v\(doc.crossover.version ?? "?"), \(l10n.t("本体未修改", "untouched")))"
                         : l10n.t("未检测到", "Not detected")
+                )
+                CompactInfoRow(
+                    label: l10n.t("独立 Wine 引擎", "Standalone Wine"),
+                    value: doc.wineEngines.isEmpty
+                        ? l10n.t("未检测到（支持 Gcenx /Applications/Wine *.app 或自定义路径）", "None detected (supports Gcenx /Applications/Wine *.app or custom path)")
+                        : doc.wineEngines.map { "\($0.name) (v\($0.version), \($0.wineRoot))" }.joined(separator: "; ")
                 )
                 CompactInfoRow(
                     label: l10n.t("内置运行时", "Embedded Runtime"),

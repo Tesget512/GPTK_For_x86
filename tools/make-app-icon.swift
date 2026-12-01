@@ -1,5 +1,5 @@
 #!/usr/bin/env swift
-// Generates GPTK-x86 Patcher AppIcon (.iconset or .icns).
+// Generates Port86 AppIcon (.iconset or .icns).
 // Usage: swift tools/make-app-icon.swift <output_path.{iconset|icns}>
 import AppKit
 import Foundation
@@ -11,7 +11,7 @@ guard CommandLine.arguments.count > 1 else {
 
 let outputURL = URL(fileURLWithPath: CommandLine.arguments[1])
 let wantsIcns = outputURL.pathExtension.lowercased() == "icns"
-let tmpRoot = FileManager.default.temporaryDirectory.appendingPathComponent("gptk-x86-icon-\(UUID().uuidString)")
+let tmpRoot = FileManager.default.temporaryDirectory.appendingPathComponent("port86-icon-\(UUID().uuidString)")
 let iconsetURL = wantsIcns ? tmpRoot.appendingPathComponent("AppIcon.iconset") : outputURL
 
 defer {
@@ -94,9 +94,9 @@ func renderIcon(px: Int) -> Data {
     NSColor.white.withAlphaComponent(0.96).setStroke()
     bolt.stroke()
 
-    // Crisp "x86" badge bar at bottom for clear utility identity
+    // Crisp "Port86" badge bar at bottom for clear utility identity
     if px >= 32 {
-        let badgeW = s * 0.46
+        let badgeW = s * 0.56
         let badgeH = s * 0.165
         let badgeRect = NSRect(x: (s - badgeW) / 2.0, y: s * 0.145, width: badgeW, height: badgeH)
         let badgePath = NSBezierPath(roundedRect: badgeRect, xRadius: badgeH * 0.42, yRadius: badgeH * 0.42)
@@ -106,8 +106,8 @@ func renderIcon(px: Int) -> Data {
         badgePath.lineWidth = max(1.0, s * 0.01)
         badgePath.stroke()
 
-        let text = "x86" as NSString
-        let font = NSFont.systemFont(ofSize: s * 0.11, weight: .bold)
+        let text = "Port86" as NSString
+        let font = NSFont.systemFont(ofSize: s * 0.095, weight: .bold)
         let attrs: [NSAttributedString.Key: Any] = [
             .font: font,
             .foregroundColor: NSColor(calibratedRed: 0.88, green: 0.97, blue: 1.0, alpha: 1.0),

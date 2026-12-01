@@ -2,22 +2,27 @@
 
 > **Target Platform**: `x86_64` macOS 26.7.2 (`Darwin 25.6.0`, Build `25G332`) + Discrete AMD Radeon RX 6750 GRE (`0x1002:0x73df`, `AMDRadeonX6000MTLDriver` / `GFX10_MtlDevice`, `MTLGPUFamilyMac2` + `MTLGPUFamilyMetal3`, Non-UMA, no `Apple*` family, no `Metal4`)
 >
-> **Architecture**: Direct-to-Metal `D3D12` / `D3D11` / `D3D10` / `DXGI` translation (`D3DMetal-x86`, forked from `dttdrv/mullion`) running under CrossOver 26.3 isolated `CX_ROOT` overlay (`CX_GRAPHICS_BACKEND=dxvk` -> `lib/vkd3d-proton`)
+> **Architecture**: Direct-to-Metal `D3D12` / `D3D11` / `D3D10` / `DXGI` translation (`D3DMetal-x86`, forked from `dttdrv/mullion`) running under CrossOver 26.3 isolated `CX_ROOT` overlay (`CX_GRAPHICS_BACKEND=dxvk` -> `lib/vkd3d-proton`) or pluggable standalone Wine (Gcenx `macOS_Wine_builds` / custom `WINEPREFIX`), managed via `gptk-x86` CLI and **`Port86.app`** (`com.tesget512.port86`).
 >
-> **AIRCONV_VERSION**: `133` (`engine/mullion/src/airconv/airconv_public.h:9`)
+> **AIRCONV_VERSION**: `134` (`engine/mullion/src/airconv/airconv_public.h`, HEAD `ca7ae45`)
 
 ---
 
 ## 1. Repository Topology & Upstream Divergence Inventory
 
 ### 1.1 Active Repository State
-- **Primary Workspace Repo** (`/Users/tesget/Documents/GPTK_For_x86`, or repo root):
-  - Branch: `feat/stage1-mac2-varying-20261124` at `a124b42` (`tools: add Ghostrunner GS draw log options and L2 s7 Code=2 repro`); `main` is behind at `4b38109`.
-  - Remotes: none configured yet; 68 tracked files (docs, `AGENTS.md`, `PLAN.md`, `PROGRESS.md`, `tools/`, `apps/GPTK-x86-Patcher/`). `engine/` is gitignored.
+- **Primary Workspace Repo** (`/Users/tesget/Documents/GPTK_For_x86`, branch `main`):
+  - Contains `tools/gptk-x86/`, `apps/Port86/` (subtree-split ready for `Tesget512/Port86`), L1/L2 probes (`tools/probes/`), suite runners (`tools/suites/`), `AGENTS.md`, `PLAN.md`, `PROGRESS.md`, `docs/UPSTREAM_PR_PLAN.md`. `engine/` is gitignored.
 - **Engine Sub-Repo** (`engine/mullion`, forked from `https://github.com/dttdrv/mullion.git`, License: `LGPL-2.1`):
-  - Active branch: `fix/gs-archive-and-diag` at `e977d0e` (`fix(d3d12,winemetal): handle mesh binary archive errors and add GS diagnostics (v133)`), 1 commit ahead of `x86-d3dmetal` (`e333c29`).
+  - Active branch: `x86-d3dmetal` at **`ca7ae45`** (`fix(d3d12,airconv): parallelize pipeline stats, fix void-VS PSO, enable Metal 3.1 buffer coherency (v134)`).
   - Upstream baseline (`origin/main`): `11e77a8` (`Merge pull request #336 from cyyever/perf/move-format-stream-result`).
-  - Divergence `origin/main..HEAD`: **20 commits**, **`63 files changed, 4409 insertions(+), 385 deletions(-)`**.
+  - Divergence `11e77a8..ca7ae45`: **21 non-merge commits**, **`66 files changed, 4675 insertions(+), 466 deletions(-)`**.
+  - See [docs/UPSTREAM_PR_PLAN.md](UPSTREAM_PR_PLAN.md) for the 5-PR zero-overlap upstream split blueprint (`[A]`) vs downstream `[B]` boundary.
+- **Historical `v133 -> v134` Note**:
+  - `ca7ae45` (`v134`) added 4 `[A]` spec fixes (parallel 256-thread `sum_pipeline_statistics` + 56 B `mullion_draw_statistics`, wave-reduced DXBC `PSInvocations`, positionless `void` VS `rasterization_enabled = false`, and Metal 3.1 `air.atomic.global` + `air.atomic.fence`).
+  - `TD-04` (`gptk-x86` `AIRCONV_VERSION` sync & `package-release.sh` staging) is **resolved** (`AIRCONV_VERSION = 134`, `package-release.sh` delegates staging to `tools/build-runtime.sh --skip-build`).
+  - **GravityMark 1.89** (`1920x1080` Rasterization, 200k asteroids): Native Metal `124.1 FPS` (`8.058 ms`); `v134` fixed `c0d733013f` and reduced clean D3D12 main frames to `5.50–10.11 ms`, while an intermittent cross-API AMDGPU `GFX` hang (`Code=2`) and D3D12 `AcquireICB` 5.37 GB VRAM bloat remain under offline stop-loss audit.
+  - **Ghostrunner Case A** (`s7` `1024x1024x6 D16_UNORM` GS-emulated cubemap hang): Moved to stop-loss documentation (`AGENTS.md` #20) after `s7_iso_small` (`count=300`) and zero-primitive frustum-culled probes both reproduced the driver hang.
 
 ### 1.2 Complete Commit Divergence (`git log --oneline origin/main..HEAD`)
 | Commit | Summary | Scope |

@@ -2,17 +2,17 @@
 import PackageDescription
 
 let package = Package(
-    name: "GPTK-x86-Patcher",
+    name: "Port86",
     platforms: [
         .macOS(.v14)
     ],
     products: [
-        .executable(name: "GPTKx86Patcher", targets: ["GPTKx86Patcher"])
+        .executable(name: "Port86", targets: ["Port86"])
     ],
     targets: [
         .executableTarget(
-            name: "GPTKx86Patcher",
-            path: "Sources/GPTKx86Patcher"
+            name: "Port86",
+            path: "Sources/Port86"
         )
     ]
 )

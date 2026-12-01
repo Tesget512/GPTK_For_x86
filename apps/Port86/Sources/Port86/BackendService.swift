@@ -28,41 +28,82 @@ final class BackendService: ObservableObject {
 
     private var runningProcess: Process?
 
+    var detectedWineEngines: [WineEngineInfo] {
+        if let engines = bottlesResponse?.wineEngines, !engines.isEmpty {
+            return engines
+        }
+        return doctorResponse?.wineEngines ?? []
+    }
+
     init() {
         discoverPaths()
     }
 
+    private func isValidRuntimeDir(_ path: String) -> Bool {
+        let fm = FileManager.default
+        let dir = URL(fileURLWithPath: path)
+        return fm.fileExists(atPath: dir.appendingPathComponent("x86_64-windows/d3d12.dll").path)
+            && fm.fileExists(atPath: dir.appendingPathComponent("x86_64-unix/winemetal.so").path)
+    }
+
     func discoverPaths() {
         let fm = FileManager.default
+        let env = ProcessInfo.processInfo.environment
+        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        let home = fm.homeDirectoryForCurrentUser
+
+        var cliCandidates: [String] = []
+        var runtimeCandidates: [String] = []
+
+        // 1. Explicit environment overrides (preferred for decoupled / CI runs)
+        if let envCLI = env["PORT86_CLI_PATH"] ?? env["GPTK_X86_CLI"], !envCLI.isEmpty {
+            cliCandidates.append(envCLI)
+        }
+        if let envRT = env["PORT86_RUNTIME_DIR"] ?? env["GPTK_X86_RUNTIME_DIR"], !envRT.isEmpty {
+            runtimeCandidates.append(envRT)
+        }
+
+        // 2. Self-contained App Bundle resources (Contents/Resources/)
         if let resURL = Bundle.main.resourceURL {
-            let bundledCLI = resURL.appendingPathComponent("bin/gptk-x86").path
-            let bundledRT = resURL.appendingPathComponent("runtime").path
-            if fm.isExecutableFile(atPath: bundledCLI) {
-                cliScriptPath = bundledCLI
-                if fm.fileExists(atPath: bundledRT) {
-                    resolvedRuntimePath = bundledRT
-                }
-                return
+            cliCandidates.append(resURL.appendingPathComponent("bin/gptk-x86").path)
+            runtimeCandidates.append(resURL.appendingPathComponent("runtime").path)
+            runtimeCandidates.append(resURL.appendingPathComponent("lib").path)
+        }
+
+        // 3. User Application Support & standard CLI install paths (decoupled from repo tree)
+        if let appSupport {
+            for folder in ["Port86", "GPTK-x86"] {
+                let base = appSupport.appendingPathComponent(folder)
+                cliCandidates.append(base.appendingPathComponent("bin/gptk-x86").path)
+                runtimeCandidates.append(base.appendingPathComponent("runtime").path)
+                runtimeCandidates.append(base.appendingPathComponent("lib").path)
+            }
+        }
+        cliCandidates.append(contentsOf: [
+            "/usr/local/bin/gptk-x86",
+            "/opt/homebrew/bin/gptk-x86",
+            home.appendingPathComponent(".local/bin/gptk-x86").path,
+        ])
+
+        // 4. Local development workspace fallback (outside bundled .app only)
+        var rootsToWalk = [URL(fileURLWithPath: fm.currentDirectoryPath)]
+        let bundleParent = Bundle.main.bundleURL.deletingLastPathComponent()
+        if bundleParent.path != fm.currentDirectoryPath {
+            rootsToWalk.append(bundleParent)
+        }
+        for startRoot in rootsToWalk {
+            var cursor = startRoot
+            for _ in 0..<8 {
+                cliCandidates.append(cursor.appendingPathComponent("tools/gptk-x86/gptk-x86").path)
+                runtimeCandidates.append(cursor.appendingPathComponent("build/runtime").path)
+                runtimeCandidates.append(cursor.appendingPathComponent("build/dist/D3DMetal-x86-latest/lib").path)
+                runtimeCandidates.append(cursor.appendingPathComponent("build/install-x86").path)
+                cursor.deleteLastPathComponent()
             }
         }
 
-        // Development fallback when running outside an assembled .app bundle
-        var cursor = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-        for _ in 0..<8 {
-            let candidate = cursor.appendingPathComponent("tools/gptk-x86/gptk-x86").path
-            if fm.fileExists(atPath: candidate) {
-                cliScriptPath = candidate
-                let runtimeRT = cursor.appendingPathComponent("build/runtime").path
-                let installRT = cursor.appendingPathComponent("build/install-x86").path
-                if fm.fileExists(atPath: runtimeRT) {
-                    resolvedRuntimePath = runtimeRT
-                } else if fm.fileExists(atPath: installRT) {
-                    resolvedRuntimePath = installRT
-                }
-                return
-            }
-            cursor.deleteLastPathComponent()
-        }
+        cliScriptPath = cliCandidates.first(where: { fm.isExecutableFile(atPath: $0) }) ?? ""
+        resolvedRuntimePath = runtimeCandidates.first(where: { isValidRuntimeDir($0) }) ?? ""
     }
 
     private func appendConsole(_ line: String) {

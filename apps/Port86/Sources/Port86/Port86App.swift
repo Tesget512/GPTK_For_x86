@@ -27,14 +27,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 }
 
 @main
-struct GPTKx86PatcherApp: App {
+struct Port86App: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @StateObject private var service = BackendService()
     @StateObject private var l10n = L10n()
     @State private var selectedTab: PatcherTab = .bottles
 
     var body: some Scene {
-        WindowGroup("GPTK-x86 Patcher") {
+        WindowGroup("Port86") {
             HStack(spacing: 0) {
                 sidebar
                 Divider()
@@ -52,10 +52,10 @@ struct GPTKx86PatcherApp: App {
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
-                Text("GPTK-x86 Patcher")
+                Text("Port86")
                     .font(.headline.bold())
                     .lineLimit(1)
-                Text(l10n.t("D3DMetal-x86 控制中心", "D3DMetal-x86 Control"))
+                Text(l10n.t("D3DMetal-x86 控制中心", "D3DMetal-x86 Control Center"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)

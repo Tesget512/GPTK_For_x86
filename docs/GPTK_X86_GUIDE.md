@@ -39,15 +39,15 @@ To activate `D3DMetal-x86` cleanly **without modifying `/Applications/CrossOver.
 
 ## 3. Quickstart
 
-### Option A: Native GUI (`GPTK-x86 Patcher.app`)
+### Option A: Native GUI (`Port86.app`)
 
-`GPTK-x86 Patcher.app` is a self-contained macOS SwiftUI utility (`x86_64`) bundling the complete `D3DMetal-x86` runtime, `gptk-x86` CLI, and `gptk-x86-doctor` hardware probe inside `Contents/Resources/`:
+`Port86.app` (`com.tesget512.port86`) is a self-contained macOS SwiftUI utility (`x86_64`) bundling the complete `D3DMetal-x86` runtime, `gptk-x86` CLI, and `gptk-x86-doctor` hardware probe inside `Contents/Resources/`:
 
-1. Build or unpack `build/dist/GPTK-x86 Patcher.app` (`./tools/build-app.sh` from source, or extract `GPTK-x86-Patcher-<ver>-macos-x86_64.zip`).
+1. Build or unpack `build/dist/Port86.app` (`./tools/build-app.sh` from source, or extract `Port86-<ver>-macos-x86_64.zip`).
 2. **Bottles & Patcher**: Select any CrossOver bottle, inspect SHA-256 binary integrity, toggle **Metal HUD**, **Extended D3DMetal-x86 HUD**, **MetalFX / DLSS Compat**, **MetalFX Spatial Swapchain Upscaling (`1.0x–3.0x`)**, **DXR**, **AMD GPU Error Reporting**, **WINEMSYNC**, **WINEESYNC**, **MTL_DEBUG_LAYER**, **Prefer Native VC++ 2015–2022 Runtime** (`HKCU\Software\Wine\DllOverrides` `native,builtin` for `msvcp140*`/`vcruntime140*`), and custom **Cache / Log Directories**, then click **Install D3DMetal-x86 Patch** or **Restore Stock CrossOver**.
-3. **Game Launcher**: Browse for a Windows `.exe`, choose a CrossOver bottle or custom Wine root/prefix, override runtime options per launch, preview the exact CLI command (`--dry-run`), or launch/stop with live log streaming.
-4. **Shader Cache**: Inspect `shaders_310.v<airconv_version>.db` & `pipelines_310_v<airconv_version>_*.metallib` sizes per executable, clean stale or selected caches, and export/import `.tar.gz` archives.
-5. **Hardware Doctor**: Inspect `Metal 3` GPU families, discrete Non-UMA VRAM limits, residency strategy, MetalFX, DXR tier, CrossOver status, and embedded runtime verification.
+3. **Game Launcher**: Browse for a Windows `.exe`, choose either a **CrossOver Bottle (Overlay)** or **Standalone Wine (Gcenx / Custom)** (auto-detects `/Applications/Wine *.app/Contents/Resources/wine` or lets you browse for a `.app`/folder + `WINEPREFIX`), override runtime options per launch, preview the exact CLI command (`--dry-run`), or launch/stop with live log streaming.
+4. **Shader Cache**: Inspect `shaders_310.v<airconv_version>.db` (currently `v134`) & `pipelines_310_v<airconv_version>_*.metallib` sizes per executable, clean stale or selected caches, and export/import `.tar.gz` archives.
+5. **Hardware Doctor**: Inspect `Metal 3` GPU families, discrete Non-UMA VRAM limits, residency strategy, MetalFX, DXR tier, CrossOver / standalone Wine detection, and embedded runtime verification.
 
 ### Option B: CLI Workflow (CrossOver Bottle)
 
@@ -73,18 +73,27 @@ gptk-x86 uninstall --crossover "MyGameBottle"
 
 Note: `--crossover` accepts either a CrossOver bottle name under `~/Library/Application Support/CrossOver/Bottles/` or a filesystem path to a bottle directory containing `cxbottle.conf`.
 
-### Standard x86_64 Wine Prefix Workflow
+### Pluggable Standalone Wine Workflow (Gcenx `macOS_Wine_builds` / Custom Wine)
 
 ```sh
-# Install DLLs/winemetal.so into Wine root and prefix system32 (with automatic backups)
+# Detect installed Gcenx /Applications/Wine *.app bundles & verify ABI readiness
+gptk-x86 wines --json
+
+# Launch directly without modifying the Wine .app bundle (mounts D3DMetal-x86 via
+# WINEDLLPATH, WINEDLLOVERRIDES=...,b, and DYLD_FALLBACK_LIBRARY_PATH)
+gptk-x86 run --wine "/Applications/Wine Staging.app" --prefix /path/to/prefix --hud --metalfx -- /path/to/app.exe
+# Or auto-select the first detected standalone Wine bundle:
+gptk-x86 run --wine auto --prefix /path/to/prefix --dry-run -- C:\\app.exe
+
+# Optional permanent install into a writable Wine root + prefix system32 (with automatic backups)
 gptk-x86 install --wine /path/to/wine --prefix /path/to/prefix
-
-# Launch a program
-gptk-x86 run --wine /path/to/wine --prefix /path/to/prefix --hud --metalfx -- /path/to/app.exe
-
-# Restore original Wine & system32 files
 gptk-x86 uninstall --wine /path/to/wine --prefix /path/to/prefix
 ```
+
+#### `winemetal.so` Unix Thunk ABI Notes (`Wine-Staging 11.x` / Gcenx Compatibility)
+- `winemetal.so` (Mach-O `x86_64`, compiled against `toolchains/wine` `wine-8.17`) exports `___wine_unix_call_funcs` and `___wine_unix_call_wow64_funcs`, and links `@rpath/ntdll.so` (`_NtClose`, `_NtDuplicateObject`, `_NtSetEvent`) plus `@rpath/winemac.so`.
+- When CrossOver's `macdrv_functions` symbol is absent (as in upstream WineHQ / Gcenx `winemac.drv`), `_CreateMetalViewFromHWND` (`winemetal_unix.c`) automatically detects `WineWindow` and creates a `CAMetalLayer` via `MullionMetalHost`.
+- `gptk-x86 run --wine ...` prepends `<wine_root>/lib/wine/x86_64-unix` to `DYLD_FALLBACK_LIBRARY_PATH` so `@rpath/ntdll.so` resolves against the plugged-in Wine build. If a future Gcenx `Wine-Staging 11.x` release changes Wine's internal unixlib syscall table or `ntdll.so` exports, rebuild `winemetal.so` against that Wine build's headers (`-Dwine_install_path=...`).
 
 ---
 
@@ -92,7 +101,8 @@ gptk-x86 uninstall --wine /path/to/wine --prefix /path/to/prefix
 
 | Command | Purpose |
 |---|---|
-| `gptk-x86 doctor [--json]` | Run native Metal hardware/driver probe (`gptk-x86-doctor`), validate runtime binaries, list CrossOver bottles, summarize shader cache. |
+| `gptk-x86 doctor [--json]` | Run native Metal hardware/driver probe (`gptk-x86-doctor`), validate runtime binaries, list CrossOver bottles & standalone Wine builds, summarize shader cache. |
+| `gptk-x86 wines [--json]` | Detect standalone Wine bundles (`/Applications/Wine *.app`, `$GPTK_X86_WINE`, `PATH`) and report unixlib readiness. |
 | `gptk-x86 bottles [--json]` | List all user CrossOver bottles, patch/checksum status, and effective toggle settings (`hud`, `extended_hud`, `metalfx`, `metalfx_spatial`, `msync`, `esync`, `dxr_enabled`, `gpu_errors`, `debug_metal`, `native_vcruntime`, `cache_dir`, `log_dir`). |
 | `gptk-x86 install ...` | Deploy `D3DMetal-x86` to a CrossOver bottle overlay or Wine root/prefix. Supports explicit ON/OFF pairs: `--hud`/`--no-hud`, `--extended-hud`/`--no-extended-hud`, `--metalfx`/`--no-metalfx`, `--metalfx-spatial [FACTOR]`/`--no-metalfx-spatial`, `--msync`/`--no-msync`, `--esync`/`--no-esync`, `--dxr`/`--no-dxr`, `--gpu-errors`/`--no-gpu-errors`, `--debug-metal`/`--no-debug-metal`, `--native-vcruntime`/`--no-native-vcruntime` (CrossOver `HKCU\Software\Wine\DllOverrides` fix for UE5 VC++ 2015–2022 checks), `--cache-dir <dir>`/`--clear-cache-dir`, `--log-dir <dir>`/`--clear-log-dir`. |
 | `gptk-x86 status ...` | Verify bottle/prefix integration and binary SHA-256 checksums against install manifest. |

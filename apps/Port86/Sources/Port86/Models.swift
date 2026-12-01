@@ -131,11 +131,36 @@ struct RuntimeSummary: Codable, Equatable {
     }
 }
 
+struct WineEngineInfo: Codable, Identifiable, Equatable {
+    let name: String
+    let appPath: String?
+    let wineRoot: String
+    let runner: String
+    let version: String
+    let hasWineserver: Bool
+    let hasUnixLibs: Bool
+    let source: String
+
+    var id: String { wineRoot }
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case appPath = "app_path"
+        case wineRoot = "wine_root"
+        case runner
+        case version
+        case hasWineserver = "has_wineserver"
+        case hasUnixLibs = "has_unix_libs"
+        case source
+    }
+}
+
 struct BottlesResponse: Codable {
     let toolVersion: String
     let airconvVersion: Int
     let bottlesDir: String
     let crossover: CrossOverInfo
+    let wineEngines: [WineEngineInfo]
     let runtime: RuntimeSummary
     let bottles: [BottleInfo]
 
@@ -144,8 +169,20 @@ struct BottlesResponse: Codable {
         case airconvVersion = "airconv_version"
         case bottlesDir = "bottles_dir"
         case crossover
+        case wineEngines = "wine_engines"
         case runtime
         case bottles
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        toolVersion = try c.decode(String.self, forKey: .toolVersion)
+        airconvVersion = try c.decode(Int.self, forKey: .airconvVersion)
+        bottlesDir = try c.decode(String.self, forKey: .bottlesDir)
+        crossover = try c.decode(CrossOverInfo.self, forKey: .crossover)
+        wineEngines = try c.decodeIfPresent([WineEngineInfo].self, forKey: .wineEngines) ?? []
+        runtime = try c.decode(RuntimeSummary.self, forKey: .runtime)
+        bottles = try c.decode([BottleInfo].self, forKey: .bottles)
     }
 }
 
@@ -320,6 +357,7 @@ struct DoctorResponse: Codable {
     let hardware: HardwareInfo
     let runtime: RuntimeSummary
     let crossover: CrossOverInfo
+    let wineEngines: [WineEngineInfo]
     let shaderCache: DoctorShaderCacheSummary
 
     enum CodingKeys: String, CodingKey {
@@ -328,7 +366,19 @@ struct DoctorResponse: Codable {
         case hardware
         case runtime
         case crossover
+        case wineEngines = "wine_engines"
         case shaderCache = "shader_cache"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        toolVersion = try c.decode(String.self, forKey: .toolVersion)
+        airconvVersion = try c.decode(Int.self, forKey: .airconvVersion)
+        hardware = try c.decode(HardwareInfo.self, forKey: .hardware)
+        runtime = try c.decode(RuntimeSummary.self, forKey: .runtime)
+        crossover = try c.decode(CrossOverInfo.self, forKey: .crossover)
+        wineEngines = try c.decodeIfPresent([WineEngineInfo].self, forKey: .wineEngines) ?? []
+        shaderCache = try c.decode(DoctorShaderCacheSummary.self, forKey: .shaderCache)
     }
 }
 
@@ -385,8 +435,8 @@ enum LaunchTargetMode: String, CaseIterable, Identifiable {
     @MainActor
     func title(_ l10n: L10n) -> String {
         switch self {
-        case .crossoverBottle: return l10n.t("CrossOver 容器", "CrossOver Bottle")
-        case .customWine: return l10n.t("自定义 Wine + Prefix", "Custom Wine + Prefix")
+        case .crossoverBottle: return l10n.t("CrossOver 容器 (隔离覆盖)", "CrossOver Bottle (Overlay)")
+        case .customWine: return l10n.t("独立 Wine (Gcenx / 自定义)", "Standalone Wine (Gcenx / Custom)")
         }
     }
 }

@@ -39,6 +39,7 @@ WINDOWS_DLLS = (
     "winemetal.dll",
 )
 UNIX_LIBS = ("winemetal.so",)
+WINE_D3DMETAL_OVERRIDES = {Path(n).stem: "b" for n in WINDOWS_DLLS}
 
 VCRUNTIME_OVERRIDE_DLLS = (
     "msvcp140",
@@ -303,6 +304,124 @@ def crossover_app_version(app: Path) -> str:
         return str(info.get("CFBundleShortVersionString") or info.get("CFBundleVersion") or "unknown")
     except Exception:
         return "unknown"
+
+
+def normalize_wine_root(raw: str | Path) -> Path:
+    p = Path(raw).expanduser().resolve()
+    if p.suffix == ".app":
+        res_wine = p / "Contents" / "Resources" / "wine"
+        if res_wine.is_dir():
+            return res_wine.resolve()
+    return p
+
+
+def is_crossover_wine_tree(wine_root: Path) -> bool:
+    if (wine_root / "bin" / "cxstart").exists():
+        return True
+    if "CrossOver.app" in str(wine_root):
+        return True
+    for app in KNOWN_PROTECTED_APPS:
+        if app.exists() and is_inside_dir(wine_root, app):
+            return True
+    return False
+
+
+def find_wine_executable(wine_root: Path) -> Path | None:
+    for name in ("wine", "wine64", "wineloader"):
+        cand = wine_root / "bin" / name
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _wine_app_version(app: Path) -> str:
+    plist = app / "Contents" / "Info.plist"
+    if not plist.is_file():
+        return "unknown"
+    try:
+        with plist.open("rb") as f:
+            info = plistlib.load(f)
+        return str(info.get("CFBundleShortVersionString") or info.get("CFBundleVersion") or "unknown")
+    except Exception:
+        return "unknown"
+
+
+def discover_standalone_wines() -> list[dict[str, Any]]:
+    engines: list[dict[str, Any]] = []
+    seen_roots: set[str] = set()
+
+    def _add_engine(name: str, app_path: Path | None, wroot: Path, source: str, version: str) -> None:
+        wroot_res = wroot.resolve()
+        key = str(wroot_res)
+        if key in seen_roots or is_crossover_wine_tree(wroot_res):
+            return
+        if not (wroot_res / "lib" / "wine").is_dir():
+            return
+        runner = find_wine_executable(wroot_res)
+        if runner is None:
+            return
+        seen_roots.add(key)
+        engines.append({
+            "name": name,
+            "app_path": str(app_path.resolve()) if app_path else None,
+            "wine_root": key,
+            "runner": str(runner.resolve()),
+            "version": version,
+            "has_wineserver": (wroot_res / "bin" / "wineserver").is_file(),
+            "has_unix_libs": (wroot_res / "lib" / "wine" / "x86_64-unix" / "ntdll.so").is_file(),
+            "source": source,
+        })
+
+    for search_dir in (Path("/Applications"), Path.home() / "Applications"):
+        if not search_dir.is_dir():
+            continue
+        try:
+            apps = sorted(search_dir.glob("Wine*.app"), key=lambda p: p.name.lower())
+        except OSError:
+            apps = []
+        for app in apps:
+            if not app.is_dir():
+                continue
+            wroot = app / "Contents" / "Resources" / "wine"
+            if wroot.is_dir():
+                _add_engine(app.stem, app, wroot, "app-bundle", _wine_app_version(app))
+
+    env_wine = os.environ.get("GPTK_X86_WINE", "").strip()
+    if env_wine:
+        raw_p = Path(env_wine).expanduser()
+        wroot = normalize_wine_root(raw_p)
+        app_p = raw_p if raw_p.suffix == ".app" else None
+        _add_engine(raw_p.stem if app_p else wroot.name, app_p, wroot, "env", _wine_app_version(app_p) if app_p else "custom")
+
+    for bin_name in ("wine", "wine64"):
+        found = shutil.which(bin_name)
+        if not found:
+            continue
+        cand_root = Path(found).resolve().parent.parent
+        _add_engine(cand_root.name, None, cand_root, "path", "system")
+
+    return engines
+
+
+def merge_winedlloverrides(existing: str, additions: dict[str, str]) -> str:
+    kept_rules: list[str] = []
+    add_keys = {k.lower() for k in additions}
+    if existing:
+        for chunk in existing.split(";"):
+            chunk = chunk.strip()
+            if not chunk or "=" not in chunk:
+                if chunk:
+                    kept_rules.append(chunk)
+                continue
+            dlls_part, mode = chunk.split("=", 1)
+            rem = [d.strip() for d in dlls_part.split(",") if d.strip() and d.strip().lower() not in add_keys]
+            if rem:
+                kept_rules.append(f"{','.join(rem)}={mode}")
+    ordered_names = [Path(n).stem for n in WINDOWS_DLLS if Path(n).stem in additions]
+    if ordered_names:
+        mode = additions[ordered_names[0]]
+        kept_rules.append(f"{','.join(ordered_names)}={mode}")
+    return ";".join(kept_rules)
 
 
 def user_bottles_dir() -> Path:
@@ -887,6 +1006,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 })
 
     cache_summary = scan_cache_summary()
+    wine_engines = discover_standalone_wines()
 
     combined = {
         "tool_version": TOOL_VERSION,
@@ -894,6 +1014,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "hardware": hw,
         "runtime": rt_info if rt_info is not None else {"ok": False, "error": rt_error},
         "crossover": cx_info,
+        "wine_engines": wine_engines,
         "bottles": bottles_info,
         "shader_cache": {
             "root": cache_summary["cache_root"],
@@ -921,6 +1042,12 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             print(f"CrossOver App   : {cx_app} (v{cx_info['version']}, untouched)")
         else:
             print("CrossOver App   : Not detected")
+
+        if wine_engines:
+            labels = ", ".join(f"{w['name']} ({w['version']})" for w in wine_engines)
+            print(f"Standalone Wine : {labels}")
+        else:
+            print("Standalone Wine : Not detected (supports Gcenx /Applications/Wine *.app or custom --wine)")
 
         if bottles_info:
             print(f"User Bottles ({len(bottles_info)}):")
@@ -1168,8 +1295,10 @@ def _backup_and_install_dir(src_files: dict[str, Path], dst_dir: Path, backup_di
 def install_wine(args: argparse.Namespace) -> int:
     if args.native_vcruntime or args.no_native_vcruntime:
         fail("--native-vcruntime/--no-native-vcruntime are only supported with --crossover bottles")
-    wine_root = Path(args.wine).expanduser().resolve()
+    wine_root = normalize_wine_root(args.wine)
     assert_not_protected_app(wine_root)
+    if is_crossover_wine_tree(wine_root):
+        fail("CrossOver bundle detected; use --crossover <bottle> instead of --wine")
     if not (wine_root / "lib" / "wine").is_dir():
         fail(f"'{wine_root}' does not contain lib/wine")
 
@@ -1289,8 +1418,10 @@ def uninstall_crossover(args: argparse.Namespace) -> int:
 
 
 def uninstall_wine(args: argparse.Namespace) -> int:
-    wine_root = Path(args.wine).expanduser().resolve()
+    wine_root = normalize_wine_root(args.wine)
     assert_not_protected_app(wine_root)
+    if is_crossover_wine_tree(wine_root):
+        fail("CrossOver bundle detected; use --crossover <bottle> instead of --wine")
     backup_root = wine_root / WINE_BACKUP_DIR_NAME
     mpath = backup_root / "manifest.json"
     if not mpath.is_file():
@@ -1346,7 +1477,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                 print(f"Runtime Source      : {st['manifest'].get('runtime_dir')}")
         return 0 if (not st["installed"] or st["checksum_ok"]) else 1
 
-    wine_root = Path(args.wine).expanduser().resolve()
+    wine_root = normalize_wine_root(args.wine)
     mpath = wine_root / WINE_BACKUP_DIR_NAME / "manifest.json"
     installed = mpath.is_file()
     manifest = json.loads(mpath.read_text(encoding="utf-8")) if installed else None
@@ -1483,34 +1614,62 @@ def cmd_run(args: argparse.Namespace) -> int:
     else:
         if not args.prefix:
             fail("--wine mode requires --prefix <wineprefix>")
-        wine_root = Path(args.wine).expanduser().resolve()
+        if args.wine == "auto":
+            detected = discover_standalone_wines()
+            if not detected:
+                fail("no standalone Wine installation found (install Gcenx Wine *.app in /Applications or pass --wine <wine-root>)")
+            wine_root = Path(detected[0]["wine_root"])
+        else:
+            wine_root = normalize_wine_root(args.wine)
+        if is_crossover_wine_tree(wine_root):
+            fail("CrossOver bundle detected; use --crossover <bottle> instead of --wine")
+
         prefix = Path(args.prefix).expanduser().resolve()
         env["WINEPREFIX"] = str(prefix)
+        if not prefix.exists():
+            env.setdefault("WINEARCH", "win64")
 
-        runner: Path | None = None
-        for name in ("wineloader", "wine64", "wine"):
-            cand = wine_root / "bin" / name
-            if cand.is_file() and os.access(cand, os.X_OK):
-                runner = cand
-                break
+        runner = find_wine_executable(wine_root)
         if runner is None:
-            fail(f"no wineloader/wine64/wine executable found under '{wine_root / 'bin'}'")
+            fail(f"no wine/wine64/wineloader executable found under '{wine_root / 'bin'}'")
 
         wineserver = wine_root / "bin" / "wineserver"
         if wineserver.is_file():
             env["WINESERVER"] = str(wineserver)
 
-        if args.runtime_dir:
-            rt_dir = discover_runtime_dir(args.runtime_dir)
-            prev_dll = env.get("WINEDLLPATH", "")
-            env["WINEDLLPATH"] = f"{rt_dir}:{prev_dll}" if prev_dll else str(rt_dir)
+        rt_dir = discover_runtime_dir(args.runtime_dir)
+        dll_paths: list[str] = [str(rt_dir)]
+        wine_lib_dir = wine_root / "lib" / "wine"
+        if wine_lib_dir.is_dir() and str(wine_lib_dir) not in dll_paths:
+            dll_paths.append(str(wine_lib_dir))
+        prev_dll = env.get("WINEDLLPATH", "")
+        if prev_dll:
+            for item in prev_dll.split(":"):
+                if item and item not in dll_paths:
+                    dll_paths.append(item)
+        env["WINEDLLPATH"] = ":".join(dll_paths)
+        env["WINEDLLOVERRIDES"] = merge_winedlloverrides(env.get("WINEDLLOVERRIDES", ""), WINE_D3DMETAL_OVERRIDES)
+
+        dyld_paths: list[str] = []
+        for cand_dyld in (wine_lib_dir / "x86_64-unix", wine_root / "lib"):
+            if cand_dyld.is_dir() and str(cand_dyld) not in dyld_paths:
+                dyld_paths.append(str(cand_dyld))
+        prev_dyld = env.get("DYLD_FALLBACK_LIBRARY_PATH", "")
+        if prev_dyld:
+            for item in prev_dyld.split(":"):
+                if item and item not in dyld_paths:
+                    dyld_paths.append(item)
+        if dyld_paths:
+            env["DYLD_FALLBACK_LIBRARY_PATH"] = ":".join(dyld_paths)
 
         cmd = [str(runner), *exe_and_args]
 
     if args.dry_run:
         shown = {k: env[k] for k in sorted(opt_set)}
-        if "WINEPREFIX" in env and not args.crossover:
-            shown["WINEPREFIX"] = env["WINEPREFIX"]
+        if not args.crossover:
+            for k in ("WINEPREFIX", "WINEARCH", "WINESERVER", "WINEDLLPATH", "WINEDLLOVERRIDES", "DYLD_FALLBACK_LIBRARY_PATH"):
+                if k in env:
+                    shown[k] = env[k]
         if "CX_BOTTLE_PATH" in env:
             shown["CX_BOTTLE_PATH"] = env["CX_BOTTLE_PATH"]
         print("Command :", " ".join(shlex.quote(c) for c in cmd))
@@ -1742,6 +1901,7 @@ def cmd_bottles(args: argparse.Namespace) -> int:
         "airconv_version": AIRCONV_VERSION,
         "bottles_dir": str(bdir),
         "crossover": cx_info,
+        "wine_engines": discover_standalone_wines(),
         "runtime": rt_info,
         "bottles": bottles_list,
     }
@@ -1758,6 +1918,32 @@ def cmd_bottles(args: argparse.Namespace) -> int:
         status_str = "D3DMetal-x86" if b["installed"] else f"stock ({b['cx_graphics_backend'] or 'unset'})"
         chk = "OK" if b["checksum_ok"] else ("FAIL" if b["checksum_ok"] is False else "-")
         print(f"  - {b['bottle']}: {status_str} [chk={chk}] options=[{', '.join(flags)}]")
+    return 0
+
+
+def cmd_wines(args: argparse.Namespace) -> int:
+    engines = discover_standalone_wines()
+    payload = {
+        "tool_version": TOOL_VERSION,
+        "airconv_version": AIRCONV_VERSION,
+        "wine_engines": engines,
+        "abi_note": (
+            "winemetal.so exports ___wine_unix_call_funcs / ___wine_unix_call_wow64_funcs and imports "
+            "@rpath/ntdll.so (_NtClose, _NtDuplicateObject, _NtSetEvent) plus @rpath/winemac.so, "
+            "resolving WineWindow via MullionMetalHost when macdrv_functions is absent."
+        ),
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+    if not engines:
+        print("No standalone Wine installations detected.")
+        print("Checked /Applications/Wine*.app, ~/Applications/Wine*.app, $GPTK_X86_WINE, and PATH.")
+        return 0
+    print(f"Standalone Wine Engines ({len(engines)}):")
+    for w in engines:
+        unix_status = "unixlib OK" if w["has_unix_libs"] else "missing x86_64-unix/ntdll.so"
+        print(f"  - {w['name']} (v{w['version']}, {w['source']}): {w['wine_root']} [{unix_status}]")
     return 0
 
 
@@ -1810,6 +1996,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_bot.add_argument("--runtime-dir", help="Override D3DMetal-x86 runtime directory")
     p_bot.set_defaults(func=cmd_bottles)
 
+    p_wines = sub.add_parser("wines", help="Detect standalone Wine builds (e.g. Gcenx Wine *.app) and inspect ABI readiness")
+    p_wines.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_wines.set_defaults(func=cmd_wines)
+
     p_inst = sub.add_parser("install", help="Install D3DMetal-x86 into a CrossOver bottle overlay or Wine prefix")
     p_inst.add_argument("--crossover", help="CrossOver bottle name or bottle directory path")
     p_inst.add_argument("--crossover-app", help="Path to CrossOver.app (read-only source)")
@@ -1836,7 +2026,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("run", help="Launch a Windows executable under D3DMetal-x86")
     p_run.add_argument("--crossover", help="CrossOver bottle name or bottle directory path")
     p_run.add_argument("--crossover-app", help="Path to CrossOver.app")
-    p_run.add_argument("--wine", help="Standard x86_64 Wine root directory")
+    p_run.add_argument("--wine", help="Standalone Wine root, .app bundle (e.g. Gcenx Wine Staging.app), or 'auto'")
     p_run.add_argument("--prefix", help="Wine prefix path (required with --wine)")
     p_run.add_argument("--gui", action="store_true", help="Allow CrossOver GUI error dialogs (default suppresses with --no-gui)")
     p_run.add_argument("--no-gui", action="store_true", help="Pass --no-gui to CrossOver wine (default)")
