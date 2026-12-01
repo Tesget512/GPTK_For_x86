@@ -12,7 +12,7 @@
 
 ### 1.1 Active Repository State
 - **Primary Workspace Repo** (`/Users/tesget/Documents/GPTK_For_x86`, branch `main`):
-  - Contains `tools/gptk-x86/`, `apps/Port86/` (subtree-split ready for `Tesget512/Port86`), L1/L2 probes (`tools/probes/`), suite runners (`tools/suites/`), `AGENTS.md`, `PLAN.md`, `PROGRESS.md`, `docs/UPSTREAM_PR_PLAN.md`. `engine/` is gitignored.
+  - Contains `tools/gptk-x86/`, `tools/probes/`, `tools/suites/`, `AGENTS.md`, `PLAN.md`, `PROGRESS.md`, `docs/UPSTREAM_PR_PLAN.md`; the SwiftUI frontend `Port86` (`com.tesget512.port86`) is split into its own repository (`Tesget512/Port86`, MIT License), and `engine/` is gitignored.
 - **Engine Sub-Repo** (`engine/mullion`, forked from `https://github.com/dttdrv/mullion.git`, License: `LGPL-2.1`):
   - Active branch: `x86-d3dmetal` at **`ca7ae45`** (`fix(d3d12,airconv): parallelize pipeline stats, fix void-VS PSO, enable Metal 3.1 buffer coherency (v134)`).
   - Upstream baseline (`origin/main`): `11e77a8` (`Merge pull request #336 from cyyever/perf/move-format-stream-result`).

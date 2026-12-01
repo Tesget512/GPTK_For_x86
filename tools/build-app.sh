@@ -4,7 +4,7 @@ set -eu
 
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 MULLION_SRC="$REPO_ROOT/engine/mullion"
-APP_SRC="$REPO_ROOT/apps/Port86"
+APP_SRC="${PORT86_DIR:-}"
 TOOLS_DIR="$REPO_ROOT/tools/gptk-x86"
 DIST_ROOT="$REPO_ROOT/build/dist"
 DOC_GUIDE="$REPO_ROOT/docs/GPTK_X86_GUIDE.md"
@@ -13,6 +13,11 @@ RUNTIME_DIR=""
 CANDIDATE=""
 while [ $# -gt 0 ]; do
   case "$1" in
+    --port86-dir)
+      [ $# -ge 2 ] || { echo "build-app: --port86-dir requires a path" >&2; exit 2; }
+      APP_SRC="$2"
+      shift 2
+      ;;
     --runtime-dir)
       [ $# -ge 2 ] || { echo "build-app: --runtime-dir requires a path" >&2; exit 2; }
       RUNTIME_DIR="$2"
@@ -35,6 +40,26 @@ while [ $# -gt 0 ]; do
       ;;
   esac
 done
+
+if [ -z "$APP_SRC" ]; then
+  for cand in \
+    "$REPO_ROOT/apps/Port86" \
+    "$REPO_ROOT/build/port86-repo-check" \
+    "$REPO_ROOT/../Port86"
+  do
+    if [ -f "$cand/Package.swift" ]; then
+      APP_SRC="$cand"
+      break
+    fi
+  done
+fi
+
+if [ -z "$APP_SRC" ] || [ ! -f "$APP_SRC/Package.swift" ]; then
+  echo "build-app: could not locate standalone Port86 source (Package.swift)." >&2
+  echo "  Clone https://github.com/Tesget512/Port86.git to ../Port86 or pass --port86-dir <path>" >&2
+  exit 1
+fi
+APP_SRC=$(cd "$APP_SRC" && pwd)
 
 if [ -z "$RUNTIME_DIR" ]; then
   if [ -d "$REPO_ROOT/build/runtime/x86_64-windows" ] && [ -f "$REPO_ROOT/build/runtime/x86_64-unix/winemetal.so" ]; then

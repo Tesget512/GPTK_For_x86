@@ -4,10 +4,10 @@
 
 **GPTK_For_x86** brings native **Direct-to-Metal (`D3D12` / `D3D11` / `D3D10` / `DXGI` → Metal 3)** Windows translation to **Intel `x86_64` Macs running macOS 26 (Tahoe)** with Metal 3–capable discrete GPUs (verified on **AMD Radeon RX 6750 GRE**, `AMDRadeonX6000MTLDriver`, `MTLGPUFamilyMac2` + `MTLGPUFamilyMetal3`), without introducing any Vulkan / MoltenVK middle layer.
 
-> **Repository & Component Architecture**
-> - **Main Workspace (`GPTK_For_x86`)**: [github.com/Tesget512/GPTK_For_x86](https://github.com/Tesget512/GPTK_For_x86) — `gptk-x86` CLI, `gptk-x86-doctor` hardware probe, CrossOver `CX_ROOT` overlay installer, pluggable standalone Wine launcher, L1/L2 probes, suite runners, benchmarks, and technical docs.
-> - **GUI Frontend (`apps/Port86/` → `Port86.app`)**: Native `x86_64` SwiftUI control center (`com.tesget512.port86`), decoupled for independent `git subtree split` distribution at [github.com/Tesget512/Port86](https://github.com/Tesget512/Port86).
-> - **Engine Fork (`engine/mullion`)**: [github.com/Tesget512/mullion](https://github.com/Tesget512/mullion) (branch `x86-d3dmetal`, `ca7ae45`, forked from [`dttdrv/mullion`](https://github.com/dttdrv/mullion)) — core Direct3D-to-Metal translation DLLs + `winemetal.so` Unix thunk + `airconv` DXBC/DXIL-to-AIR compiler (`AIRCONV_VERSION=134`).
+> **Three-Repository Architecture**
+> - **Main Workspace & Tooling (`GPTK_For_x86`, `GPL-3.0`)**: [github.com/Tesget512/GPTK_For_x86](https://github.com/Tesget512/GPTK_For_x86) — `gptk-x86` CLI, `gptk-x86-doctor` hardware probe, CrossOver `CX_ROOT` overlay installer, pluggable standalone Wine launcher, L1/L2 probes, suite runners, benchmarks, and technical docs.
+> - **GUI Frontend (`Port86`, `MIT`)**: [github.com/Tesget512/Port86](https://github.com/Tesget512/Port86) — standalone native `x86_64` SwiftUI control center (`Port86.app`, Bundle ID `com.tesget512.port86`), cleanly split out via `git subtree split` so there is no duplicate copy in `GPTK_For_x86`.
+> - **Translation Engine (`engine/mullion`, `LGPL-2.1`)**: [github.com/Tesget512/mullion](https://github.com/Tesget512/mullion) (branch `x86-d3dmetal`, `ca7ae45`, forked from [`dttdrv/mullion`](https://github.com/dttdrv/mullion)) — core Direct3D-to-Metal translation DLLs + `winemetal.so` Unix thunk + `airconv` DXBC/DXIL-to-AIR compiler (`AIRCONV_VERSION=134`).
 
 ---
 
@@ -56,6 +56,8 @@ See [docs/EXTERNAL_TECH_BRIEF.md](docs/EXTERNAL_TECH_BRIEF.md) and [docs/UPSTREA
 git clone https://github.com/Tesget512/GPTK_For_x86.git
 cd GPTK_For_x86
 git clone -b x86-d3dmetal https://github.com/Tesget512/mullion.git engine/mullion
+# Optional: clone the standalone Port86 SwiftUI frontend alongside GPTK_For_x86
+git clone https://github.com/Tesget512/Port86.git ../Port86
 ```
 
 ### 2. Build `D3DMetal-x86` Runtime (Optional if Using Prebuilt Release Archive)
@@ -95,9 +97,12 @@ Requires the self-contained `x86_64` toolchains under `toolchains/` (`llvm-darwi
 ### 4. Build & Launch the Native SwiftUI App (`Port86.app`)
 
 ```sh
-# Uses Xcode macOS SDK toolchain cleanly (do not add mingw to PATH)
-./tools/build-app.sh
+# Option A: Build inside GPTK_For_x86 pointing at standalone Port86 checkout (../Port86 or --port86-dir)
+RELEASE_VERSION=v0.1.0-preview ./tools/build-app.sh --port86-dir ../Port86
 open "build/dist/Port86.app"
+
+# Option B: Build directly inside the standalone Port86 repository with an extracted D3DMetal-x86 archive
+# (cd ../Port86 && RELEASE_VERSION=v0.1.0-preview ./scripts/build-app.sh --d3dmetal-dir /path/to/D3DMetal-x86-v0.1.0-preview-macos-x86_64)
 ```
 
 ---
@@ -116,10 +121,11 @@ open "build/dist/Port86.app"
 
 ## License & Attribution
 
-- **This repository (`GPTK_For_x86` CLI, `Port86.app`, helpers, probes, and documentation)** is licensed under the **GNU General Public License v3.0 (`GPL-3.0`)** — see [LICENSE](LICENSE).
+- **This repository (`GPTK_For_x86` CLI, `gptk-x86-doctor`, helpers, probes, and documentation)** is licensed under the **GNU General Public License v3.0 (`GPL-3.0`)** — see [LICENSE](LICENSE).
+- **Standalone GUI frontend ([Tesget512/Port86](https://github.com/Tesget512/Port86))** is licensed separately under the **MIT License**.
 - **Engine fork (`engine/mullion` / [Tesget512/mullion](https://github.com/Tesget512/mullion))** is derived from [`dttdrv/mullion`](https://github.com/dttdrv/mullion) (and `3Shain/dxmt`) and remains licensed under the **GNU Lesser General Public License v2.1 or later (`LGPL-2.1-or-later`)** (`engine/mullion/LICENSE`).
 - **Bundled agent skill (`.agents/skills/parallels-cli/`)** retains its original **MIT License** (`.agents/skills/parallels-cli/LICENSE`).
-- **Binary distribution note**: Prebuilt bundles (`Port86.app`, `Port86-*.zip`, or `D3DMetal-x86-*.tar.gz`) that distribute compiled `engine/mullion` binaries alongside `GPL-3.0` tooling must comply with both `GPL-3.0` and `LGPL-2.1` corresponding-source obligations.
+- **Binary distribution note**: Prebuilt all-in-one bundles (`Port86.app` / `Port86-*.zip` containing `D3DMetal-x86` or `D3DMetal-x86-*.tar.gz`) that distribute compiled `engine/mullion` binaries alongside `GPL-3.0` tooling must comply with both `GPL-3.0` and `LGPL-2.1` corresponding-source obligations.
 
 ### Disclaimer
 

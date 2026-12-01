@@ -4,10 +4,10 @@
 
 **GPTK_For_x86** 为搭载 Metal 3 独立显卡的 **Intel `x86_64` Mac（macOS 26 Tahoe）** 带来原生的 **Direct-to-Metal（`D3D12` / `D3D11` / `D3D10` / `DXGI` → Metal 3）** Windows 图形转译能力（已在 **AMD Radeon RX 6750 GRE** / `AMDRadeonX6000MTLDriver`、`MTLGPUFamilyMac2` + `MTLGPUFamilyMetal3` 实机验证），全程不经过任何 Vulkan / MoltenVK 中间层。
 
-> **仓库与组件架构**
-> - **主仓库（`GPTK_For_x86`）**：[github.com/Tesget512/GPTK_For_x86](https://github.com/Tesget512/GPTK_For_x86) —— 包含 `gptk-x86` 命令行工具、`gptk-x86-doctor` 硬件探针、CrossOver `CX_ROOT` 隔离覆盖层安装器、可插拔独立 Wine 启动器、L1/L2 回归探针、套件测试脚本、微基准与技术文档。
-> - **图形界面前端（`apps/Port86/` → `Port86.app`）**：原生 `x86_64` SwiftUI 控制中心（Bundle ID `com.tesget512.port86`），已完成低耦合自包含改造，支持通过 `git subtree split` 独立拆仓至 [github.com/Tesget512/Port86](https://github.com/Tesget512/Port86)。
-> - **引擎分支（`engine/mullion`）**：[github.com/Tesget512/mullion](https://github.com/Tesget512/mullion)（`x86-d3dmetal` 分支，`ca7ae45`，Fork 自 [`dttdrv/mullion`](https://github.com/dttdrv/mullion)）—— 核心 Direct3D-to-Metal 转译 DLLs、`winemetal.so` Unix thunk 以及 `airconv` DXBC/DXIL → AIR 编译器（`AIRCONV_VERSION=134`）。
+> **三仓库协作架构**
+> - **主仓库与工具链（`GPTK_For_x86`，`GPL-3.0`）**：[github.com/Tesget512/GPTK_For_x86](https://github.com/Tesget512/GPTK_For_x86) —— 包含 `gptk-x86` 命令行工具、`gptk-x86-doctor` 硬件探针、CrossOver `CX_ROOT` 隔离覆盖层安装器、可插拔独立 Wine 启动器、L1/L2 回归探针、套件测试脚本、微基准与技术文档。
+> - **独立图形界面前端（`Port86`，`MIT`）**：[github.com/Tesget512/Port86](https://github.com/Tesget512/Port86) —— 原生 `x86_64` SwiftUI 控制中心（`Port86.app`，Bundle ID `com.tesget512.port86`），已通过 `git subtree split` 拆仓独立维护，主仓库不再保留重复代码副本。
+> - **转译引擎分支（`engine/mullion`，`LGPL-2.1`）**：[github.com/Tesget512/mullion](https://github.com/Tesget512/mullion)（`x86-d3dmetal` 分支，`ca7ae45`，Fork 自 [`dttdrv/mullion`](https://github.com/dttdrv/mullion)）—— 核心 Direct3D-to-Metal 转译 DLLs、`winemetal.so` Unix thunk 以及 `airconv` DXBC/DXIL → AIR 编译器（`AIRCONV_VERSION=134`）。
 
 ---
 
@@ -56,6 +56,8 @@
 git clone https://github.com/Tesget512/GPTK_For_x86.git
 cd GPTK_For_x86
 git clone -b x86-d3dmetal https://github.com/Tesget512/mullion.git engine/mullion
+# 可选：在同级目录克隆独立 Port86 SwiftUI 前端仓库
+git clone https://github.com/Tesget512/Port86.git ../Port86
 ```
 
 ### 2. 从源码构建 `D3DMetal-x86` 运行时（如直接使用预编译包可跳过）
@@ -95,9 +97,12 @@ git clone -b x86-d3dmetal https://github.com/Tesget512/mullion.git engine/mullio
 ### 4. 构建并启动原生 SwiftUI 应用（`Port86.app`）
 
 ```sh
-# 纯净调用 Xcode macOS SDK 工具链（勿将 mingw 加入 PATH）
-./tools/build-app.sh
+# 方式 A：在主仓库中自动定位 ../Port86（或通过 --port86-dir 指定独立仓库路径）并捆绑打包
+RELEASE_VERSION=v0.1.0-preview ./tools/build-app.sh --port86-dir ../Port86
 open "build/dist/Port86.app"
+
+# 方式 B：直接在独立 Port86 仓库中配合预编译 D3DMetal-x86 发行包构建一体包
+# (cd ../Port86 && RELEASE_VERSION=v0.1.0-preview ./scripts/build-app.sh --d3dmetal-dir /path/to/D3DMetal-x86-v0.1.0-preview-macos-x86_64)
 ```
 
 ---
@@ -116,10 +121,11 @@ open "build/dist/Port86.app"
 
 ## 开源协议与归属声明
 
-- **本仓库（`GPTK_For_x86` CLI、`Port86.app`、辅助工具、探针与文档）** 采用 **GNU General Public License v3.0（`GPL-3.0`）** 开源 —— 详见 [LICENSE](LICENSE)。
+- **本仓库（`GPTK_For_x86` CLI、`gptk-x86-doctor`、辅助工具、探针与文档）** 采用 **GNU General Public License v3.0（`GPL-3.0`）** 开源 —— 详见 [LICENSE](LICENSE)。
+- **独立图形界面前端（[Tesget512/Port86](https://github.com/Tesget512/Port86)）** 单独采用 **MIT License** 开源。
 - **引擎分支（`engine/mullion` / [Tesget512/mullion](https://github.com/Tesget512/mullion)）** 衍生自 [`dttdrv/mullion`](https://github.com/dttdrv/mullion)（及 `3Shain/dxmt`），继续沿用上游的 **GNU Lesser General Public License v2.1 or later（`LGPL-2.1-or-later`）**（见 `engine/mullion/LICENSE`）。
 - **随附代理技能（`.agents/skills/parallels-cli/`）** 保留其原始 **MIT License**（`.agents/skills/parallels-cli/LICENSE`）。
-- **二进制分发提示**：若在预编译发行包（如 `Port86.app`、`Port86-*.zip` 或 `D3DMetal-x86-*.tar.gz`）中随 `GPL-3.0` 工具一同打包分发编译后的 `engine/mullion` 二进制产物，须同时遵循 `GPL-3.0` 与 `LGPL-2.1` 关于提供对应完整源码的义务。
+- **二进制分发提示**：若在预编译一体包（如内嵌 `D3DMetal-x86` 的 `Port86.app` / `Port86-*.zip` 或 `D3DMetal-x86-*.tar.gz`）中随 `GPL-3.0` 工具一同打包分发编译后的 `engine/mullion` 二进制产物，须同时遵循 `GPL-3.0` 与 `LGPL-2.1` 关于提供对应完整源码的义务。
 
 ### 免责声明
 
