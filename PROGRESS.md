@@ -609,3 +609,13 @@
   - 上述 4 项修复将正常主帧 GPU 耗时压低至 **`5.50–10.11 ms`**（`100–181 FPS` 量级，对比原生 Metal 基线 `124.1 FPS / 8.058 ms`），但跨接口仍存在随机 `125 ms–20.18 s` AMDGPU `GFX (HW [00])` 挂起与双稳态帧时间振荡（D3D12 `v134` 及无 ICB 的 D3D11 `v133` 均触发 `Code=2` 超时）。
   - `MULLION_D3D12_PASS_OVERLAP=0` 探针在 `cb=129` 同样触发 `10000 ms` 卡死（排除 pass overlap 根因）；`mullion-18637.diag` 记录到 `CB 123/130/137` 中 `Blit` 随机耗时 `415–611 ms`、`CB 171 enc=802 (cebb98c3+bc667857)` 耗时 `1,185.9 ms`、`CB 191 enc=997 (d24ac8c8+aab9f0b8)` 卡死 `20.18 s` 后发生 GPU 重置，且 `AcquireICB` 对 `MaxCount=200,000 × 4` 按 2 次幂分配 21 个 1,048,576 槽位 ICB（~256 MB/个，累计 `~5.37 GB` VRAM/GART 压力，`avg 132.14 ms`）。
   - 三次带限时强杀的 GravityMark D3D12 冒烟均在进程强杀后 17–33 秒引发 `WindowServer` `userspace_watchdog_timeout`（`bug_type 409`）与 `Kernel_...gpuRestart`（`Restart Channel: 34 GFX`）。为确保宿主机桌面稳定，已在 Probe B 与全量 D3D12/D3D11 重测前执行安全止损并保留独立本地提交。
+
+## 2026-12-01 Port86 独立更名与 Gcenx Wine 11.21 脱离 CrossOver 实测
+
+- **`Port86` 更名与可插拔 Gcenx 支持**：将 `apps/GPTK-x86-Patcher/` 更名为 `apps/Port86/`（`com.tesget512.port86`），在 `tools/gptk-x86/gptk-x86` 中新增 Gcenx `/Applications/Wine *.app` 自动探测、`gptk-x86 wines` 及 `--wine` 模式非破坏性隔离覆盖层 `ensure_wine_overlay()`（解决上游 Wine 11.x 将自带 `lib/wine` 固定置为 `WINEDLLDIR0` 抢占 `WINEDLLPATH`、`=n` 跳过 `Wine builtin DLL` 的加载优先级问题，且需将 `x86_64-unix` 与 `winemetal.so` 置于同一叠加目录以保证单一 `ntdll.so` `dladdr` 身份）。
+- **Gcenx `wine-staging-11.21-macos-x64`（`wine-11.21 (Staging)`）实机验证（RX 6750 GRE，完全脱离 CrossOver，挂载 `v134` `build/runtime`，全程 `recoveryCount=0`）**：
+  - `d3d12_void_vs_uav.exe dxbc`：通过（`0 wrong results`，`gpu_wall=1.32 ms`，`IA=3072/1024, VS=3072, C=1024/1024, PS=1024`）。
+  - `d3d12_indirect.exe dxbc`（`0 mismatching slots of 8`）、`d3d12_pipeline_statistics.exe dxbc`（`0 wrong results`）、`d3d12_varyings.exe dxil kinds`（配合 `toolchains/dxc` `dxcompiler.dll`+`dxil.dll`，`80/80 pixels matched`）全部通过（注：Wine 内置 `d3dcompiler_47.dll` 尚不支持运行期编译含 `EvaluateAttributeSnapped`/`sample`/`globallycoherent` 的 HLSL 源码）。
+  - `d3d11_varyings.exe`：5/5 全部通过（`0 wrong results`，加载 `D3DMetal-x86` `d3d11.dll` FL `11_0`）。
+  - 窗口化冒烟 `hello_triangle.exe --frames 30`：通过（`WINDOW client_screen_rect=4,62,1280,720`，`165.2 fps`），验证 `winemetal.so` 导出的 `___wine_unix_call_funcs`、`@rpath/ntdll.so`（`_NtClose`/`_NtDuplicateObject`/`_NtSetEvent`）及缺失 `macdrv_functions` 时 `_CreateMetalViewFromHWND` 的 `WineWindow` + `MullionMetalHost` 回退链在 `Wine-Staging 11.21` 一次跑通。
+- **发版版本号逻辑收口**：修正 `tools/package-release.sh` 与 `tools/build-app.sh`，支持 `RELEASE_VERSION` 显式覆写，默认使用 `git describe --tags --match 'v*' --dirty` 过滤 `archive/*` 内部标签（非精确 tag 时回退为 `v0.1.0-preview-<shortsha>`），并完成 `RELEASE_VERSION=v0.1.0-preview` 全量打包与 SHA-256 校验。

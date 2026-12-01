@@ -14,7 +14,23 @@ export PATH="$REPO_ROOT/toolchains/llvm-mingw-20260908-ucrt-macos-universal/bin:
 [ -d "$MULLION_BUILD" ] || { echo "package-release: missing build dir $MULLION_BUILD" >&2; exit 1; }
 [ -f "$DOC_GUIDE" ] || { echo "package-release: missing guide $DOC_GUIDE" >&2; exit 1; }
 
-VER=$(git -C "$MULLION_SRC" describe --tags --always --dirty 2>/dev/null || echo "0.1.0-x86")
+if [ -n "${RELEASE_VERSION:-}" ]; then
+  VER="$RELEASE_VERSION"
+else
+  SHORT_SHA=$(git -C "$MULLION_SRC" rev-parse --short HEAD 2>/dev/null || echo "unknown")
+  if DESCR=$(git -C "$MULLION_SRC" describe --tags --match 'v*' --dirty 2>/dev/null); then
+    case "$DESCR" in
+      *-*)
+        VER="v0.1.0-preview-${SHORT_SHA}"
+        ;;
+      *)
+        VER="$DESCR"
+        ;;
+    esac
+  else
+    VER="v0.1.0-preview-${SHORT_SHA}"
+  fi
+fi
 VER_SAFE=$(printf "%s" "$VER" | tr '/' '_')
 PKG_NAME="D3DMetal-x86-${VER_SAFE}-macos-x86_64"
 DIST_ROOT="$REPO_ROOT/build/dist"

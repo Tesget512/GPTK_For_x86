@@ -424,6 +424,75 @@ def merge_winedlloverrides(existing: str, additions: dict[str, str]) -> str:
     return ";".join(kept_rules)
 
 
+WINE_OVERLAY_MARKER = "gptk-x86-wine-overlay.json"
+
+
+def _runtime_sig(runtime_dir: Path) -> list[Any]:
+    return [int((runtime_dir / "x86_64-unix" / "winemetal.so").stat().st_mtime_ns), int((runtime_dir / "x86_64-windows" / "d3d12core.dll").stat().st_mtime_ns)]
+
+
+def wine_overlay_path(wine_root: Path, runtime_dir: Path) -> Path:
+    custom = os.environ.get("GPTK_X86_WINE_OVERLAY", "").strip()
+    if custom:
+        return Path(custom).expanduser().resolve()
+    slug = hashlib.sha1(f"{wine_root}|{runtime_dir}".encode("utf-8")).hexdigest()[:12]
+    return (Path.home() / "Library" / "Application Support" / "GPTK-x86" / "WineOverlays" / slug).resolve()
+
+
+def ensure_wine_overlay(wine_root: Path, runtime_dir: Path) -> Path:
+    """Create a read-only-source isolated overlay so WINEDLLDIR0 resolves to D3DMetal-x86."""
+    if (wine_root / WINE_BACKUP_DIR_NAME / "manifest.json").is_file():
+        return wine_root
+    overlay = wine_overlay_path(wine_root, runtime_dir)
+    assert_not_protected_app(overlay)
+    marker = overlay / WINE_OVERLAY_MARKER
+    sig = _runtime_sig(runtime_dir)
+    if marker.is_file():
+        try:
+            meta = json.loads(marker.read_text(encoding="utf-8"))
+            if meta.get("wine_root") == str(wine_root) and meta.get("runtime_dir") == str(runtime_dir) and meta.get("sig") == sig:
+                return overlay
+        except Exception:
+            pass
+    if overlay.exists() or overlay.is_symlink():
+        safe_remove_tree(overlay, require_marker=WINE_OVERLAY_MARKER if overlay.is_dir() else None)
+    (overlay / "bin").mkdir(parents=True, exist_ok=True)
+    for item in wine_root.iterdir():
+        if item.name not in ("bin", "lib"):
+            os.symlink(item, overlay / item.name)
+    for item in (wine_root / "bin").iterdir():
+        dst = overlay / "bin" / item.name
+        os.symlink(os.readlink(item), dst) if item.is_symlink() else shutil.copy2(item, dst)
+    (overlay / "lib" / "wine").mkdir(parents=True, exist_ok=True)
+    for item in (wine_root / "lib").iterdir():
+        if item.name != "wine":
+            os.symlink(item, overlay / "lib" / item.name)
+    for item in (wine_root / "lib" / "wine").iterdir():
+        if item.name not in ("x86_64-windows", "x86_64-unix"):
+            os.symlink(item, overlay / "lib" / "wine" / item.name)
+    win_ovl = overlay / "lib" / "wine" / "x86_64-windows"
+    win_ovl.mkdir(parents=True, exist_ok=True)
+    src_win = wine_root / "lib" / "wine" / "x86_64-windows"
+    if src_win.is_dir():
+        for item in src_win.iterdir():
+            os.symlink(item, win_ovl / item.name)
+    for name in WINDOWS_DLLS:
+        dst = win_ovl / name
+        if dst.exists() or dst.is_symlink():
+            dst.unlink()
+        os.symlink(runtime_dir / "x86_64-windows" / name, dst)
+    unix_ovl = overlay / "lib" / "wine" / "x86_64-unix"
+    unix_ovl.mkdir(parents=True, exist_ok=True)
+    src_unix = wine_root / "lib" / "wine" / "x86_64-unix"
+    if src_unix.is_dir():
+        for item in src_unix.iterdir():
+            if item.name != "winemetal.so" and item.is_file():
+                shutil.copy2(item, unix_ovl / item.name)
+    shutil.copy2(runtime_dir / "x86_64-unix" / "winemetal.so", unix_ovl / "winemetal.so")
+    marker.write_text(json.dumps({"wine_root": str(wine_root), "runtime_dir": str(runtime_dir), "sig": sig}, indent=2) + "\n", encoding="utf-8")
+    return overlay
+
+
 def user_bottles_dir() -> Path:
     return Path.home() / "Library" / "Application Support" / "CrossOver" / "Bottles"
 
@@ -1629,18 +1698,29 @@ def cmd_run(args: argparse.Namespace) -> int:
         if not prefix.exists():
             env.setdefault("WINEARCH", "win64")
 
-        runner = find_wine_executable(wine_root)
-        if runner is None:
+        rt_dir = discover_runtime_dir(args.runtime_dir)
+        raw_runner = find_wine_executable(wine_root)
+        if raw_runner is None:
             fail(f"no wine/wine64/wineloader executable found under '{wine_root / 'bin'}'")
 
-        wineserver = wine_root / "bin" / "wineserver"
-        if wineserver.is_file():
+        if args.dry_run:
+            effective_wine_root = (
+                wine_root
+                if (wine_root / WINE_BACKUP_DIR_NAME / "manifest.json").is_file()
+                else wine_overlay_path(wine_root, rt_dir)
+            )
+            runner = effective_wine_root / "bin" / raw_runner.name
+        else:
+            effective_wine_root = ensure_wine_overlay(wine_root, rt_dir)
+            runner = find_wine_executable(effective_wine_root) or (effective_wine_root / "bin" / raw_runner.name)
+
+        wineserver = effective_wine_root / "bin" / "wineserver"
+        if wineserver.is_file() or (args.dry_run and (wine_root / "bin" / "wineserver").is_file()):
             env["WINESERVER"] = str(wineserver)
 
-        rt_dir = discover_runtime_dir(args.runtime_dir)
+        wine_lib_dir = effective_wine_root / "lib" / "wine"
         dll_paths: list[str] = [str(rt_dir)]
-        wine_lib_dir = wine_root / "lib" / "wine"
-        if wine_lib_dir.is_dir() and str(wine_lib_dir) not in dll_paths:
+        if (wine_lib_dir.is_dir() or args.dry_run) and str(wine_lib_dir) not in dll_paths:
             dll_paths.append(str(wine_lib_dir))
         prev_dll = env.get("WINEDLLPATH", "")
         if prev_dll:
@@ -1651,8 +1731,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         env["WINEDLLOVERRIDES"] = merge_winedlloverrides(env.get("WINEDLLOVERRIDES", ""), WINE_D3DMETAL_OVERRIDES)
 
         dyld_paths: list[str] = []
-        for cand_dyld in (wine_lib_dir / "x86_64-unix", wine_root / "lib"):
-            if cand_dyld.is_dir() and str(cand_dyld) not in dyld_paths:
+        for cand_dyld in (wine_lib_dir / "x86_64-unix", effective_wine_root / "lib"):
+            if (cand_dyld.is_dir() or args.dry_run) and str(cand_dyld) not in dyld_paths:
                 dyld_paths.append(str(cand_dyld))
         prev_dyld = env.get("DYLD_FALLBACK_LIBRARY_PATH", "")
         if prev_dyld:

@@ -51,10 +51,26 @@ fi
 
 # Ensure Apple CLT clang/swift are never shadowed by MinGW/Wine toolchains.
 SYS_PATH="/usr/bin:/bin:/usr/sbin:/sbin"
-VER=$(git -C "$MULLION_SRC" describe --tags --always --dirty 2>/dev/null || echo "0.1.0-x86")
+if [ -n "${RELEASE_VERSION:-}" ]; then
+  VER="$RELEASE_VERSION"
+else
+  SHORT_SHA=$(git -C "$MULLION_SRC" rev-parse --short HEAD 2>/dev/null || echo "unknown")
+  if DESCR=$(git -C "$MULLION_SRC" describe --tags --match 'v*' --dirty 2>/dev/null); then
+    case "$DESCR" in
+      *-*)
+        VER="v0.1.0-preview-${SHORT_SHA}"
+        ;;
+      *)
+        VER="$DESCR"
+        ;;
+    esac
+  else
+    VER="v0.1.0-preview-${SHORT_SHA}"
+  fi
+fi
 VER_SAFE=$(printf "%s" "$VER" | tr '/' '_')
 SHORT_VER=$(printf "%s" "$VER" | sed 's/^v//' | cut -d'-' -f1)
-[ -n "$SHORT_VER" ] || SHORT_VER="0.5.0"
+[ -n "$SHORT_VER" ] || SHORT_VER="0.1.0"
 
 APP_NAME="Port86"
 APP_DISPLAY_NAME="$APP_NAME"

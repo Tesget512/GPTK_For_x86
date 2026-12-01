@@ -79,8 +79,8 @@ Note: `--crossover` accepts either a CrossOver bottle name under `~/Library/Appl
 # Detect installed Gcenx /Applications/Wine *.app bundles & verify ABI readiness
 gptk-x86 wines --json
 
-# Launch directly without modifying the Wine .app bundle (mounts D3DMetal-x86 via
-# WINEDLLPATH, WINEDLLOVERRIDES=...,b, and DYLD_FALLBACK_LIBRARY_PATH)
+# Launch directly without modifying the Wine .app bundle (gptk-x86 creates a cached isolated overlay
+# under ~/Library/Application Support/GPTK-x86/WineOverlays/ and sets WINEDLLOVERRIDES=...,b)
 gptk-x86 run --wine "/Applications/Wine Staging.app" --prefix /path/to/prefix --hud --metalfx -- /path/to/app.exe
 # Or auto-select the first detected standalone Wine bundle:
 gptk-x86 run --wine auto --prefix /path/to/prefix --dry-run -- C:\\app.exe
@@ -90,10 +90,15 @@ gptk-x86 install --wine /path/to/wine --prefix /path/to/prefix
 gptk-x86 uninstall --wine /path/to/wine --prefix /path/to/prefix
 ```
 
-#### `winemetal.so` Unix Thunk ABI Notes (`Wine-Staging 11.x` / Gcenx Compatibility)
+#### `winemetal.so` Unix Thunk ABI & Isolated Overlay Notes (Gcenx `Wine-Staging 11.21` Verified)
 - `winemetal.so` (Mach-O `x86_64`, compiled against `toolchains/wine` `wine-8.17`) exports `___wine_unix_call_funcs` and `___wine_unix_call_wow64_funcs`, and links `@rpath/ntdll.so` (`_NtClose`, `_NtDuplicateObject`, `_NtSetEvent`) plus `@rpath/winemac.so`.
-- When CrossOver's `macdrv_functions` symbol is absent (as in upstream WineHQ / Gcenx `winemac.drv`), `_CreateMetalViewFromHWND` (`winemetal_unix.c`) automatically detects `WineWindow` and creates a `CAMetalLayer` via `MullionMetalHost`.
-- `gptk-x86 run --wine ...` prepends `<wine_root>/lib/wine/x86_64-unix` to `DYLD_FALLBACK_LIBRARY_PATH` so `@rpath/ntdll.so` resolves against the plugged-in Wine build. If a future Gcenx `Wine-Staging 11.x` release changes Wine's internal unixlib syscall table or `ntdll.so` exports, rebuild `winemetal.so` against that Wine build's headers (`-Dwine_install_path=...`).
+- When CrossOver's `macdrv_functions` symbol is absent (verified on Gcenx `wine-11.21 (Staging)` `winemac.so`), `_CreateMetalViewFromHWND` (`winemetal_unix.c`) automatically detects `WineWindow` and creates a `CAMetalLayer` via `MullionMetalHost`.
+- **Why `gptk-x86 run --wine` Uses an Isolated Wine Overlay**: Upstream Wine `11.21` places `<wine_root>/lib/wine` at `WINEDLLDIR0` (resolved via `dladdr` on `ntdll.so`) ahead of `WINEDLLPATH` (`WINEDLLDIR1`), and skips PE files carrying `"Wine builtin DLL"` when `WINEDLLOVERRIDES=...=n` is used. `gptk-x86` therefore builds a cached, non-destructive isolated Wine overlay under `~/Library/Application Support/GPTK-x86/WineOverlays/<slug>` (copying `bin/*` and `lib/wine/x86_64-unix/*.so` + `winemetal.so` for single-`ntdll.so` identity, symlinking all other files, and leaving the source `.app` bundle untouched).
+- **Verified Standalone Results (`wine-staging-11.21-macos-x64` + AMD RX 6750 GRE)**:
+  - `d3d12_void_vs_uav.exe dxbc`: PASS (`0 wrong results`, `IA=3072/1024, VS=3072, C=1024/1024, PS=1024`, `gpu_wall=1.32 ms`).
+  - `d3d12_indirect.exe dxbc` (`0/8` mismatches), `d3d12_pipeline_statistics.exe dxbc` (`0 wrong results`), and `d3d12_varyings.exe dxil kinds` (`80/80` pixels matched with `toolchains/dxc`) passed cleanly. (Tests that compile HLSL `sample`/`EvaluateAttributeSnapped`/`globallycoherent` at runtime under `dxbc` require native `d3dcompiler_47.dll`, as Wine's builtin `vkd3d-shader` rejects those tokens.)
+  - `d3d11_varyings.exe`: PASS (all 5 subtests `0 wrong results`, FL `11_0` via `D3DMetal-x86` `d3d11.dll`).
+  - `hello_triangle.exe --frames 30`: PASS (`WINDOW client_screen_rect=4,62,1280,720`, `165.2 fps`).
 
 ---
 
