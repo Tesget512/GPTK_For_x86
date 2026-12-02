@@ -12,6 +12,14 @@
 
 ## Log Entries
 
+### 2026-12-02 P0：REA、重启后基线、CJK 缺口与 GravityMark 离线 shader 取证
+- **REA MCP**：从项目外目录通过 Clash 代理运行 `npx rea-agents@latest setup --client codex`，安装 `rea-agents 7.0.0`、MCP 注册与 REA skill v63（274 tools）。`rea doctor --client codex --skill --json` 报告 Node、Codex 注册与 skill 均健康；配置备份为 `~/.codex/config.toml.rea.backup`。当前轮次未配置 Hopper/Ghidra/IDA provider。
+- **重启后基线**：macOS 于 `18:14:34` 重启；`recoveryCount=0`。静置后 AMD 侧约为 `GPU Activity 25% / 35 W / orphanedReusableVidMemoryBytes 2.9 GB`，活动主要来自 Codex/ChatGPT renderer 与 WindowServer。`gptk-x86 doctor --json` 在 2.23 s 内退出 0，确认 RX 6750 GRE、Metal 3、Mac2、非 UMA、AIRCONV v134。`/Applications/Port86.app` 通过 `codesign --verify --deep --strict`。三仓基线为根 `a1d918e`、Port86 `fb6a657`、Mullion `c7b2f1a`；删除用户确认的生成缓存 `engine/mullion/tests/__pycache__/`。
+- **CJK MessageBoxW**：新增 [cjk_messagebox.cpp](tools/probes/cjk_messagebox.cpp)，在 `/tmp/p86_cjk_gui` 隔离前缀中显示并自捕获 Win32 Unicode 对话框。简中、繁中、日文和 ASCII 清晰，Hangul 仍为方块；`MS Shell Dlg` / `MS Shell Dlg 2` 均替换到 `LXGW Neo XiHei Plus`，额外复制并 FontLink 到 `AppleGothic.ttf` 也未消除方块。因此当前字体包不能宣称为完整 CJK；证据在 `build/suites/port86-cjk/`。
+- **离线 shader 定位**：REA 读取带 WAL 的 GravityMark v134 缓存快照（DB SHA-256 `d59b21c8...231a`，WAL SHA-256 `0f42990a...c77c`，1,056 行）。精确定位 `ps_mainaab9f0b8` row 695、`ps_main6b0cbf0b` row 701、`ps_main31e3d747` row 691、`cs_1ddb020e_efbdaf8edf9ec78d3d5...` row 997；使用 `airconv -S` 生成 LLVM IR。目标 metallib、IR、崩溃报告和 SHA-256 manifest 归档在 `build/suites/gravitymark/forensics/`。详见 [P0_OFFLINE_SHADER_FORENSICS.md](docs/P0_OFFLINE_SHADER_FORENSICS.md)。
+- **最小复现候选**：`SimdgroupImplicitMemBarrierPass` 存在明确的 uniformity FIXME，目标 CS 的 `air.simdgroup.barrier` 位于 `thread_id.x == 0` 的分支内。新增 [divergent_shared_barrier.hlsl](tools/probes/divergent_shared_barrier.hlsl) 对照：uniform 变体把 barrier 放在 entry，divergent 变体把 barrier 放在只由线程 0 到达的 block。该结果证明合法 HLSL 会产生非统一 SIMD barrier，但 AMD 运行时挂起尚未用时限 GPU 探针确认。
+- **当前状态**：P0 未完成。GravityMark 实机保持封禁；下一步是先在严格超时与 `recoveryCount` 熔断下运行 `d3d12_divergent_shared_barrier` 最小 L2，再决定通用编译器修复。未运行 GravityMark，未修改 CrossOver、正式 Steam 瓶或 `DailyApps`，未部署或推送。
+
 ### 2026-11-28 GravityMark 三端同口径基准与 Ghostrunner Case A/B 最终止损收口（`engine/mullion` @ `2870cfc` / `AIRCONV_VERSION=133`）
 - **第一阶段：GravityMark 1.89 三端同口径自动化基准（洁净 `e977d0e` / `AIRCONV_VERSION=133`）**：
   - 统一口径：`1920x1080` 窗口（`sips` 实测原生 Metal 与 D3D12 `shot.png` 均为 `1920x1080` 物理像素）、`-vsync 0 -temporal 1 -raster 0 -meshlet 0 -raytracing 0 -benchmark 1 -count 1`，200,000 小行星纯光栅/计算路径；自动化脚本已沉淀至 [run_gravitymark.py](tools/suites/run_gravitymark.py)（本地提交 `ab4b356`），归档于 `build/suites/gravitymark/`。
