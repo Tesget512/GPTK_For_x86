@@ -1,0 +1,117 @@
+from __future__ import annotations
+
+import pathlib
+import sys
+import tempfile
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from port86_core.paths import PathGuardError
+from port86_core.steam import SteamService
+from port86_core.steam_policy import CefMode
+
+
+class SteamServiceTests(unittest.TestCase):
+    def _fixture(self, td: str) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path, pathlib.Path]:
+        root = pathlib.Path(td) / "Prefixes"
+        prefix = root / "Steam"
+        steam = prefix / "drive_c/Program Files (x86)/Steam"
+        helper = steam / "bin/cef/cef.win64/steamwebhelper.exe"
+        helper.parent.mkdir(parents=True)
+        (steam / "steam.exe").write_bytes(b"MZ steam")
+        helper.write_bytes(b"MZ vendor helper")
+        wrapper64 = pathlib.Path(td) / "wrapper64.exe"
+        wrapper32 = pathlib.Path(td) / "wrapper32.exe"
+        wrapper64.write_bytes(b"MZ wrapper64")
+        wrapper32.write_bytes(b"MZ wrapper32")
+        return prefix, wrapper64, wrapper32, helper
+
+    def test_patch_webhelper_is_atomic_idempotent_and_pauses_updates(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            prefix, wrapper64, wrapper32, helper = self._fixture(td)
+            service = SteamService(
+                prefix=prefix,
+                wrapper64=wrapper64,
+                wrapper32=wrapper32,
+            )
+            first = service.patch_webhelper(CefMode.IN_PROCESS_GPU, pause_updates=True)
+            second = service.patch_webhelper(CefMode.IN_PROCESS_GPU, pause_updates=True)
+            self.assertTrue(first["changed"])
+            self.assertFalse(second["changed"])
+            self.assertEqual(helper.read_bytes(), b"MZ wrapper64")
+            real = helper.with_name("steamwebhelper_real.exe")
+            self.assertEqual(real.read_bytes(), b"MZ vendor helper")
+            manifest = helper.with_name("port86-helper.json")
+            self.assertTrue(manifest.is_file())
+            self.assertTrue(service.status()["updates_paused"])
+
+    def test_resume_removes_only_update_inhibitor(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            prefix, wrapper64, wrapper32, helper = self._fixture(td)
+            steam_cfg = helper.parents[3] / "Steam.cfg"
+            steam_cfg.write_text("Keep=Me\nBootStrapperInhibitAll=Enable\n", encoding="utf-8")
+            service = SteamService(
+                prefix=prefix,
+                wrapper64=wrapper64,
+                wrapper32=wrapper32,
+            )
+            result = service.set_updates_paused(False)
+            self.assertTrue(result["changed"])
+            self.assertEqual(steam_cfg.read_text(encoding="utf-8"), "Keep=Me\n")
+
+    def test_rejects_protected_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            protected = pathlib.Path(td) / "Prefixes/DailyApps"
+            protected.mkdir(parents=True)
+            with self.assertRaises(PathGuardError):
+                SteamService(
+                    prefix=protected,
+                    wrapper64=pathlib.Path("/tmp/w64"),
+                    wrapper32=pathlib.Path("/tmp/w32"),
+                )
+
+    def test_launch_plan_uses_selected_mode_and_appid(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            prefix, wrapper64, wrapper32, _ = self._fixture(td)
+            wine = pathlib.Path(td) / "wine"
+            wine.write_text("#!/bin/sh\n", encoding="utf-8")
+            service = SteamService(
+                prefix=prefix,
+                wine=wine,
+                wrapper64=wrapper64,
+                wrapper32=wrapper32,
+            )
+            plan = service.launch_plan(appid="100", mode=CefMode.DISABLE_GPU_COMPOSITING)
+            self.assertEqual(plan.argv[-3:], ("-silent", "-applaunch", "100"))
+            self.assertEqual(plan.env["PORT86_CEF_MODE"], "disable-gpu-compositing")
+            self.assertEqual(plan.env["WINEPREFIX"], str(prefix.resolve()))
+
+    def test_scan_games_reads_acf_under_managed_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            prefix, wrapper64, wrapper32, helper = self._fixture(td)
+            steam = helper.parents[3]
+            app_dir = steam / "steamapps/common/Game A"
+            app_dir.mkdir(parents=True)
+            (steam / "config").mkdir(parents=True, exist_ok=True)
+            (steam / "config/libraryfolders.vdf").write_text(
+                f'"libraryfolders" {{ "0" {{ "path" "{steam}" }} }}',
+                encoding="utf-8",
+            )
+            (steam / "steamapps/appmanifest_100.acf").write_text(
+                '"AppState" { "appid" "100" "name" "Game A" '
+                '"installdir" "Game A" "StateFlags" "4" }',
+                encoding="utf-8",
+            )
+            service = SteamService(
+                prefix=prefix,
+                wrapper64=wrapper64,
+                wrapper32=wrapper32,
+            )
+            result = service.scan_games()
+            self.assertEqual([app["appid"] for app in result["apps"]], ["100"])
+
+
+if __name__ == "__main__":
+    unittest.main()

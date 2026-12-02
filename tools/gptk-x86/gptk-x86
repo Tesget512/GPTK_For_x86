@@ -28,6 +28,10 @@ from typing import Any
 import urllib.error
 import urllib.request
 
+from port86_core.process import run_command
+from port86_core.steam import SteamService
+from port86_core.steam_policy import CefMode
+
 TOOL_VERSION = "0.1.0-x86"
 AIRCONV_VERSION = 135
 SHADER_CACHE_DB = f"shaders_310.v{AIRCONV_VERSION}.db"
@@ -2580,6 +2584,81 @@ def _try_lock_cache_dir(d: Path) -> int | None:
             if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
                 return -1
     return None
+
+
+def _steam_wrapper_paths(wrapper_dir: str | None) -> tuple[Path, Path]:
+    candidates: list[Path] = []
+    if wrapper_dir:
+        candidates.append(Path(wrapper_dir).expanduser().resolve())
+    if os.environ.get("PORT86_STEAM_WRAPPER_DIR"):
+        candidates.append(Path(os.environ["PORT86_STEAM_WRAPPER_DIR"]).expanduser().resolve())
+    candidates.extend([script_dir() / "steam-wrapper", script_dir() / "bin"])
+    for root in candidates:
+        wrapper64 = root / "steamwebhelper-wrapper64.exe"
+        wrapper32 = root / "steamwebhelper-wrapper32.exe"
+        if wrapper64.is_file() and wrapper32.is_file():
+            return wrapper64, wrapper32
+    if candidates:
+        root = candidates[0]
+        return root / "steamwebhelper-wrapper64.exe", root / "steamwebhelper-wrapper32.exe"
+    raise AssertionError("unreachable")
+
+
+def cmd_steam(args: argparse.Namespace) -> int:
+    sub = args.steam_cmd
+    prefix = Path(args.prefix).expanduser()
+    wrapper64, wrapper32 = _steam_wrapper_paths(getattr(args, "wrapper_dir", None))
+    wine_root: Path | None = None
+    base_env: dict[str, str] | None = None
+    if sub in ("install", "launch"):
+        wine_root = _resolve_wine_root_arg(args.wine)
+        runner, _, base_env = _prefix_base_env(wine_root, prefix)
+    else:
+        runner = None
+
+    service = SteamService(
+        prefix=prefix,
+        wine=runner if sub in ("install", "launch") else None,
+        wrapper64=wrapper64,
+        wrapper32=wrapper32,
+        base_env=base_env,
+        proxy_url=_resolve_proxy_candidates()[0] if _resolve_proxy_candidates() else None,
+    )
+
+    if sub == "install":
+        payload = service.install(args.installer, timeout=args.timeout)
+    elif sub == "patch-webhelper":
+        mode = CefMode(args.mode)
+        if args.resume_updates:
+            payload = service.set_updates_paused(False)
+            payload.update({"ok": True, "mode": mode.value})
+        else:
+            payload = service.patch_webhelper(mode, pause_updates=True)
+    elif sub == "launch":
+        plan = service.launch_plan(appid=args.appid, mode=CefMode(args.mode))
+        if args.dry_run:
+            payload = {"ok": True, "dry_run": True, **plan.as_dict()}
+        else:
+            result = run_command(plan.argv, env=plan.env, timeout=args.timeout)
+            payload = {
+                "ok": result.returncode == 0,
+                "timed_out": result.timed_out,
+                "returncode": result.returncode,
+                "elapsed_s": result.elapsed_s,
+                "output": result.output,
+                "argv": list(plan.argv),
+            }
+    elif sub == "scan-games":
+        payload = {"ok": True, **service.scan_games(steam_root=args.steam_root)}
+    else:
+        fail(f"unsupported steam command '{sub}'", code=2)
+        raise AssertionError("unreachable")
+
+    if args.json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    else:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    return 0 if payload.get("ok", False) else 1
 
 
 def cmd_cache(args: argparse.Namespace) -> int:
@@ -6063,6 +6142,44 @@ def build_parser() -> argparse.ArgumentParser:
     px_icon.add_argument("--out", required=True, help="Output .png path")
     px_icon.add_argument("--json", action="store_true", help="Emit JSON output")
     px_icon.set_defaults(func=cmd_prefix)
+
+    p_steam = sub.add_parser("steam", help="Manage the isolated Windows Steam container")
+    st_sub = p_steam.add_subparsers(dest="steam_cmd", required=True)
+
+    st_install = st_sub.add_parser("install", help="Install Steam into a Port86-managed prefix")
+    st_install.add_argument("--prefix", required=True, help="Port86-managed Steam prefix")
+    st_install.add_argument("--wine", default="auto", help="Standalone Wine root, .app bundle, or auto")
+    st_install.add_argument("--installer", help="Existing SteamSetup.exe; otherwise download the official installer")
+    st_install.add_argument("--timeout", type=float, default=300.0)
+    st_install.add_argument("--wrapper-dir", help="Directory containing steamwebhelper wrapper binaries")
+    st_install.add_argument("--json", action="store_true")
+    st_install.set_defaults(func=cmd_steam)
+
+    st_patch = st_sub.add_parser("patch-webhelper", help="Atomically install the Port86 Steam WebHelper wrapper")
+    st_patch.add_argument("--prefix", required=True, help="Port86-managed Steam prefix")
+    st_patch.add_argument("--mode", choices=tuple(mode.value for mode in CefMode), default=CefMode.IN_PROCESS_GPU.value)
+    st_patch.add_argument("--resume-updates", action="store_true", help="Remove BootStrapperInhibitAll instead of patching")
+    st_patch.add_argument("--wrapper-dir", help="Directory containing steamwebhelper wrapper binaries")
+    st_patch.add_argument("--json", action="store_true")
+    st_patch.set_defaults(func=cmd_steam)
+
+    st_launch = st_sub.add_parser("launch", help="Launch Steam or a Steam AppID through the selected graphics backend")
+    st_launch.add_argument("--prefix", required=True, help="Port86-managed Steam prefix")
+    st_launch.add_argument("--wine", default="auto", help="Standalone Wine root, .app bundle, or auto")
+    st_launch.add_argument("--appid", help="Optional Steam AppID")
+    st_launch.add_argument("--mode", choices=tuple(mode.value for mode in CefMode), default=CefMode.IN_PROCESS_GPU.value)
+    st_launch.add_argument("--timeout", type=float, default=120.0)
+    st_launch.add_argument("--dry-run", action="store_true")
+    st_launch.add_argument("--wrapper-dir", help="Directory containing steamwebhelper wrapper binaries")
+    st_launch.add_argument("--json", action="store_true")
+    st_launch.set_defaults(func=cmd_steam)
+
+    st_scan = st_sub.add_parser("scan-games", help="Read Steam VDF/ACF metadata and emit Port86 library candidates")
+    st_scan.add_argument("--prefix", required=True, help="Port86-managed Steam prefix")
+    st_scan.add_argument("--steam-root", help="Explicit Steam root override, useful for fixtures")
+    st_scan.add_argument("--wrapper-dir", help="Directory containing steamwebhelper wrapper binaries")
+    st_scan.add_argument("--json", action="store_true")
+    st_scan.set_defaults(func=cmd_steam)
 
     p_cache = sub.add_parser("cache", help="Inspect, clean, export, or import Mullion shader & MTLBinaryArchive caches")
     c_sub = p_cache.add_subparsers(dest="cache_cmd", required=True)

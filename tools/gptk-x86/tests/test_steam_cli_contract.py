@@ -1,0 +1,62 @@
+from __future__ import annotations
+
+import json
+import pathlib
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[3]
+CLI = ROOT / "tools/gptk-x86/gptk-x86"
+
+
+class SteamCLIContractTests(unittest.TestCase):
+    def test_help_exposes_steam_command(self) -> None:
+        result = subprocess.run(
+            [sys.executable, str(CLI), "--help"],
+            text=True,
+            capture_output=True,
+            timeout=20,
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("steam", result.stdout)
+
+    def test_scan_games_emits_json(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            prefix = pathlib.Path(td) / "Prefixes/Steam"
+            steam = prefix / "drive_c/Program Files (x86)/Steam"
+            app = steam / "steamapps/common/Game A"
+            app.mkdir(parents=True)
+            (steam / "steam.exe").write_bytes(b"MZ")
+            (steam / "config").mkdir(parents=True)
+            (steam / "config/libraryfolders.vdf").write_text(
+                f'"libraryfolders" {{ "0" {{ "path" "{steam}" }} }}',
+                encoding="utf-8",
+            )
+            (steam / "steamapps/appmanifest_100.acf").write_text(
+                '"AppState" { "appid" "100" "name" "Game A" '
+                '"installdir" "Game A" "StateFlags" "4" }',
+                encoding="utf-8",
+            )
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(CLI),
+                    "steam",
+                    "scan-games",
+                    "--prefix",
+                    str(prefix),
+                    "--json",
+                ],
+                text=True,
+                capture_output=True,
+                timeout=20,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            payload = json.loads(result.stdout)
+            self.assertEqual([item["appid"] for item in payload["apps"]], ["100"])
+
+
+if __name__ == "__main__":
+    unittest.main()

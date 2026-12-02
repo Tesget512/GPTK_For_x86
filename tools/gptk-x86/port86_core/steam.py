@@ -1,0 +1,322 @@
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import json
+import os
+import pathlib
+import shutil
+import struct
+import tempfile
+import urllib.request
+from typing import Callable, Dict, Mapping, MutableMapping, Optional, Sequence
+
+from .libraries import scan_steam_libraries
+from .paths import resolve_managed_path
+from .steam_policy import CefMode
+from .steam_state import SteamCfgState
+
+
+STEAM_SETUP_URL = "https://cdn.akamai.steamstatic.com/client/installer/SteamSetup.exe"
+MANIFEST_NAME = "port86-helper.json"
+REAL_HELPER_NAME = "steamwebhelper_real.exe"
+
+
+class SteamError(RuntimeError):
+    pass
+
+
+@dataclasses.dataclass(frozen=True)
+class LaunchPlan:
+    argv: tuple[str, ...]
+    cwd: str
+    env: Dict[str, str]
+
+    def as_dict(self) -> Dict[str, object]:
+        return {"argv": list(self.argv), "cwd": self.cwd, "env": dict(self.env)}
+
+
+def _sha256(path: pathlib.Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _atomic_copy(source: pathlib.Path, destination: pathlib.Path) -> None:
+    fd, temporary = tempfile.mkstemp(prefix=f".{destination.name}.", dir=str(destination.parent))
+    os.close(fd)
+    temp_path = pathlib.Path(temporary)
+    try:
+        shutil.copyfile(source, temp_path)
+        temp_path.chmod(0o755)
+        os.replace(temp_path, destination)
+    finally:
+        try:
+            temp_path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _write_json_atomic(path: pathlib.Path, payload: Mapping[str, object]) -> None:
+    fd, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, indent=2, sort_keys=True)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        try:
+            os.unlink(temporary)
+        except FileNotFoundError:
+            pass
+
+
+def _pe_machine(path: pathlib.Path) -> Optional[int]:
+    try:
+        data = path.read_bytes()[:4096]
+        if len(data) < 64 or data[:2] != b"MZ":
+            return None
+        offset = struct.unpack_from("<I", data, 0x3C)[0]
+        if offset + 6 > len(data) or data[offset : offset + 4] != b"PE\0\0":
+            return None
+        return struct.unpack_from("<H", data, offset + 4)[0]
+    except (OSError, struct.error):
+        return None
+
+
+class SteamService:
+    def __init__(
+        self,
+        *,
+        prefix: pathlib.Path | str,
+        wrapper64: pathlib.Path | str,
+        wrapper32: pathlib.Path | str,
+        wine: Optional[pathlib.Path | str] = None,
+        runner: Optional[Callable[..., object]] = None,
+        downloader: Optional[Callable[[str, pathlib.Path, Optional[str]], pathlib.Path]] = None,
+        proxy_url: Optional[str] = None,
+        base_env: Optional[MutableMapping[str, str]] = None,
+    ) -> None:
+        prefix_path = pathlib.Path(prefix).expanduser()
+        self.prefix = resolve_managed_path(prefix_path, prefix_path.parent)
+        self.wrapper64 = pathlib.Path(wrapper64).expanduser().resolve(strict=False)
+        self.wrapper32 = pathlib.Path(wrapper32).expanduser().resolve(strict=False)
+        self.wine = pathlib.Path(wine).expanduser().resolve(strict=False) if wine else None
+        self.runner = runner
+        self.downloader = downloader or self._download
+        self.proxy_url = proxy_url
+        self.base_env = dict(base_env or {})
+
+    def steam_root(self) -> Optional[pathlib.Path]:
+        candidates = (
+            self.prefix / "drive_c/Program Files (x86)/Steam",
+            self.prefix / "drive_c/Program Files/Steam",
+        )
+        for candidate in candidates:
+            if (candidate / "steam.exe").is_file():
+                return candidate.resolve()
+        return None
+
+    def _require_steam_root(self) -> pathlib.Path:
+        root = self.steam_root()
+        if root is None:
+            raise SteamError("Steam is not installed in the managed container")
+        return root
+
+    def _download(self, url: str, destination: pathlib.Path, proxy: Optional[str]) -> pathlib.Path:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        handlers = [urllib.request.ProxyHandler({"http": proxy, "https": proxy})] if proxy else []
+        opener = urllib.request.build_opener(*handlers)
+        request = urllib.request.Request(url, headers={"User-Agent": "Port86-Steam-Fetcher"})
+        temporary = destination.with_suffix(destination.suffix + ".tmp")
+        try:
+            with opener.open(request, timeout=120) as response, temporary.open("wb") as output:
+                while True:
+                    chunk = response.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    output.write(chunk)
+            if temporary.stat().st_size < 1_000_000:
+                raise SteamError("Steam installer download is unexpectedly small")
+            temporary.replace(destination)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return destination
+
+    def install(
+        self,
+        installer: Optional[pathlib.Path | str] = None,
+        *,
+        timeout: float = 300.0,
+    ) -> Dict[str, object]:
+        existing = self.steam_root()
+        if existing is not None:
+            return {"ok": True, "installed": True, "changed": False, "steam_root": str(existing)}
+        if self.wine is None:
+            raise SteamError("Wine executable is required for Steam installation")
+        source = (
+            pathlib.Path(installer).expanduser().resolve()
+            if installer is not None
+            else self.downloader(
+                STEAM_SETUP_URL,
+                self.prefix / "drive_c/Port86Downloads/SteamSetup.exe",
+                self.proxy_url,
+            )
+        )
+        if not pathlib.Path(source).is_file():
+            raise SteamError(f"Steam installer not found: {source}")
+        if self.runner is None:
+            from .process import run_command
+
+            install_env = dict(self.base_env or os.environ)
+            install_env.update({"WINEPREFIX": str(self.prefix), "WINEARCH": "win64"})
+            result = run_command(
+                [str(self.wine), str(source), "/S"],
+                env=install_env,
+                timeout=timeout,
+            )
+            rc = result.returncode
+            output = result.output
+        else:
+            rc, output = self.runner([str(self.wine), str(source), "/S"], timeout=timeout)
+        root = self.steam_root()
+        if rc != 0 or root is None:
+            raise SteamError(f"Steam installer failed rc={rc}: {str(output)[-2000:]}")
+        return {"ok": True, "installed": True, "changed": True, "steam_root": str(root)}
+
+    def _helper_arch(self, directory: pathlib.Path, helper: pathlib.Path) -> int:
+        machine = _pe_machine(helper)
+        if machine == 0x8664:
+            return 64
+        if machine == 0x014C:
+            return 32
+        lowered = directory.name.lower()
+        if "64" in lowered:
+            return 64
+        if "win7" in lowered:
+            return 32
+        raise SteamError(f"cannot determine Steam WebHelper architecture: {helper}")
+
+    def patch_webhelper(
+        self,
+        mode: CefMode,
+        *,
+        pause_updates: bool = True,
+    ) -> Dict[str, object]:
+        steam_root = self._require_steam_root()
+        cef_root = steam_root / "bin/cef"
+        directories = sorted(path for path in cef_root.glob("cef.win*") if path.is_dir())
+        if not directories:
+            raise SteamError(f"no CEF helper directories found under {cef_root}")
+        changed = False
+        patched = []
+        for directory in directories:
+            helper = directory / "steamwebhelper.exe"
+            if not helper.is_file():
+                continue
+            arch = self._helper_arch(directory, helper)
+            wrapper = self.wrapper64 if arch == 64 else self.wrapper32
+            if not wrapper.is_file():
+                raise SteamError(f"missing wrapper for {arch}-bit WebHelper: {wrapper}")
+            real = directory / REAL_HELPER_NAME
+            manifest_path = directory / MANIFEST_NAME
+            wrapper_hash = _sha256(wrapper)
+            current_hash = _sha256(helper)
+            if real.is_file() and manifest_path.is_file() and current_hash == wrapper_hash:
+                patched.append(str(helper))
+                continue
+            if real.exists():
+                raise SteamError(f"real helper already exists without matching wrapper state: {real}")
+            os.replace(helper, real)
+            _atomic_copy(wrapper, helper)
+            _write_json_atomic(
+                manifest_path,
+                {
+                    "schema": 1,
+                    "architecture": arch,
+                    "mode": mode.value,
+                    "real_helper": real.name,
+                    "real_sha256": _sha256(real),
+                    "wrapper_sha256": wrapper_hash,
+                },
+            )
+            changed = True
+            patched.append(str(helper))
+        cfg = SteamCfgState.apply(steam_root / "Steam.cfg", paused=pause_updates)
+        return {
+            "ok": True,
+            "changed": changed or cfg.changed,
+            "mode": mode.value,
+            "helpers": patched,
+            "updates_paused": cfg.paused,
+        }
+
+    def set_updates_paused(self, paused: bool) -> Dict[str, object]:
+        root = self._require_steam_root()
+        result = SteamCfgState.apply(root / "Steam.cfg", paused=paused)
+        return dataclasses.asdict(result)
+
+    def launch_plan(
+        self,
+        *,
+        appid: Optional[str] = None,
+        mode: CefMode = CefMode.IN_PROCESS_GPU,
+        base_env: Optional[MutableMapping[str, str]] = None,
+    ) -> LaunchPlan:
+        root = self._require_steam_root()
+        if self.wine is None:
+            raise SteamError("Wine executable is required for Steam launch")
+        args = [str(self.wine), str(root / "steam.exe")]
+        if appid:
+            args.extend(["-silent", "-applaunch", str(appid)])
+        env = dict(base_env or os.environ)
+        env["WINEPREFIX"] = str(self.prefix)
+        env["PORT86_CEF_MODE"] = mode.value
+        return LaunchPlan(argv=tuple(args), cwd=str(root), env=env)
+
+    def scan_games(self, *, steam_root: Optional[pathlib.Path | str] = None) -> Dict[str, object]:
+        root = (
+            pathlib.Path(steam_root).expanduser().resolve(strict=False)
+            if steam_root is not None
+            else self.steam_root()
+        )
+        if root is None or not root.is_dir():
+            return {"libraries": [], "apps": [], "skipped": []}
+        scan = scan_steam_libraries(root)
+        return {
+            "libraries": [
+                {"path": str(library.path), "apps": list(library.apps)}
+                for library in scan.libraries
+            ],
+            "apps": [dataclasses.asdict(app) for app in scan.apps],
+            "skipped": [dataclasses.asdict(app) for app in scan.skipped],
+        }
+
+    def status(self) -> Dict[str, object]:
+        root = self.steam_root()
+        if root is None:
+            return {
+                "installed": False,
+                "steam_root": None,
+                "updates_paused": False,
+                "patched_helpers": 0,
+                "games": 0,
+            }
+        helpers = []
+        for directory in sorted((root / "bin/cef").glob("cef.win*")):
+            manifest = directory / MANIFEST_NAME
+            if manifest.is_file():
+                helpers.append(str(directory / "steamwebhelper.exe"))
+        cfg = SteamCfgState.read(root / "Steam.cfg")
+        scan = scan_steam_libraries(root)
+        return {
+            "installed": True,
+            "steam_root": str(root),
+            "updates_paused": cfg.paused,
+            "patched_helpers": len(helpers),
+            "games": len(scan.apps),
+        }
