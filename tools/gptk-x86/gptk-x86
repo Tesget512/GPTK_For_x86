@@ -28,9 +28,11 @@ from typing import Any
 import urllib.error
 import urllib.request
 
+from port86_core.prefix import PrefixPipeline, PrefixStep
 from port86_core.process import run_command
 from port86_core.steam import SteamService
 from port86_core.steam_policy import CefMode
+from port86_core.winetricks import STANDARD_VERBS, winetricks_environment
 
 TOOL_VERSION = "0.1.0-x86"
 AIRCONV_VERSION = 135
@@ -75,6 +77,7 @@ PORT86_PREFIXES_DIR = PORT86_SUPPORT_DIR / "Prefixes"
 PORT86_ENGINES_DIR = PORT86_SUPPORT_DIR / "Engines"
 PORT86_BIN_DIR = PORT86_SUPPORT_DIR / "bin"
 PORT86_FONTS_CACHE_DIR = PORT86_SUPPORT_DIR / "FontsCache"
+PORT86_WINETRICKS_CACHE_DIR = PORT86_SUPPORT_DIR / "WinetricksCache"
 WINETRICKS_RAW_URL = "https://raw.githubusercontent.com/Winetricks/winetricks/master/src/winetricks"
 DEFAULT_CLASH_PROXY = "http://127.0.0.1:7890"
 
@@ -3019,6 +3022,7 @@ NOISE_EXE_EXACT = {"7za.exe", "7z.exe", "updater.exe", "autoupdate.exe"}
 WINETRICKS_PRESETS = {
     "app": ["vcrun2022", "riched20", "gdiplus", "corefonts"],
     "game": ["vcrun2022", "d3dcompiler_47", "d3dcompiler_43"],
+    "standard": list(STANDARD_VERBS),
 }
 
 
@@ -4470,6 +4474,7 @@ def _apply_winetricks_prefix(
     used_proxy = _inject_proxy_env(env)
     if used_proxy:
         eprint(f"[winetricks] using proxy: {used_proxy}")
+    env = winetricks_environment(env, PORT86_WINETRICKS_CACHE_DIR, proxy_url=used_proxy)
 
     verbs_to_run = [v for v in wanted if force or v not in applied_set]
     deps = _check_winetricks_deps(env)
@@ -5181,18 +5186,9 @@ def _init_prefix_impl(
     assert_not_protected_app(prefix)
     prefix.mkdir(parents=True, exist_ok=True)
     runner, ws, env = _prefix_base_env(wine_root, prefix)
-    will_wt = preset in ("app", "game") and not no_winetricks
-    total_steps = 4 if will_wt else 3
-
-    _emit_progress(1, total_steps, "Initializing Wine prefix (wineboot -u)...")
     boot_env = dict(env)
     boot_env["WINEDLLOVERRIDES"] = "mscoree,mshtml="
-    rc_boot, boot_tail = _run_streaming_to_stderr([str(runner), "wineboot", "-u"], env=boot_env, timeout=120)
-    _wait_wineserver(ws, boot_env, timeout=30.0)
-    if rc_boot != 0 and not (prefix / "system.reg").is_file():
-        detail = boot_tail.strip() or f"exit {rc_boot}"
-        fail(f"wineboot -u failed: {detail}")
-
+    effective_preset = preset if preset in WINETRICKS_PRESETS else "standard"
     _write_prefix_meta(
         prefix,
         {
@@ -5207,31 +5203,103 @@ def _init_prefix_impl(
         },
     )
 
-    cjk_res: dict[str, Any] | None = None
-    dpi_res: dict[str, Any] | None = None
-    wt_res: dict[str, Any] | None = None
+    probe_candidates = [
+        Path(os.environ["PORT86_WOW64_PROBE"]).expanduser()
+        if os.environ.get("PORT86_WOW64_PROBE")
+        else None,
+        repo_root() / "build" / "tools" / "steam" / "port86-wow64-probe32.exe",
+        script_dir() / "bin" / "port86-wow64-probe32.exe",
+        script_dir() / "steam-wrapper" / "port86-wow64-probe32.exe",
+    ]
+    wow64_probe = next((p.resolve() for p in probe_candidates if p is not None and p.is_file()), None)
+    if wow64_probe is None:
+        fail("missing 32-bit WoW64 probe; run tools/build-steam-tools.sh")
 
-    _emit_progress(2, total_steps, "Configuring fonts, smoothing & DPI...")
-    should_cjk = bool(cjk_fonts or preset in ("app", "game"))
-    if should_cjk:
-        cjk_res = _apply_cjk_fonts_target(target_root=prefix, wine_root=wine_root, dpi=dpi, mode=effective_mode, smooth=font_smooth)
-    else:
-        _apply_font_smooth_target(target_root=prefix, mode=font_smooth, wine_root=wine_root)
-        if dpi is not None:
-            dpi_res = _apply_dpi_target(target_root=prefix, dpi=dpi, wine_root=wine_root)
+    observations: dict[str, Any] = {}
 
-    if will_wt:
-        _emit_progress(3, total_steps, f"Running winetricks preset ({preset})...")
-        wt_res = _apply_winetricks_prefix(prefix=prefix, wine_root=wine_root, preset=preset)
+    def run_required(argv: list[str], *, timeout: float, context: str) -> str:
+        rc, output = _run_streaming_to_stderr(argv, env=boot_env, timeout=timeout)
+        _wait_wineserver(ws, boot_env, timeout=30.0)
+        if rc != 0:
+            fail(f"{context} failed (rc={rc}): {output.strip()[-1200:]}")
+        return output
 
-    _emit_progress(total_steps, total_steps, "Prefix initialization complete")
+    class Backend:
+        def wineboot(self) -> None:
+            run_required([str(runner), "wineboot", "--init"], timeout=180, context="wineboot --init")
+            if not (prefix / "system.reg").is_file():
+                fail("wineboot --init did not create system.reg")
+
+        def probe_wow64(self) -> None:
+            output = run_required([str(runner), str(wow64_probe)], timeout=45, context="WoW64 32-bit probe")
+            if "PORT86_WOW64=1" not in output:
+                fail("WoW64 32-bit probe returned without PORT86_WOW64=1")
+            observations["wow64_probe"] = "PORT86_WOW64=1"
+
+        def set_win10(self) -> None:
+            observations["winver"] = _apply_winver_target(
+                target_root=prefix,
+                version="win10",
+                wine_root=wine_root,
+            )
+            _wait_wineserver(ws, boot_env, timeout=20.0)
+
+        def install_fonts(self) -> None:
+            should_cjk = bool(cjk_fonts or effective_preset == "standard" or effective_preset in ("app", "game"))
+            if should_cjk:
+                observations["cjk_fonts"] = _apply_cjk_fonts_target(
+                    target_root=prefix,
+                    wine_root=wine_root,
+                    dpi=dpi,
+                    mode=effective_mode,
+                    smooth=font_smooth,
+                )
+            else:
+                _apply_font_smooth_target(target_root=prefix, mode=font_smooth, wine_root=wine_root)
+                if dpi is not None:
+                    observations["dpi"] = _apply_dpi_target(target_root=prefix, dpi=dpi, wine_root=wine_root)
+
+        def install_winetricks(self) -> None:
+            if no_winetricks:
+                observations["winetricks"] = {"ok": True, "skipped": ["all"]}
+                return
+            observations["winetricks"] = _apply_winetricks_prefix(
+                prefix=prefix,
+                wine_root=wine_root,
+                preset=effective_preset,
+            )
+            if not observations["winetricks"].get("ok", False):
+                fail("winetricks standard runtime installation failed")
+
+        def ensure_vc_runtime(self) -> None:
+            observations["vc_runtime"] = _ensure_vc_runtime_registry(
+                target_root=prefix,
+                wine_root=wine_root,
+            )
+
+    labels = {
+        PrefixStep.WINEBOOT: "Initializing Wine prefix (wineboot --init)...",
+        PrefixStep.WOW64_PROBE: "Checking WoW64 32-bit execution...",
+        PrefixStep.WIN10: "Configuring Windows 10 compatibility...",
+        PrefixStep.FONTS: "Configuring fonts, smoothing & DPI...",
+        PrefixStep.WINETRICKS: "Installing standard runtime libraries...",
+        PrefixStep.VC_RUNTIME: "Writing VC++ runtime detection keys...",
+    }
+    PrefixPipeline().initialize(
+        Backend(),
+        on_progress=lambda index, total, step: _emit_progress(index, total, labels[step]),
+    )
+    _emit_progress(6, 6, "Prefix initialization complete")
     summary = _inspect_single_prefix(prefix)
+    wt_res = observations.get("winetricks")
     return {
         "ok": True if wt_res is None else wt_res.get("ok", True),
         "prefix": summary,
-        "cjk_fonts": cjk_res,
-        "dpi_result": dpi_res,
+        "cjk_fonts": observations.get("cjk_fonts"),
+        "dpi_result": observations.get("dpi"),
         "winetricks": wt_res,
+        "wow64": observations.get("wow64_probe"),
+        "vc_runtime": observations.get("vc_runtime"),
     }
 
 
@@ -5961,7 +6029,12 @@ def build_parser() -> argparse.ArgumentParser:
     px_init.add_argument("--font-mode", choices=FONT_MODES, default="noto", help="Font policy mode when injecting fonts (default: noto)")
     px_init.add_argument("--smooth", choices=FONT_SMOOTH_MODES, default="rgb", help="Wine FontSmoothing mode (default: rgb)")
     px_init.add_argument("--dpi", type=int, choices=(96, 120, 144, 192), help="Set Wine DPI (LogPixels)")
-    px_init.add_argument("--preset", choices=("none", "app", "game"), default="none", help="Winetricks & font preset")
+    px_init.add_argument(
+        "--preset",
+        choices=("none", "standard", "app", "game"),
+        default="standard",
+        help="Winetricks & font preset (default: standard six-library runtime base)",
+    )
     px_init.add_argument("--no-winetricks", action="store_true", help="Skip external winetricks verbs even if preset is app/game")
     px_init.add_argument("--json", action="store_true", help="Emit JSON output")
     px_init.set_defaults(func=cmd_prefix)
@@ -6059,7 +6132,7 @@ def build_parser() -> argparse.ArgumentParser:
     px_wt = px_sub.add_parser("winetricks", help="Provision winetricks and silently apply presets or verbs")
     px_wt.add_argument("--prefix", help="Standalone Wine prefix directory")
     px_wt.add_argument("--wine", help="Standalone Wine root, .app bundle, or 'auto'")
-    px_wt.add_argument("--preset", choices=("none", "app", "game"), help="Preset ('app' or 'game')")
+    px_wt.add_argument("--preset", choices=("none", "standard", "app", "game"), help="Preset ('standard', 'app', or 'game')")
     px_wt.add_argument("--verbs", nargs="*", help="Explicit winetricks verbs (e.g. vcrun2022 d3dcompiler_47)")
     px_wt.add_argument("--force", action="store_true", help="Re-run even if already recorded in prefix metadata")
     px_wt.add_argument("--ensure-only", action="store_true", help="Locate or download winetricks script without running verbs")
