@@ -12,6 +12,14 @@
 
 ## Log Entries
 
+### 2026-12-02 离线 REA 引擎审计与真实软件兼容矩阵
+- **REA 环境**：完成 `rea-agents 7.0.0` Codex MCP 注册核验，并补齐 Ghidra `12.2` 与 macOS x64 `decompile`。Ghidra provider 的安装、版本、headless、native decompiler 与 JDK 检查全部健康；注册环境记录 `GHIDRA_INSTALL_DIR`、`JAVA_HOME` 和 checkpoint 目录，当前 Harness 需重启一次才能让已运行的 MCP 进程继承这些值，无需重启 macOS。REA 证据保存在 `~/Library/Caches/rea-ghidra/` 与 REA retained-Evidence 缓存，未写入受保护应用。
+- **驱动白盒**：经只读 dyld shared cache 提取 `AMDRadeonX6000MTLDriver` 与 `Metal` 分析副本（驱动 SHA-256 `3ce85a36...e4aa`，12,973 个函数）。REA 证实 GFX10 同时暴露 `supportsMeshShaders == true` 和 compute-based mesh emulation 路径；`drawMeshThreadgroups` 可进入 `drawMeshShaderEmulationCommon`，后者使用 mesh intermediate buffer 与多个内部 compute dispatch。0-RTV、D16 fragment-key、discard 链接、archive-miss 重试、residency 注册和 compute barrier 分层均已记录为静态 `observed/inference/unknown`，未作运行时归因。
+- **Apple GPTK 对比**：`D3DMetal` 导入 `libmetalirconverter` 的 GS/tessellation/stream-out emulation 入口；`libmetalirconverter` 导出对应 `IRCompiler*` API。D3DMetal 将 indirect 拆成 render/compute setup；mesh archive miss 会清除 `MTLBinaryArchive` fail-on-miss 后重试。该结果只用于通用设计借鉴，不复制专有代码。
+- **引擎台账**：确认 `E-01` GS Triangle/LineStrip 在 `maxvertexcount` 边界可向 `air.set_index_mesh` 写入 `256/257` 并由 `i8` 参数截断；`E-02` Metal 3.1 设备仍可被 barycentrics / `GetAttributeAtVertex` 路径强制升级到 `SM50_SHADER_METAL_400`；`E-03` `VertexShaderHasPosition` 把签名解析失败当成“存在 Position”。本轮未改 `engine/mullion/src/`，`AIRCONV_VERSION` 保持 `135`；建议一次打包升至 `136` 并先跑离线 AIR 边界测试。
+- **真实软件审计**：Port86/四转译层的 Top-5 缺口为 PE/API/后端预检缺失、D3D11/12 Video Device/Processor 缺失、D3D9/32 位旧应用无统一路径、WebView2/MF/GStreamer 未进入健康检查、Mesh/GS 暴露面大于已验证安全面。审计同时纠正字体文案为中日文 LXGW 字库，韩文仍需自定义字体或 `winetricks cjkfonts`。
+- **下一阶段矩阵**：新增 [OFFLINE_REA_ENGINE_AUDIT.md](docs/OFFLINE_REA_ENGINE_AUDIT.md)，给出自然重启后的 R1/R2、去重安全 L2、VSCodium、mpv、UE stock template、Unity HDRP stock template 与 DX12 sample 的有限时验收标准。全程未运行 Metal/Wine/D3D/GPU、GravityMark、黑名单 L2 或 `doctor`；未触碰 CrossOver、正式 Steam 瓶与 `DailyApps`，未修改引擎源码或部署应用。
+
 ### 2026-12-02 v135 AIR 控制流安全修复、宿主证据归因与 Port86 收口
 - **引擎修复**：`23df801` 将 `AIRCONV_VERSION` 提升至 `135`，`b0d397d` 完成 `SimdgroupImplicitMemBarrierPass` 的保守 CFG 门禁。隐式 `air.simdgroup.barrier` 现在只允许插入 AIR kernel 中无环、且后支配 entry 的 threadgroup store block；自然循环、不可归约循环、非统一分支与 helper 均跳过，显式 workgroup barrier 不变。`host_simdgroup_barrier` 输出 `passed: 0 wrong results`，离线 `uniform.v135.ll` / `divergent.v135.ll` 分别保留 / 移除隐式 SIMD barrier。
 - **R1 归因纠正**：已确认实机 divergent 用例加载的是最终 v135 运行时而非 v134；子进程 `rc=0` 且输出 `0x12345678 / 0xb791f3dd`。持久化 ioreg 中 `fLastSubmissionPID=5648` 对应 Microsoft Edge GPU process，证明后续 74% Activity 不能直接归因为 Wine 挂死。全局 GPU 统计没有逐命令 PID 归属，`submitted-completed` 也不能单独证明队列属于探针。
