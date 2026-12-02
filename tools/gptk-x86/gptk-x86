@@ -7,6 +7,7 @@ import argparse
 import datetime
 import errno
 import fcntl
+import glob
 import hashlib
 import json
 import os
@@ -16,12 +17,15 @@ import re
 import shlex
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
 import tarfile
 import tempfile
 import time
 from typing import Any
+import urllib.error
+import urllib.request
 
 TOOL_VERSION = "0.1.0-x86"
 AIRCONV_VERSION = 134
@@ -38,6 +42,7 @@ WINDOWS_DLLS = (
     "nvngx.dll",
     "winemetal.dll",
 )
+EXTRA_BUILTIN_DLLS = ("winemetal.dll", "nvapi64.dll", "nvngx.dll")
 UNIX_LIBS = ("winemetal.so",)
 WINE_D3DMETAL_OVERRIDES = {Path(n).stem: "b" for n in WINDOWS_DLLS}
 
@@ -57,6 +62,14 @@ VCRUNTIME_OVERRIDE_DLLS = (
 CX_BACKUP_NAME = "cxbottle.conf.before-gptk-x86"
 OVERLAY_MANIFEST_NAME = "gptk-x86-manifest.json"
 WINE_BACKUP_DIR_NAME = ".gptk-x86-backup"
+PREFIX_METADATA_NAME = ".port86-prefix.json"
+
+PORT86_SUPPORT_DIR = Path.home() / "Library" / "Application Support" / "Port86"
+PORT86_PREFIXES_DIR = PORT86_SUPPORT_DIR / "Prefixes"
+PORT86_ENGINES_DIR = PORT86_SUPPORT_DIR / "Engines"
+PORT86_BIN_DIR = PORT86_SUPPORT_DIR / "bin"
+WINETRICKS_RAW_URL = "https://raw.githubusercontent.com/Winetricks/winetricks/master/src/winetricks"
+DEFAULT_CLASH_PROXY = "http://127.0.0.1:7890"
 
 KNOWN_PROTECTED_APPS = (
     Path("/Applications/CrossOver.app"),
@@ -371,6 +384,33 @@ def discover_standalone_wines() -> list[dict[str, Any]]:
             "has_unix_libs": (wroot_res / "lib" / "wine" / "x86_64-unix" / "ntdll.so").is_file(),
             "source": source,
         })
+
+    if PORT86_ENGINES_DIR.is_dir():
+        try:
+            engine_entries = sorted(PORT86_ENGINES_DIR.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            engine_entries = []
+        for entry in engine_entries:
+            if not entry.is_dir():
+                continue
+            if entry.suffix == ".app":
+                wroot = entry / "Contents" / "Resources" / "wine"
+                if wroot.is_dir():
+                    _add_engine(entry.stem, entry, wroot, "port86-engines", _wine_app_version(entry))
+                continue
+            if (entry / "Contents" / "Resources" / "wine" / "lib" / "wine").is_dir():
+                wroot = entry / "Contents" / "Resources" / "wine"
+                _add_engine(entry.name, entry, wroot, "port86-engines", entry.name)
+                continue
+            nested_apps = sorted(entry.glob("*.app"), key=lambda p: p.name.lower())
+            matched_app = False
+            for nested in nested_apps:
+                wroot = nested / "Contents" / "Resources" / "wine"
+                if wroot.is_dir():
+                    _add_engine(f"{entry.name} ({nested.stem})", nested, wroot, "port86-engines", entry.name)
+                    matched_app = True
+            if not matched_app and (entry / "lib" / "wine").is_dir():
+                _add_engine(entry.name, None, entry, "port86-engines", entry.name)
 
     for search_dir in (Path("/Applications"), Path.home() / "Applications"):
         if not search_dir.is_dir():
@@ -1593,6 +1633,55 @@ def _translate_apple_gptk_env(env: dict[str, str]) -> None:
             env["MULLION_D3D12_RAYTRACING"] = "0"
 
 
+def _ensure_prefix_extra_builtins(prefix: Path, runtime_dir: Path) -> None:
+    """Copy Wine-absent D3DMetal-x86 builtins into existing prefix system32 without clobbering stock d3d*/dxgi."""
+    sys32 = prefix / "drive_c" / "windows" / "system32"
+    if not sys32.is_dir():
+        return
+    assert_not_protected_app(sys32)
+    src_win = runtime_dir / "x86_64-windows"
+    for name in EXTRA_BUILTIN_DLLS:
+        src = src_win / name
+        if not src.is_file():
+            continue
+        dst = sys32 / name
+        try:
+            need_copy = (not dst.is_file()) or (dst.stat().st_size != src.stat().st_size)
+        except OSError:
+            need_copy = True
+        if need_copy:
+            if dst.is_symlink():
+                dst.unlink()
+            shutil.copy2(src, dst)
+
+
+def _resolve_windows_cwd(cwd_arg: str | None, drive_c: Path) -> Path | None:
+    if not cwd_arg:
+        return None
+    raw = cwd_arg.strip()
+    if not raw:
+        return None
+    if len(raw) >= 2 and raw[1] == ":" and raw[0].upper() == "C":
+        rel = raw[2:].lstrip("\\/").replace("\\", "/")
+        cand = drive_c / rel if rel else drive_c
+        return cand if cand.is_dir() else None
+    cand = Path(raw).expanduser()
+    return cand.resolve() if cand.is_dir() else None
+
+
+def _parse_extra_env_pairs(pairs: list[str] | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for item in pairs or []:
+        if "=" not in item:
+            fail(f"--env expects KEY=VALUE (got '{item}')")
+        k, v = item.split("=", 1)
+        k = k.strip()
+        if not k:
+            fail(f"--env expects non-empty KEY (got '{item}')")
+        out[k] = v
+    return out
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     if bool(args.crossover) == bool(args.wine):
         fail("specify exactly one of --crossover <bottle> or --wine <wine-root> --prefix <dir>")
@@ -1603,8 +1692,18 @@ def cmd_run(args: argparse.Namespace) -> int:
     if not exe_and_args:
         fail("missing Windows program executable to run")
 
+    backend = getattr(args, "backend", "d3dmetal") or "d3dmetal"
+    is_msi = bool(getattr(args, "msi", False)) or exe_and_args[0].lower().endswith(".msi")
+    if is_msi and Path(exe_and_args[0]).name.lower() != "msiexec":
+        exe_and_args = ["msiexec", "/i", exe_and_args[0], *exe_and_args[1:]]
+
     env = dict(os.environ)
     _translate_apple_gptk_env(env)
+    custom_env = _parse_extra_env_pairs(getattr(args, "env", None))
+    locale = (getattr(args, "locale", None) or "").strip()
+    if locale:
+        custom_env["LC_ALL"] = locale
+        custom_env["LANG"] = locale
 
     opt_set, opt_del = build_option_env(
         hud=args.hud,
@@ -1638,13 +1737,16 @@ def cmd_run(args: argparse.Namespace) -> int:
     for k in opt_del:
         env.pop(k, None)
     env.update(opt_set)
+    env.update(custom_env)
 
+    resolved_cwd: Path | None = None
     if args.crossover:
         cx_app = find_crossover_app(args.crossover_app)
         if cx_app is None:
             fail("CrossOver.app not found; pass --crossover-app <path>")
         cx_root = crossover_shared_root(cx_app)
         bottle = resolve_bottle(args.crossover)
+        resolved_cwd = _resolve_windows_cwd(getattr(args, "cwd", None), bottle / "drive_c")
 
         if bottle.parent.resolve() != user_bottles_dir().resolve():
             env["CX_BOTTLE_PATH"] = str(bottle.parent)
@@ -1672,6 +1774,9 @@ def cmd_run(args: argparse.Namespace) -> int:
             "MULLION_LOG_PATH": "",
         }
         cx_env_overrides = dict(opt_set)
+        cx_env_overrides.update(custom_env)
+        if backend == "wine":
+            cx_env_overrides["CX_GRAPHICS_BACKEND"] = "wined3d"
         for k in opt_del:
             if k in cx_clear_values and k not in cx_env_overrides:
                 cx_env_overrides[k] = cx_clear_values[k]
@@ -1694,41 +1799,51 @@ def cmd_run(args: argparse.Namespace) -> int:
             fail("CrossOver bundle detected; use --crossover <bottle> instead of --wine")
 
         prefix = Path(args.prefix).expanduser().resolve()
+        resolved_cwd = _resolve_windows_cwd(getattr(args, "cwd", None), prefix / "drive_c")
         env["WINEPREFIX"] = str(prefix)
         if not prefix.exists():
             env.setdefault("WINEARCH", "win64")
 
-        rt_dir = discover_runtime_dir(args.runtime_dir)
         raw_runner = find_wine_executable(wine_root)
         if raw_runner is None:
             fail(f"no wine/wine64/wineloader executable found under '{wine_root / 'bin'}'")
 
-        if args.dry_run:
-            effective_wine_root = (
-                wine_root
-                if (wine_root / WINE_BACKUP_DIR_NAME / "manifest.json").is_file()
-                else wine_overlay_path(wine_root, rt_dir)
-            )
-            runner = effective_wine_root / "bin" / raw_runner.name
+        if backend == "wine":
+            effective_wine_root = wine_root
+            runner = raw_runner
+            wineserver = effective_wine_root / "bin" / "wineserver"
+            if wineserver.is_file():
+                env["WINESERVER"] = str(wineserver)
+            wine_lib_dir = effective_wine_root / "lib" / "wine"
         else:
-            effective_wine_root = ensure_wine_overlay(wine_root, rt_dir)
-            runner = find_wine_executable(effective_wine_root) or (effective_wine_root / "bin" / raw_runner.name)
+            rt_dir = discover_runtime_dir(args.runtime_dir)
+            if args.dry_run:
+                effective_wine_root = (
+                    wine_root
+                    if (wine_root / WINE_BACKUP_DIR_NAME / "manifest.json").is_file()
+                    else wine_overlay_path(wine_root, rt_dir)
+                )
+                runner = effective_wine_root / "bin" / raw_runner.name
+            else:
+                effective_wine_root = ensure_wine_overlay(wine_root, rt_dir)
+                _ensure_prefix_extra_builtins(prefix, rt_dir)
+                runner = find_wine_executable(effective_wine_root) or (effective_wine_root / "bin" / raw_runner.name)
 
-        wineserver = effective_wine_root / "bin" / "wineserver"
-        if wineserver.is_file() or (args.dry_run and (wine_root / "bin" / "wineserver").is_file()):
-            env["WINESERVER"] = str(wineserver)
+            wineserver = effective_wine_root / "bin" / "wineserver"
+            if wineserver.is_file() or (args.dry_run and (wine_root / "bin" / "wineserver").is_file()):
+                env["WINESERVER"] = str(wineserver)
 
-        wine_lib_dir = effective_wine_root / "lib" / "wine"
-        dll_paths: list[str] = [str(rt_dir)]
-        if (wine_lib_dir.is_dir() or args.dry_run) and str(wine_lib_dir) not in dll_paths:
-            dll_paths.append(str(wine_lib_dir))
-        prev_dll = env.get("WINEDLLPATH", "")
-        if prev_dll:
-            for item in prev_dll.split(":"):
-                if item and item not in dll_paths:
-                    dll_paths.append(item)
-        env["WINEDLLPATH"] = ":".join(dll_paths)
-        env["WINEDLLOVERRIDES"] = merge_winedlloverrides(env.get("WINEDLLOVERRIDES", ""), WINE_D3DMETAL_OVERRIDES)
+            wine_lib_dir = effective_wine_root / "lib" / "wine"
+            dll_paths: list[str] = [str(rt_dir)]
+            if (wine_lib_dir.is_dir() or args.dry_run) and str(wine_lib_dir) not in dll_paths:
+                dll_paths.append(str(wine_lib_dir))
+            prev_dll = env.get("WINEDLLPATH", "")
+            if prev_dll:
+                for item in prev_dll.split(":"):
+                    if item and item not in dll_paths:
+                        dll_paths.append(item)
+            env["WINEDLLPATH"] = ":".join(dll_paths)
+            env["WINEDLLOVERRIDES"] = merge_winedlloverrides(env.get("WINEDLLOVERRIDES", ""), WINE_D3DMETAL_OVERRIDES)
 
         dyld_paths: list[str] = []
         for cand_dyld in (wine_lib_dir / "x86_64-unix", effective_wine_root / "lib"):
@@ -1745,19 +1860,24 @@ def cmd_run(args: argparse.Namespace) -> int:
         cmd = [str(runner), *exe_and_args]
 
     if args.dry_run:
-        shown = {k: env[k] for k in sorted(opt_set)}
+        shown = {k: env[k] for k in sorted(set(opt_set) | set(custom_env)) if k in env}
         if not args.crossover:
             for k in ("WINEPREFIX", "WINEARCH", "WINESERVER", "WINEDLLPATH", "WINEDLLOVERRIDES", "DYLD_FALLBACK_LIBRARY_PATH"):
                 if k in env:
                     shown[k] = env[k]
+        else:
+            shown["CX_GRAPHICS_BACKEND"] = "wined3d" if backend == "wine" else "bottle-default"
         if "CX_BOTTLE_PATH" in env:
             shown["CX_BOTTLE_PATH"] = env["CX_BOTTLE_PATH"]
+        print("Backend :", backend)
+        if resolved_cwd:
+            print("Cwd     :", resolved_cwd)
         print("Command :", " ".join(shlex.quote(c) for c in cmd))
         print("Env     :", json.dumps(shown, indent=2, ensure_ascii=False))
         return 0
 
     try:
-        proc = subprocess.run(cmd, env=env, timeout=args.timeout)
+        proc = subprocess.run(cmd, env=env, cwd=str(resolved_cwd) if resolved_cwd else None, timeout=args.timeout)
         return proc.returncode
     except subprocess.TimeoutExpired:
         fail(f"command timed out after {args.timeout}s", code=124)
@@ -2027,6 +2147,1500 @@ def cmd_wines(args: argparse.Namespace) -> int:
     return 0
 
 
+CJK_FONT_SPECS = (
+    (
+        "PingFang.ttc",
+        "PingFang SC",
+        (
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/AssetsV2/com_apple_MobileAsset_Font*/*.asset/AssetData/PingFang.ttc",
+        ),
+    ),
+    (
+        "Hiragino Sans GB.ttc",
+        "Hiragino Sans GB",
+        ("/System/Library/Fonts/Hiragino Sans GB.ttc",),
+    ),
+    (
+        "STHeiti Medium.ttc",
+        "Heiti SC",
+        ("/System/Library/Fonts/STHeiti Medium.ttc",),
+    ),
+    (
+        "STHeiti Light.ttc",
+        "Heiti SC",
+        ("/System/Library/Fonts/STHeiti Light.ttc",),
+    ),
+    (
+        "Songti.ttc",
+        "Songti SC",
+        (
+            "/System/Library/Fonts/Supplemental/Songti.ttc",
+            "/System/Library/AssetsV2/com_apple_MobileAsset_Font*/*.asset/AssetData/Songti.ttc",
+        ),
+    ),
+    (
+        "Kaiti.ttc",
+        "Kaiti SC",
+        (
+            "/System/Library/Fonts/Supplemental/Kaiti.ttc",
+            "/System/Library/AssetsV2/com_apple_MobileAsset_Font*/*.asset/AssetData/Kaiti.ttc",
+        ),
+    ),
+    (
+        "Fangsong.ttc",
+        "Fangsong",
+        (
+            "/System/Library/Fonts/Supplemental/Fangsong.ttc",
+            "/System/Library/AssetsV2/com_apple_MobileAsset_Font*/*.asset/AssetData/Fangsong.ttc",
+        ),
+    ),
+)
+
+PRUNE_SCAN_DIRS = {
+    "_commonredist",
+    "redist",
+    "directx",
+    "vcredist",
+    "installer",
+    "__installer",
+    "support",
+    "bonus",
+    "soundtrack",
+    ".git",
+    "node_modules",
+    "crashhandler",
+    "crashreporter",
+    "easyanticheat",
+    "battleye",
+    "__macosx",
+}
+
+NOISE_EXE_PREFIXES = (
+    "unins",
+    "uninstall",
+    "vc_redist",
+    "vcredist",
+    "dxsetup",
+    "dxwebsetup",
+    "dotnet",
+    "ndp",
+    "crashreport",
+    "crashhandler",
+    "unitycrashhandler",
+    "ue4prereq",
+    "ueprereq",
+    "easyanticheat",
+    "battleye",
+    "createdump",
+    "cefprocess",
+    "qtwebengineprocess",
+    "zfgamebrowser",
+    "physx",
+    "openal",
+)
+
+NOISE_EXE_EXACT = {"7za.exe", "7z.exe", "updater.exe", "autoupdate.exe"}
+
+WINETRICKS_PRESETS = {
+    "app": ["vcrun2022", "riched20", "gdiplus", "corefonts"],
+    "game": ["vcrun2022", "d3dcompiler_47"],
+}
+
+
+def _resolve_wine_root_arg(wine_arg: str | None) -> Path:
+    raw = (wine_arg or "auto").strip()
+    if not raw or raw == "auto":
+        detected = discover_standalone_wines()
+        if not detected:
+            fail("no standalone Wine installation found (install Gcenx Wine *.app or pass --wine <wine-root>)")
+        return Path(detected[0]["wine_root"])
+    wine_root = normalize_wine_root(raw)
+    assert_not_protected_app(wine_root)
+    if is_crossover_wine_tree(wine_root):
+        fail("CrossOver bundle detected; use --crossover <bottle> instead of --wine")
+    if not (wine_root / "lib" / "wine").is_dir():
+        fail(f"'{wine_root}' does not contain lib/wine")
+    return wine_root
+
+
+def _read_prefix_meta(prefix: Path) -> dict[str, Any]:
+    meta_path = prefix / PREFIX_METADATA_NAME
+    if not meta_path.is_file():
+        return {}
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_prefix_meta(prefix: Path, updates: dict[str, Any]) -> dict[str, Any]:
+    meta = _read_prefix_meta(prefix)
+    meta.update(updates)
+    meta["updated_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    meta_path = prefix / PREFIX_METADATA_NAME
+    meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return meta
+
+
+def _prefix_base_env(wine_root: Path, prefix: Path) -> tuple[Path, Path | None, dict[str, str]]:
+    runner = find_wine_executable(wine_root)
+    if runner is None:
+        fail(f"no wine/wine64/wineloader executable found under '{wine_root / 'bin'}'")
+    wineserver = wine_root / "bin" / "wineserver"
+    ws_path = wineserver if wineserver.is_file() else None
+    env = dict(os.environ)
+    env["WINEPREFIX"] = str(prefix)
+    env.setdefault("WINEARCH", "win64")
+    env["WINE"] = str(runner)
+    if ws_path is not None:
+        env["WINESERVER"] = str(ws_path)
+    dyld_parts = [str(p) for p in (wine_root / "lib" / "wine" / "x86_64-unix", wine_root / "lib") if p.is_dir()]
+    prev_dyld = env.get("DYLD_FALLBACK_LIBRARY_PATH", "")
+    for item in prev_dyld.split(":"):
+        if item and item not in dyld_parts:
+            dyld_parts.append(item)
+    if dyld_parts:
+        env["DYLD_FALLBACK_LIBRARY_PATH"] = ":".join(dyld_parts)
+    return runner, ws_path, env
+
+
+def _wait_wineserver(wineserver: Path | None, env: dict[str, str], timeout: float = 20.0) -> None:
+    if wineserver is None or not wineserver.is_file():
+        return
+    try:
+        subprocess.run([str(wineserver), "-w"], env=env, capture_output=True, text=True, timeout=timeout)
+    except Exception:
+        pass
+
+
+def _encode_reg_multi_sz(key_name: str, values: list[str]) -> str:
+    raw = ("\0".join(values) + "\0\0").encode("utf-16-le")
+    hex_bytes = [f"{b:02x}" for b in raw]
+    prefix = f'"{key_name}"=hex(7):'
+    lines: list[str] = []
+    cur = prefix
+    for idx, hb in enumerate(hex_bytes):
+        sep = "," if idx < len(hex_bytes) - 1 else ""
+        tok = hb + sep
+        if len(cur) + len(tok) > 76:
+            lines.append(cur + "\\")
+            cur = "  " + tok
+        else:
+            cur += tok
+    lines.append(cur)
+    return "\r\n".join(lines)
+
+
+def _import_reg_text(
+    *,
+    reg_text: str,
+    prefix: Path,
+    wine_root: Path | None = None,
+    crossover_bottle: Path | None = None,
+    crossover_app: Path | None = None,
+) -> None:
+    reg_bytes = b"\xff\xfe" + reg_text.replace("\r\n", "\n").replace("\n", "\r\n").encode("utf-16-le")
+    tmp = tempfile.NamedTemporaryFile(mode="wb", suffix=".reg", prefix="port86-reg-", delete=False)
+    reg_path = Path(tmp.name)
+    try:
+        tmp.write(reg_bytes)
+        tmp.close()
+        if crossover_bottle is not None:
+            cx_app = crossover_app or find_crossover_app()
+            if cx_app is None:
+                fail("CrossOver.app not found")
+            cx_root = crossover_shared_root(cx_app)
+            env = dict(os.environ)
+            env["CX_BOTTLE"] = crossover_bottle.name
+            if crossover_bottle.parent.resolve() != user_bottles_dir().resolve():
+                env["CX_BOTTLE_PATH"] = str(crossover_bottle.parent)
+            cmd = [str(cx_root / "bin" / "wine"), "--bottle", crossover_bottle.name, "--no-gui", "--", "regedit", "/S", str(reg_path)]
+            proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=45)
+            ws = cx_root / "bin" / "wineserver"
+            ws_env = dict(env)
+            ws_env["WINEPREFIX"] = str(crossover_bottle)
+            _wait_wineserver(ws if ws.is_file() else None, ws_env, timeout=20.0)
+        else:
+            assert wine_root is not None
+            runner, ws, env = _prefix_base_env(wine_root, prefix)
+            proc = subprocess.run([str(runner), "regedit", "/S", str(reg_path)], env=env, capture_output=True, text=True, timeout=45)
+            _wait_wineserver(ws, env, timeout=20.0)
+        if proc.returncode != 0:
+            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+            fail(f"regedit /S failed: {detail}")
+    finally:
+        try:
+            reg_path.unlink()
+        except OSError:
+            pass
+
+
+def _discover_macos_cjk_fonts() -> list[dict[str, str]]:
+    found: list[dict[str, str]] = []
+    for filename, family, patterns in CJK_FONT_SPECS:
+        src_path: Path | None = None
+        for pat in patterns:
+            if "*" in pat:
+                matches = sorted(glob.glob(pat))
+                for m in matches:
+                    mp = Path(m)
+                    if mp.is_file():
+                        src_path = mp
+                        break
+            else:
+                mp = Path(pat)
+                if mp.is_file():
+                    src_path = mp
+            if src_path is not None:
+                break
+        if src_path is not None:
+            found.append({"filename": filename, "family": family, "source": str(src_path)})
+    return found
+
+
+def _apply_cjk_fonts_target(
+    *,
+    target_root: Path,
+    wine_root: Path | None = None,
+    crossover_bottle: Path | None = None,
+    crossover_app: Path | None = None,
+    dpi: int | None = None,
+    copy_fonts: bool = False,
+) -> dict[str, Any]:
+    assert_not_protected_app(target_root)
+    fonts_dir = target_root / "drive_c" / "windows" / "Fonts"
+    fonts_dir.mkdir(parents=True, exist_ok=True)
+
+    discovered = _discover_macos_cjk_fonts()
+    if not discovered:
+        fail("no built-in macOS CJK fonts found under /System/Library/Fonts or MobileAsset")
+
+    linked_files: list[str] = []
+    system_links: list[str] = []
+    seen_link_pairs: set[str] = set()
+    families_present: set[str] = set()
+
+    for spec in discovered:
+        fname = spec["filename"]
+        fam = spec["family"]
+        src = Path(spec["source"])
+        dst = fonts_dir / fname
+        if copy_fonts:
+            if dst.is_symlink():
+                dst.unlink()
+            if not dst.exists() or dst.stat().st_size != src.stat().st_size:
+                shutil.copy2(src, dst)
+        else:
+            if dst.is_symlink():
+                try:
+                    if dst.resolve() != src.resolve():
+                        dst.unlink()
+                        os.symlink(src, dst)
+                except OSError:
+                    dst.unlink()
+                    os.symlink(src, dst)
+            elif dst.exists():
+                dst.unlink()
+                os.symlink(src, dst)
+            else:
+                os.symlink(src, dst)
+        linked_files.append(fname)
+        families_present.add(fam)
+        pair = f"{fname},{fam}"
+        if pair not in seen_link_pairs:
+            seen_link_pairs.add(pair)
+            system_links.append(pair)
+
+    if "PingFang SC" in families_present:
+        sans = "PingFang SC"
+    elif "Hiragino Sans GB" in families_present:
+        sans = "Hiragino Sans GB"
+    else:
+        sans = discovered[0]["family"]
+
+    serif = "Songti SC" if "Songti SC" in families_present else sans
+
+    subst_serif = ("SimSun", "NSimSun", "宋体", "新宋体", "FangSong", "仿宋", "FangSong_GB2312", "KaiTi", "楷体", "KaiTi_GB2312")
+    subst_sans = ("Microsoft YaHei", "Microsoft YaHei UI", "微软雅黑", "SimHei", "黑体", "MS Shell Dlg", "MS Shell Dlg 2")
+    wine_repl_extra = ("Tahoma", "Segoe UI")
+    link_targets = ("Tahoma", "Segoe UI", "Microsoft Sans Serif", "Arial", "Lucida Sans Unicode", "MS Shell Dlg", "MS Shell Dlg 2", "SimSun", "Microsoft YaHei", "SimHei")
+
+    lines = [
+        "Windows Registry Editor Version 5.00",
+        "",
+        "[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes]",
+    ]
+    for name in subst_serif:
+        lines.append(f'"{name}"="{serif}"')
+    for name in subst_sans:
+        lines.append(f'"{name}"="{sans}"')
+
+    lines.extend(["", "[HKEY_CURRENT_USER\\Software\\Wine\\Fonts\\Replacements]"])
+    for name in subst_serif:
+        lines.append(f'"{name}"="{serif}"')
+    for name in subst_sans + wine_repl_extra:
+        lines.append(f'"{name}"="{sans}"')
+
+    lines.extend(["", "[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\FontLink\\SystemLink]"])
+    for target_font in link_targets:
+        lines.append(_encode_reg_multi_sz(target_font, system_links))
+
+    if dpi is not None:
+        lines.extend([
+            "",
+            "[HKEY_CURRENT_USER\\Control Panel\\Desktop]",
+            f'"LogPixels"=dword:{dpi:08x}',
+            "",
+            "[HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Hardware Profiles\\Current\\Software\\Fonts]",
+            f'"LogPixels"=dword:{dpi:08x}',
+        ])
+
+    reg_text = "\n".join(lines) + "\n"
+    _import_reg_text(
+        reg_text=reg_text,
+        prefix=target_root,
+        wine_root=wine_root,
+        crossover_bottle=crossover_bottle,
+        crossover_app=crossover_app,
+    )
+
+    result: dict[str, Any] = {
+        "ok": True,
+        "target_root": str(target_root),
+        "fonts_dir": str(fonts_dir),
+        "linked_files": linked_files,
+        "primary_sans": sans,
+        "primary_serif": serif,
+        "system_links": system_links,
+        "dpi": dpi,
+    }
+    if crossover_bottle is None:
+        updates: dict[str, Any] = {
+            "cjk_fonts": True,
+            "cjk_fonts_files": linked_files,
+            "cjk_primary_sans": sans,
+            "cjk_primary_serif": serif,
+        }
+        if dpi is not None:
+            updates["dpi"] = dpi
+        _write_prefix_meta(target_root, updates)
+    return result
+
+
+def _apply_dpi_target(
+    *,
+    target_root: Path,
+    dpi: int,
+    wine_root: Path | None = None,
+    crossover_bottle: Path | None = None,
+    crossover_app: Path | None = None,
+) -> dict[str, Any]:
+    if dpi not in (96, 120, 144, 192):
+        fail(f"unsupported DPI '{dpi}'; choose from 96, 120, 144, 192")
+    reg_text = "\n".join([
+        "Windows Registry Editor Version 5.00",
+        "",
+        "[HKEY_CURRENT_USER\\Control Panel\\Desktop]",
+        f'"LogPixels"=dword:{dpi:08x}',
+        "",
+        "[HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Hardware Profiles\\Current\\Software\\Fonts]",
+        f'"LogPixels"=dword:{dpi:08x}',
+        "",
+    ])
+    _import_reg_text(
+        reg_text=reg_text,
+        prefix=target_root,
+        wine_root=wine_root,
+        crossover_bottle=crossover_bottle,
+        crossover_app=crossover_app,
+    )
+    if crossover_bottle is None:
+        _write_prefix_meta(target_root, {"dpi": dpi})
+    return {"ok": True, "target_root": str(target_root), "dpi": dpi}
+
+
+def _find_or_download_winetricks(download_if_missing: bool = True) -> tuple[Path | None, bool]:
+    for cand in (
+        PORT86_BIN_DIR / "winetricks",
+        Path("/opt/homebrew/bin/winetricks"),
+        Path("/usr/local/bin/winetricks"),
+    ):
+        if cand.is_file() and os.access(cand, os.X_OK):
+            return cand.resolve(), False
+    which_wt = shutil.which("winetricks")
+    if which_wt:
+        return Path(which_wt).resolve(), False
+    if not download_if_missing:
+        return None, False
+
+    PORT86_BIN_DIR.mkdir(parents=True, exist_ok=True)
+    dst = PORT86_BIN_DIR / "winetricks"
+    tmp_dst = PORT86_BIN_DIR / "winetricks.tmp"
+    content: bytes | None = None
+    last_err = ""
+    for proxy in (None, DEFAULT_CLASH_PROXY):
+        try:
+            handlers = [urllib.request.ProxyHandler({"https": proxy, "http": proxy})] if proxy else []
+            opener = urllib.request.build_opener(*handlers)
+            req = urllib.request.Request(WINETRICKS_RAW_URL, headers={"User-Agent": "Port86-Winetricks-Fetcher"})
+            with opener.open(req, timeout=30) as resp:
+                data = resp.read()
+            if data.startswith(b"#!") and b"winetricks" in data[:4096]:
+                content = data
+                break
+        except Exception as exc:
+            last_err = str(exc)
+    if content is None:
+        fail(f"failed to download winetricks from '{WINETRICKS_RAW_URL}': {last_err}")
+    tmp_dst.write_bytes(content)
+    tmp_dst.chmod(0o755)
+    tmp_dst.replace(dst)
+    return dst.resolve(), True
+
+
+def _apply_winetricks_prefix(
+    *,
+    prefix: Path,
+    wine_root: Path,
+    preset: str | None = None,
+    verbs: list[str] | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    assert_not_protected_app(prefix)
+    wt_path, downloaded = _find_or_download_winetricks(download_if_missing=True)
+    assert wt_path is not None
+
+    cjk_result: dict[str, Any] | None = None
+    wanted: list[str] = []
+    if preset and preset != "none":
+        if preset not in WINETRICKS_PRESETS:
+            fail(f"unknown preset '{preset}'")
+        cjk_result = _apply_cjk_fonts_target(target_root=prefix, wine_root=wine_root)
+        wanted.extend(WINETRICKS_PRESETS[preset])
+    for v in verbs or []:
+        clean = v.strip()
+        if clean and clean not in wanted:
+            wanted.append(clean)
+
+    meta = _read_prefix_meta(prefix)
+    already = list(meta.get("winetricks_applied", [])) if isinstance(meta.get("winetricks_applied"), list) else []
+    applied_set = set(already)
+    presets_applied = list(meta.get("presets_applied", [])) if isinstance(meta.get("presets_applied"), list) else []
+
+    _, ws, env = _prefix_base_env(wine_root, prefix)
+    if not env.get("https_proxy") and not env.get("HTTPS_PROXY"):
+        # Keep existing env; winetricks respects http_proxy/https_proxy when configured.
+        pass
+
+    installed_now: list[str] = []
+    skipped_now: list[str] = []
+    failed_verbs: list[dict[str, Any]] = []
+
+    for verb in wanted:
+        if verb in applied_set and not force:
+            skipped_now.append(verb)
+            continue
+        proc = subprocess.run([str(wt_path), "-q", verb], env=env, capture_output=True, text=True, timeout=600)
+        _wait_wineserver(ws, env, timeout=20.0)
+        if proc.returncode == 0:
+            installed_now.append(verb)
+            if verb not in already:
+                already.append(verb)
+            applied_set.add(verb)
+        else:
+            failed_verbs.append({
+                "verb": verb,
+                "returncode": proc.returncode,
+                "output": (proc.stderr or proc.stdout)[-1000:],
+            })
+
+    if preset and preset not in ("none", "") and not failed_verbs and preset not in presets_applied:
+        presets_applied.append(preset)
+    _write_prefix_meta(prefix, {"winetricks_applied": already, "presets_applied": presets_applied})
+
+    return {
+        "ok": len(failed_verbs) == 0,
+        "winetricks_path": str(wt_path),
+        "downloaded": downloaded,
+        "cjk_fonts_result": cjk_result,
+        "installed": installed_now,
+        "skipped": skipped_now,
+        "failed": failed_verbs,
+        "winetricks_applied": already,
+        "presets_applied": presets_applied,
+    }
+
+
+def _host_to_windows_path(host_path: Path, drive_c: Path) -> str | None:
+    try:
+        hp = host_path.resolve()
+        dc = drive_c.resolve()
+        rel = hp.relative_to(dc)
+        return "C:\\" + "\\".join(rel.parts) if rel.parts else "C:\\"
+    except Exception:
+        # Also handle lexical drive_c/<symlinked_folder>/... where resolved path points outside drive_c
+        hp_abs = os.path.abspath(str(host_path))
+        dc_abs = os.path.abspath(str(drive_c))
+        if hp_abs == dc_abs:
+            return "C:\\"
+        if hp_abs.startswith(dc_abs.rstrip("/") + "/"):
+            rel_str = hp_abs[len(dc_abs.rstrip("/")) + 1 :]
+            return "C:\\" + rel_str.replace("/", "\\")
+        return None
+
+
+def _windows_to_host_path(win_path: str, drive_c: Path) -> Path | None:
+    raw = win_path.strip().strip('"')
+    if len(raw) < 2 or raw[1] != ":" or raw[0].upper() != "C":
+        return None
+    parts = [p for p in raw[2:].replace("\\", "/").split("/") if p]
+    cur = drive_c
+    for part in parts:
+        exact = cur / part
+        if exact.exists() or exact.is_symlink():
+            cur = exact
+            continue
+        if cur.is_dir():
+            matched: Path | None = None
+            low = part.lower()
+            try:
+                for child in cur.iterdir():
+                    if child.name.lower() == low:
+                        matched = child
+                        break
+            except OSError:
+                pass
+            if matched is not None:
+                cur = matched
+                continue
+        cur = exact
+    return cur
+
+
+def _is_pe_executable(path: Path) -> bool:
+    try:
+        with path.open("rb") as f:
+            return f.read(2) == b"MZ"
+    except OSError:
+        return False
+
+
+def scan_folder_executables(folder: Path, prefix_root: Path | None = None, max_depth: int = 6) -> dict[str, Any]:
+    if not folder.is_dir():
+        fail(f"folder '{folder}' does not exist or is not a directory")
+
+    folder_lex = Path(os.path.abspath(str(folder.expanduser())))
+    drive_c = (prefix_root.expanduser().resolve() / "drive_c") if prefix_root else None
+    folder_stem = re.sub(r"[^a-z0-9]", "", folder_lex.name.lower())
+
+    non_setup: list[dict[str, Any]] = []
+    setup_fallback: list[dict[str, Any]] = []
+    visited_inodes: set[tuple[int, int]] = set()
+    base_parts = len(folder_lex.parts)
+
+    for root_str, dirnames, filenames in os.walk(str(folder_lex), followlinks=True):
+        cur_path = Path(root_str)
+        try:
+            st = os.stat(cur_path)
+            inode = (st.st_dev, st.st_ino)
+            if inode in visited_inodes:
+                dirnames[:] = []
+                continue
+            visited_inodes.add(inode)
+        except OSError:
+            dirnames[:] = []
+            continue
+
+        depth = len(cur_path.parts) - base_parts
+        if depth >= max_depth:
+            dirnames[:] = []
+        else:
+            kept_dirs: list[str] = []
+            for d in sorted(dirnames):
+                dl = d.lower()
+                if dl in PRUNE_SCAN_DIRS or dl.startswith("."):
+                    continue
+                if "redist" in dl or "crash" in dl or "anticheat" in dl:
+                    continue
+                kept_dirs.append(d)
+            dirnames[:] = kept_dirs
+
+        for fname in sorted(filenames):
+            if not fname.lower().endswith(".exe"):
+                continue
+            fpath = cur_path / fname
+            low = fname.lower()
+            if low in NOISE_EXE_EXACT or any(low.startswith(pref) for pref in NOISE_EXE_PREFIXES):
+                continue
+            if "crashreport" in low or "crashhandler" in low or "redist" in low:
+                continue
+            if not _is_pe_executable(fpath):
+                continue
+
+            try:
+                fsize = fpath.stat().st_size
+            except OSError:
+                fsize = 0
+            rel_path = str(fpath.relative_to(folder_lex))
+            stem_clean = re.sub(r"[^a-z0-9]", "", Path(fname).stem.lower())
+
+            score = 100 - depth * 15
+            reasons: list[str] = [f"depth={depth}"]
+            if folder_stem and stem_clean:
+                if stem_clean == folder_stem:
+                    score += 45
+                    reasons.append("matches_folder_name")
+                elif folder_stem in stem_clean or stem_clean in folder_stem:
+                    score += 25
+                    reasons.append("partial_folder_match")
+            rel_low = rel_path.lower()
+            if "-win64-shipping.exe" in low:
+                score += 20
+                reasons.append("ue_shipping_binary")
+            elif "/binaries/win64/" in "/" + rel_low or "/bin/" in "/" + rel_low or "/x64/" in "/" + rel_low:
+                score += 12
+                reasons.append("bin_subdir")
+            if "launcher" in low:
+                score -= 5
+            score += int(min(fsize / (1024.0 * 1024.0), 20.0))
+
+            win_path = _host_to_windows_path(fpath, drive_c) if drive_c else None
+            win_cwd = _host_to_windows_path(fpath.parent, drive_c) if drive_c else None
+            entry = {
+                "name": fname,
+                "path": str(fpath),
+                "relative_path": rel_path,
+                "depth": depth,
+                "size": fsize,
+                "score": score,
+                "reasons": reasons,
+                "windows_path": win_path,
+                "windows_workdir": win_cwd,
+            }
+            if low.startswith("setup"):
+                setup_fallback.append(entry)
+            else:
+                non_setup.append(entry)
+
+    candidates = non_setup if non_setup else setup_fallback
+    candidates.sort(key=lambda e: (-e["score"], e["depth"], -e["size"], e["relative_path"].lower()))
+
+    auto_select = False
+    if len(candidates) == 1:
+        auto_select = True
+    elif len(candidates) > 1 and (candidates[0]["score"] - candidates[1]["score"]) >= 25:
+        auto_select = True
+
+    return {
+        "ok": True,
+        "folder": str(folder_lex),
+        "candidates": candidates,
+        "recommended": candidates[0] if candidates else None,
+        "auto_select": auto_select,
+    }
+
+
+def _read_counted_lnk_string(data: bytes, offset: int, is_unicode: bool) -> tuple[str, int]:
+    if offset + 2 > len(data):
+        return "", offset
+    cch = struct.unpack_from("<H", data, offset)[0]
+    offset += 2
+    byte_len = cch * (2 if is_unicode else 1)
+    raw = data[offset : offset + byte_len]
+    offset += byte_len
+    if is_unicode:
+        return raw.decode("utf-16-le", errors="replace"), offset
+    return raw.decode("cp1252", errors="replace"), offset
+
+
+def _read_cstr_ascii(data: bytes, start: int, end: int) -> str:
+    if start < 0 or start >= end or start >= len(data):
+        return ""
+    nul = data.find(b"\x00", start, end)
+    chunk = data[start : (nul if nul != -1 else end)]
+    return chunk.decode("cp1252", errors="replace")
+
+
+def _read_cstr_utf16(data: bytes, start: int, end: int) -> str:
+    if start < 0 or start + 1 >= end or start + 1 >= len(data):
+        return ""
+    pos = start
+    while pos + 1 < end and pos + 1 < len(data):
+        if data[pos : pos + 2] == b"\x00\x00":
+            return data[start:pos].decode("utf-16-le", errors="replace")
+        pos += 2
+    return data[start:min(end, len(data))].decode("utf-16-le", errors="replace")
+
+
+def parse_lnk_file(lnk_path: Path, drive_c: Path | None = None) -> dict[str, Any]:
+    data = lnk_path.read_bytes()
+    if len(data) < 76:
+        raise ValueError("file too short for MS-SHLLINK")
+    hdr_sz = struct.unpack_from("<I", data, 0)[0]
+    if hdr_sz != 0x4C:
+        raise ValueError(f"unexpected ShellLinkHeader size {hdr_sz:#x}")
+    link_flags = struct.unpack_from("<I", data, 20)[0]
+    is_unicode = bool(link_flags & 0x80)
+    pos = 76
+
+    if link_flags & 0x01:  # HasLinkTargetIDList
+        if pos + 2 > len(data):
+            raise ValueError("truncated IDList")
+        id_sz = struct.unpack_from("<H", data, pos)[0]
+        pos += 2 + id_sz
+
+    local_base = ""
+    common_suffix = ""
+    if link_flags & 0x02:  # HasLinkInfo
+        if pos + 28 > len(data):
+            raise ValueError("truncated LinkInfo")
+        li_sz, li_hdr_sz, li_flags, _, lb_off, _, suffix_off = struct.unpack_from("<7I", data, pos)
+        li_end = min(len(data), pos + li_sz)
+        if li_flags & 0x01:
+            if li_hdr_sz >= 0x24 and pos + 36 <= li_end:
+                lb_u, suf_u = struct.unpack_from("<2I", data, pos + 28)
+                local_base = _read_cstr_utf16(data, pos + lb_u, li_end) if lb_u else _read_cstr_ascii(data, pos + lb_off, li_end)
+                common_suffix = _read_cstr_utf16(data, pos + suf_u, li_end) if suf_u else _read_cstr_ascii(data, pos + suffix_off, li_end)
+            else:
+                local_base = _read_cstr_ascii(data, pos + lb_off, li_end) if lb_off else ""
+                common_suffix = _read_cstr_ascii(data, pos + suffix_off, li_end) if suffix_off else ""
+        pos += li_sz
+
+    name_str = ""
+    rel_path = ""
+    work_dir = ""
+    arguments = ""
+    icon_loc = ""
+    if link_flags & 0x04:
+        name_str, pos = _read_counted_lnk_string(data, pos, is_unicode)
+    if link_flags & 0x08:
+        rel_path, pos = _read_counted_lnk_string(data, pos, is_unicode)
+    if link_flags & 0x10:
+        work_dir, pos = _read_counted_lnk_string(data, pos, is_unicode)
+    if link_flags & 0x20:
+        arguments, pos = _read_counted_lnk_string(data, pos, is_unicode)
+    if link_flags & 0x40:
+        icon_loc, pos = _read_counted_lnk_string(data, pos, is_unicode)
+
+    target_win = ""
+    if local_base and common_suffix:
+        target_win = local_base.rstrip("\\") + "\\" + common_suffix.lstrip("\\")
+    elif local_base:
+        target_win = local_base
+    elif rel_path and work_dir:
+        target_win = work_dir.rstrip("\\") + "\\" + rel_path.lstrip("\\")
+    elif rel_path:
+        target_win = rel_path
+
+    target_host: str | None = None
+    if drive_c is not None and target_win:
+        hp = _windows_to_host_path(target_win, drive_c)
+        if hp is not None and (hp.exists() or hp.is_symlink()):
+            target_host = str(hp)
+            norm_win = _host_to_windows_path(hp, drive_c)
+            if norm_win:
+                target_win = norm_win
+
+    title = lnk_path.stem
+    return {
+        "lnk_path": str(lnk_path),
+        "title": title,
+        "name": name_str or title,
+        "target_win_path": target_win,
+        "target_host_path": target_host,
+        "working_dir": work_dir,
+        "arguments": arguments,
+        "icon_location": icon_loc,
+    }
+
+
+def _find_lnk_files(drive_c: Path) -> list[Path]:
+    roots: list[Path] = [
+        drive_c / "ProgramData" / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+        drive_c / "users" / "Public" / "Desktop",
+    ]
+    users_dir = drive_c / "users"
+    if users_dir.is_dir():
+        for u in users_dir.iterdir():
+            if not u.is_dir():
+                continue
+            roots.extend([
+                u / "AppData" / "Roaming" / "Microsoft" / "Windows" / "Start Menu" / "Programs",
+                u / "Start Menu" / "Programs",
+                u / "Desktop",
+            ])
+    out: list[Path] = []
+    seen: set[str] = set()
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for p in sorted(root.rglob("*.lnk")):
+            sp = str(p)
+            if sp not in seen:
+                seen.add(sp)
+                out.append(p)
+    return out
+
+
+def _scan_shortcuts_impl(drive_c: Path, lnk_paths: list[Path] | None = None) -> list[dict[str, Any]]:
+    discovered: list[dict[str, Any]] = []
+    seen_targets: set[str] = set()
+    skip_title_kw = ("uninstall", "remove ", "readme", "manual", "help", "documentation", "website", "url", "卸载", "帮助", "说明")
+    for lp in lnk_paths if lnk_paths is not None else _find_lnk_files(drive_c):
+        try:
+            info = parse_lnk_file(lp, drive_c=drive_c)
+        except Exception:
+            continue
+        t_low = info["title"].lower()
+        target_low = info["target_win_path"].lower()
+        if any(k in t_low for k in skip_title_kw):
+            continue
+        if not target_low.endswith(".exe"):
+            continue
+        exe_name = Path(info["target_win_path"].replace("\\", "/")).name.lower()
+        if any(exe_name.startswith(pref) for pref in NOISE_EXE_PREFIXES):
+            continue
+        dedup_key = f"{target_low}|{info['arguments']}"
+        if dedup_key in seen_targets:
+            continue
+        seen_targets.add(dedup_key)
+        discovered.append(info)
+    return discovered
+
+
+def _rva_to_offset(rva: int, sections: list[tuple[int, int, int, int]]) -> int | None:
+    for va, vs, ra, rs in sections:
+        span = max(vs, rs)
+        if va <= rva < va + span:
+            off = ra + (rva - va)
+            return off
+    return None
+
+
+def _parse_rsrc_dir(data: bytes, rsrc_off: int, dir_rel: int, sections: list[tuple[int, int, int, int]]) -> list[tuple[int, bool, int]]:
+    off = rsrc_off + dir_rel
+    if off + 16 > len(data):
+        return []
+    n_named, n_id = struct.unpack_from("<HH", data, off + 12)
+    total = n_named + n_id
+    entries: list[tuple[int, bool, int]] = []
+    pos = off + 16
+    for _ in range(total):
+        if pos + 8 > len(data):
+            break
+        name_or_id, offset_to_data = struct.unpack_from("<II", data, pos)
+        pos += 8
+        is_dir = bool(offset_to_data & 0x80000000)
+        child_rel = offset_to_data & 0x7FFFFFFF
+        entries.append((name_or_id, is_dir, child_rel))
+    return entries
+
+
+def extract_pe_icon_png(exe_path: Path, out_png: Path) -> dict[str, Any]:
+    if not exe_path.is_file():
+        return {"ok": False, "reason": f"file not found: {exe_path}"}
+    data = exe_path.read_bytes()
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        return {"ok": False, "reason": "not a PE executable"}
+    e_lfanew = struct.unpack_from("<I", data, 0x3C)[0]
+    if e_lfanew + 24 > len(data) or data[e_lfanew : e_lfanew + 4] != b"PE\x00\x00":
+        return {"ok": False, "reason": "invalid PE signature"}
+
+    coff_off = e_lfanew + 4
+    num_sections = struct.unpack_from("<H", data, coff_off + 2)[0]
+    size_opt = struct.unpack_from("<H", data, coff_off + 16)[0]
+    opt_off = coff_off + 20
+    if opt_off + size_opt > len(data):
+        return {"ok": False, "reason": "truncated PE optional header"}
+    magic = struct.unpack_from("<H", data, opt_off)[0]
+    if magic == 0x10B:
+        dd_off = opt_off + 96
+    elif magic == 0x20B:
+        dd_off = opt_off + 112
+    else:
+        return {"ok": False, "reason": f"unsupported PE optional magic {magic:#x}"}
+    if dd_off + 24 > opt_off + size_opt:
+        return {"ok": False, "reason": "no Resource DataDirectory"}
+
+    rsrc_rva, rsrc_sz = struct.unpack_from("<II", data, dd_off + 16)
+    if rsrc_rva == 0 or rsrc_sz == 0:
+        return {"ok": False, "reason": "no resource section"}
+
+    sec_off = opt_off + size_opt
+    sections: list[tuple[int, int, int, int]] = []
+    for i in range(num_sections):
+        soff = sec_off + i * 40
+        if soff + 40 > len(data):
+            break
+        vs, va, rs, rp = struct.unpack_from("<4I", data, soff + 8)
+        sections.append((va, vs, rp, rs))
+
+    rsrc_off = _rva_to_offset(rsrc_rva, sections)
+    if rsrc_off is None:
+        return {"ok": False, "reason": "unable to map .rsrc RVA"}
+
+    rt_icons: dict[int, bytes] = {}
+    group_blobs: list[bytes] = []
+
+    for res_type, is_dir, child_rel in _parse_rsrc_dir(data, rsrc_off, 0, sections):
+        if not is_dir or res_type not in (3, 14):
+            continue
+        for item_id, item_is_dir, item_rel in _parse_rsrc_dir(data, rsrc_off, child_rel, sections):
+            if not item_is_dir:
+                continue
+            langs = _parse_rsrc_dir(data, rsrc_off, item_rel, sections)
+            for _, lang_is_dir, lang_rel in langs:
+                if lang_is_dir:
+                    continue
+                de_off = rsrc_off + lang_rel
+                if de_off + 16 > len(data):
+                    continue
+                data_rva, data_sz, _, _ = struct.unpack_from("<4I", data, de_off)
+                raw_off = _rva_to_offset(data_rva, sections)
+                if raw_off is None or raw_off + data_sz > len(data):
+                    continue
+                blob = data[raw_off : raw_off + data_sz]
+                if res_type == 3:
+                    rt_icons[item_id] = blob
+                else:
+                    group_blobs.append(blob)
+                break
+
+    if not group_blobs or not rt_icons:
+        return {"ok": False, "reason": "no RT_GROUP_ICON resource"}
+
+    grp = group_blobs[0]
+    if len(grp) < 6:
+        return {"ok": False, "reason": "invalid GRPICONDIR"}
+    _, id_type, count = struct.unpack_from("<HHH", grp, 0)
+    if id_type != 1 or count == 0:
+        return {"ok": False, "reason": "empty icon group"}
+
+    best: tuple[int, int, int, int, bytes] | None = None
+    pos = 6
+    for _ in range(count):
+        if pos + 14 > len(grp):
+            break
+        w, h, color_cnt, reserved, planes, bpp, bytes_in_res, icon_id = struct.unpack_from("<BBBBHHIH", grp, pos)
+        pos += 14
+        icon_blob = rt_icons.get(icon_id)
+        if not icon_blob:
+            continue
+        rw = w if w != 0 else 256
+        rh = h if h != 0 else 256
+        score = (rw * rh, bpp, len(icon_blob))
+        if best is None or score > (best[0] * best[1], best[2], len(best[4])):
+            best = (rw, rh, bpp, color_cnt, icon_blob)
+
+    if best is None:
+        return {"ok": False, "reason": "icon group referenced missing RT_ICON entries"}
+
+    rw, rh, bpp, color_cnt, icon_blob = best
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    if icon_blob.startswith(b"\x89PNG\r\n\x1a\n"):
+        out_png.write_bytes(icon_blob)
+        return {"ok": True, "out": str(out_png), "width": rw, "height": rh, "format": "png-direct"}
+
+    ico_hdr = struct.pack("<HHH", 0, 1, 1)
+    ico_ent = struct.pack(
+        "<BBBBHHII",
+        0 if rw >= 256 else rw,
+        0 if rh >= 256 else rh,
+        color_cnt,
+        0,
+        1,
+        bpp or 32,
+        len(icon_blob),
+        6 + 16,
+    )
+    tmp_ico = tempfile.NamedTemporaryFile(mode="wb", suffix=".ico", prefix="port86-ico-", delete=False)
+    ico_path = Path(tmp_ico.name)
+    try:
+        tmp_ico.write(ico_hdr + ico_ent + icon_blob)
+        tmp_ico.close()
+        proc = subprocess.run(
+            ["/usr/bin/sips", "-s", "format", "png", str(ico_path), "--out", str(out_png)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if proc.returncode != 0 or not out_png.is_file():
+            return {"ok": False, "reason": proc.stderr.strip() or "sips conversion failed"}
+        return {"ok": True, "out": str(out_png), "width": rw, "height": rh, "format": "sips"}
+    finally:
+        try:
+            ico_path.unlink()
+        except OSError:
+            pass
+
+
+def _resolve_prefix_or_crossover(args: argparse.Namespace) -> tuple[str, Path, Path | None, Path | None, Path | None]:
+    has_prefix = bool(getattr(args, "prefix", None))
+    has_cx = bool(getattr(args, "crossover", None))
+    if has_prefix == has_cx:
+        fail("specify exactly one of --prefix <dir> or --crossover <bottle>")
+    if has_cx:
+        cx_app = find_crossover_app(getattr(args, "crossover_app", None))
+        if cx_app is None:
+            fail("CrossOver.app not found")
+        bottle = resolve_bottle(args.crossover)
+        assert_not_protected_app(bottle, extra_apps=(cx_app,))
+        return "crossover", bottle, None, bottle, cx_app
+    prefix = Path(args.prefix).expanduser().resolve()
+    assert_not_protected_app(prefix)
+    wine_arg = getattr(args, "wine", None)
+    wine_root = _resolve_wine_root_arg(wine_arg) if wine_arg is not None else None
+    return "wine", prefix, wine_root, None, None
+
+
+def _inspect_single_prefix(p: Path) -> dict[str, Any]:
+    meta = _read_prefix_meta(p)
+    sys_reg = p / "system.reg"
+    user_reg = p / "user.reg"
+    fonts_dir = p / "drive_c" / "windows" / "Fonts"
+    cjk_files = [
+        fn for fn in ("PingFang.ttc", "Hiragino Sans GB.ttc", "STHeiti Medium.ttc", "STHeiti Light.ttc", "Songti.ttc")
+        if (fonts_dir / fn).exists() or (fonts_dir / fn).is_symlink()
+    ]
+    cjk_present = bool(cjk_files)
+    if not cjk_present and sys_reg.is_file():
+        try:
+            cjk_present = "FontLink\\\\SystemLink" in sys_reg.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            pass
+    dpi = meta.get("dpi")
+    if dpi is None and user_reg.is_file():
+        try:
+            m = re.search(r'"LogPixels"=dword:([0-9a-fA-F]+)', user_reg.read_text(encoding="utf-8", errors="replace"))
+            if m:
+                dpi = int(m.group(1), 16)
+        except OSError:
+            pass
+    return {
+        "name": meta.get("name") or p.name,
+        "path": str(p),
+        "exists": p.is_dir(),
+        "initialized": sys_reg.is_file() and (p / "drive_c" / "windows" / "system32").is_dir(),
+        "cjk_fonts_present": cjk_present or bool(meta.get("cjk_fonts")),
+        "cjk_fonts_files": meta.get("cjk_fonts_files") or cjk_files,
+        "dpi": dpi or 96,
+        "wine_root": meta.get("wine_root"),
+        "winetricks_applied": meta.get("winetricks_applied") or [],
+        "presets_applied": meta.get("presets_applied") or [],
+        "metadata": meta,
+    }
+
+
+def _init_prefix_impl(
+    *,
+    prefix: Path,
+    wine_root: Path,
+    name: str | None = None,
+    cjk_fonts: bool = False,
+    dpi: int | None = None,
+    preset: str = "none",
+    no_winetricks: bool = False,
+) -> dict[str, Any]:
+    assert_not_protected_app(prefix)
+    prefix.mkdir(parents=True, exist_ok=True)
+    runner, ws, env = _prefix_base_env(wine_root, prefix)
+    boot_env = dict(env)
+    boot_env["WINEDLLOVERRIDES"] = "mscoree,mshtml="
+    proc = subprocess.run([str(runner), "wineboot", "-u"], env=boot_env, capture_output=True, text=True, timeout=120)
+    _wait_wineserver(ws, boot_env, timeout=30.0)
+    if proc.returncode != 0 and not (prefix / "system.reg").is_file():
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        fail(f"wineboot -u failed: {detail}")
+
+    _write_prefix_meta(
+        prefix,
+        {
+            "name": (name or prefix.name).strip() or prefix.name,
+            "wine_root": str(wine_root),
+            "created_at": _read_prefix_meta(prefix).get("created_at") or datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "dpi": dpi if dpi is not None else (_read_prefix_meta(prefix).get("dpi") or 96),
+        },
+    )
+
+    cjk_res: dict[str, Any] | None = None
+    dpi_res: dict[str, Any] | None = None
+    wt_res: dict[str, Any] | None = None
+
+    should_cjk = bool(cjk_fonts or preset in ("app", "game"))
+    if should_cjk:
+        cjk_res = _apply_cjk_fonts_target(target_root=prefix, wine_root=wine_root, dpi=dpi)
+    elif dpi is not None:
+        dpi_res = _apply_dpi_target(target_root=prefix, dpi=dpi, wine_root=wine_root)
+
+    if preset in ("app", "game") and not no_winetricks:
+        wt_res = _apply_winetricks_prefix(prefix=prefix, wine_root=wine_root, preset=preset)
+
+    summary = _inspect_single_prefix(prefix)
+    return {
+        "ok": True if wt_res is None else wt_res.get("ok", True),
+        "prefix": summary,
+        "cjk_fonts": cjk_res,
+        "dpi_result": dpi_res,
+        "winetricks": wt_res,
+    }
+
+
+def cmd_prefix(args: argparse.Namespace) -> int:
+    sub = args.prefix_cmd
+
+    if sub == "list":
+        prefixes: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        roots: list[Path] = []
+        if PORT86_PREFIXES_DIR.is_dir():
+            for child in sorted(PORT86_PREFIXES_DIR.iterdir(), key=lambda x: x.name.lower()):
+                if child.is_dir():
+                    roots.append(child.resolve())
+        for extra in args.extra_prefix or []:
+            ep = Path(extra).expanduser().resolve()
+            if ep.is_dir():
+                roots.append(ep)
+        for p in roots:
+            sp = str(p)
+            if sp in seen:
+                continue
+            seen.add(sp)
+            prefixes.append(_inspect_single_prefix(p))
+        payload = {"prefixes_dir": str(PORT86_PREFIXES_DIR), "prefixes": prefixes}
+        if args.json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            print(f"Prefixes Root: {PORT86_PREFIXES_DIR} ({len(prefixes)} prefix(es))")
+            for item in prefixes:
+                print(
+                    f"  - {item['name']}: {item['path']} "
+                    f"[init={'yes' if item['initialized'] else 'no'}, cjk={'yes' if item['cjk_fonts_present'] else 'no'}, dpi={item['dpi']}]"
+                )
+        return 0
+
+    if sub == "init":
+        prefix = Path(args.prefix).expanduser().resolve()
+        wine_root = _resolve_wine_root_arg(args.wine)
+        res = _init_prefix_impl(
+            prefix=prefix,
+            wine_root=wine_root,
+            name=args.name,
+            cjk_fonts=args.cjk_fonts,
+            dpi=args.dpi,
+            preset=args.preset,
+            no_winetricks=args.no_winetricks,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            print(f"Initialized prefix: {prefix}")
+        return 0 if res.get("ok", True) else 1
+
+    if sub == "cjk-fonts":
+        mode, root, wine_root, cx_bottle, cx_app = _resolve_prefix_or_crossover(args)
+        if mode == "wine" and wine_root is None:
+            wine_root = _resolve_wine_root_arg(_read_prefix_meta(root).get("wine_root"))
+        res = _apply_cjk_fonts_target(
+            target_root=root,
+            wine_root=wine_root,
+            crossover_bottle=cx_bottle,
+            crossover_app=cx_app,
+            dpi=args.dpi,
+            copy_fonts=args.copy,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            print(f"Configured offline macOS CJK fonts in '{root}' ({', '.join(res['linked_files'])})")
+        return 0
+
+    if sub == "dpi":
+        mode, root, wine_root, cx_bottle, cx_app = _resolve_prefix_or_crossover(args)
+        if mode == "wine" and wine_root is None:
+            wine_root = _resolve_wine_root_arg(_read_prefix_meta(root).get("wine_root"))
+        res = _apply_dpi_target(
+            target_root=root,
+            dpi=args.dpi,
+            wine_root=wine_root,
+            crossover_bottle=cx_bottle,
+            crossover_app=cx_app,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            print(f"Set DPI={args.dpi} in '{root}'")
+        return 0
+
+    if sub == "winetricks":
+        if args.ensure_only:
+            wt_path, downloaded = _find_or_download_winetricks(download_if_missing=True)
+            res = {"ok": True, "winetricks_path": str(wt_path), "downloaded": downloaded}
+            print(json.dumps(res, indent=2, ensure_ascii=False) if args.json else str(wt_path))
+            return 0
+        if not args.prefix:
+            fail("--prefix <dir> is required unless --ensure-only is set")
+        prefix = Path(args.prefix).expanduser().resolve()
+        wine_arg = args.wine or _read_prefix_meta(prefix).get("wine_root") or "auto"
+        wine_root = _resolve_wine_root_arg(wine_arg)
+        res = _apply_winetricks_prefix(
+            prefix=prefix,
+            wine_root=wine_root,
+            preset=args.preset,
+            verbs=args.verbs,
+            force=args.force,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            print(f"Winetricks completed: installed={res['installed']} skipped={res['skipped']} failed={len(res['failed'])}")
+        return 0 if res.get("ok") else 1
+
+    if sub == "scan-exe":
+        folder = Path(args.folder).expanduser()
+        prefix_root = Path(args.prefix).expanduser().resolve() if args.prefix else None
+        res = scan_folder_executables(folder, prefix_root=prefix_root, max_depth=args.max_depth)
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            for c in res["candidates"]:
+                print(f"  [{c['score']}] {c['relative_path']} ({c['windows_path'] or c['path']})")
+        return 0
+
+    if sub == "link-folder":
+        _, root, _, _, _ = _resolve_prefix_or_crossover(args)
+        src = Path(args.source).expanduser().resolve()
+        if not src.is_dir():
+            fail(f"source folder '{src}' does not exist")
+        apps_dir = root / "drive_c" / (args.subdir or "Port86Apps")
+        assert_not_protected_app(apps_dir)
+        apps_dir.mkdir(parents=True, exist_ok=True)
+        raw_name = (args.name or src.name).strip() or "App"
+        safe_name = re.sub(r'[<>:"/\\|?*]+', "_", raw_name).strip() or "App"
+        link_path = apps_dir / safe_name
+        if link_path.is_symlink():
+            try:
+                if link_path.resolve() != src:
+                    idx = 2
+                    while (apps_dir / f"{safe_name}-{idx}").exists() or (apps_dir / f"{safe_name}-{idx}").is_symlink():
+                        if (apps_dir / f"{safe_name}-{idx}").is_symlink() and (apps_dir / f"{safe_name}-{idx}").resolve() == src:
+                            link_path = apps_dir / f"{safe_name}-{idx}"
+                            break
+                        idx += 1
+                    else:
+                        link_path = apps_dir / f"{safe_name}-{idx}"
+                        os.symlink(src, link_path)
+            except OSError:
+                link_path.unlink()
+                os.symlink(src, link_path)
+        elif link_path.exists():
+            idx = 2
+            while (apps_dir / f"{safe_name}-{idx}").exists() or (apps_dir / f"{safe_name}-{idx}").is_symlink():
+                idx += 1
+            link_path = apps_dir / f"{safe_name}-{idx}"
+            os.symlink(src, link_path)
+        else:
+            os.symlink(src, link_path)
+
+        scan_res = scan_folder_executables(link_path, prefix_root=root)
+        win_dir = _host_to_windows_path(link_path, root / "drive_c")
+        res = {
+            "ok": True,
+            "source_path": str(src),
+            "link_path": str(link_path),
+            "windows_dir": win_dir,
+            "candidates": scan_res["candidates"],
+            "recommended": scan_res["recommended"],
+            "auto_select": scan_res["auto_select"],
+        }
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            print(f"Linked '{src}' -> '{link_path}' ({win_dir})")
+            if res["recommended"]:
+                print(f"  Recommended: {res['recommended']['windows_path'] or res['recommended']['path']}")
+        return 0
+
+    if sub == "parse-lnk":
+        lnk_p = Path(args.lnk).expanduser()
+        if not lnk_p.is_file():
+            fail(f".lnk file '{lnk_p}' not found")
+        dc = (Path(args.prefix).expanduser().resolve() / "drive_c") if args.prefix else None
+        res = parse_lnk_file(lnk_p, drive_c=dc)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+
+    if sub == "scan-shortcuts":
+        _, root, _, _, _ = _resolve_prefix_or_crossover(args)
+        items = _scan_shortcuts_impl(root / "drive_c")
+        payload = {"ok": True, "root": str(root), "shortcuts": items}
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+
+    if sub == "install-app":
+        installer = Path(args.installer).expanduser().resolve()
+        if not installer.is_file():
+            fail(f"installer '{installer}' not found")
+        mode, root, wine_root, cx_bottle, cx_app = _resolve_prefix_or_crossover(args)
+        init_res: dict[str, Any] | None = None
+        if mode == "wine":
+            if wine_root is None:
+                wine_root = _resolve_wine_root_arg(_read_prefix_meta(root).get("wine_root"))
+            if not (root / "system.reg").is_file() and args.auto_init:
+                init_res = _init_prefix_impl(
+                    prefix=root,
+                    wine_root=wine_root,
+                    cjk_fonts=args.cjk_fonts,
+                    dpi=args.dpi,
+                    preset=args.preset,
+                    no_winetricks=(args.preset == "none"),
+                )
+        drive_c = root / "drive_c"
+        before_lnks = {str(p) for p in _find_lnk_files(drive_c)}
+        pf_dirs = [drive_c / "Program Files", drive_c / "Program Files (x86)"]
+        before_pf: set[str] = set()
+        for pfd in pf_dirs:
+            if pfd.is_dir():
+                before_pf.update(str(c) for c in pfd.iterdir() if c.is_dir())
+
+        run_ns = argparse.Namespace(
+            crossover=str(cx_bottle) if cx_bottle else None,
+            crossover_app=str(cx_app) if cx_app else None,
+            wine=str(wine_root) if wine_root else None,
+            prefix=str(root) if mode == "wine" else None,
+            backend=args.backend,
+            cwd=str(installer.parent),
+            env=[],
+            locale=args.locale,
+            msi=installer.suffix.lower() == ".msi",
+            gui=True,
+            no_gui=False,
+            timeout=args.timeout,
+            dry_run=False,
+            hud=False,
+            no_hud=False,
+            extended_hud=False,
+            no_extended_hud=False,
+            metalfx=False,
+            no_metalfx=False,
+            no_metalfx_spatial=False,
+            _spatial_on=False,
+            _spatial_factor=None,
+            msync=False,
+            no_msync=False,
+            esync=False,
+            no_esync=False,
+            cache_dir=None,
+            clear_cache_dir=False,
+            no_cache=False,
+            cache_limit_mb=None,
+            dxr=False,
+            no_dxr=False,
+            gpu_errors=False,
+            no_gpu_errors=False,
+            debug_metal=False,
+            no_debug_metal=False,
+            log_dir=None,
+            clear_log_dir=False,
+            runtime_dir=args.runtime_dir,
+            config=None,
+            profile=False,
+            program=[str(installer)],
+        )
+        rc = cmd_run(run_ns)
+        if mode == "wine" and wine_root is not None:
+            _, ws, base_env = _prefix_base_env(wine_root, root)
+            _wait_wineserver(ws, base_env, timeout=15.0)
+
+        after_lnks = _find_lnk_files(drive_c)
+        new_lnks = [p for p in after_lnks if str(p) not in before_lnks]
+        discovered = _scan_shortcuts_impl(drive_c, lnk_paths=new_lnks) if new_lnks else []
+
+        if not discovered:
+            new_dirs: list[Path] = []
+            for pfd in pf_dirs:
+                if pfd.is_dir():
+                    for c in sorted(pfd.iterdir()):
+                        if c.is_dir() and str(c) not in before_pf:
+                            new_dirs.append(c)
+            for nd in new_dirs:
+                scan = scan_folder_executables(nd, prefix_root=root, max_depth=4)
+                if scan["recommended"]:
+                    rec = scan["recommended"]
+                    discovered.append({
+                        "lnk_path": "",
+                        "title": nd.name,
+                        "name": nd.name,
+                        "target_win_path": rec.get("windows_path") or rec["path"],
+                        "target_host_path": rec["path"],
+                        "working_dir": rec.get("windows_workdir") or "",
+                        "arguments": "",
+                        "icon_location": "",
+                    })
+
+        payload = {
+            "ok": rc == 0,
+            "installer_exit_code": rc,
+            "root": str(root),
+            "new_lnk_count": len(new_lnks),
+            "init_result": init_res,
+            "discovered_apps": discovered,
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            print("PORT86_INSTALL_RESULT_JSON:" + json.dumps(payload, ensure_ascii=False))
+        return 0 if rc == 0 else rc
+
+    if sub == "tool":
+        mode, root, wine_root, cx_bottle, cx_app = _resolve_prefix_or_crossover(args)
+        action = args.tool_name
+        if mode == "crossover":
+            assert cx_bottle is not None
+            app = cx_app or find_crossover_app()
+            if app is None:
+                fail("CrossOver.app not found")
+            cx_root = crossover_shared_root(app)
+            if action == "kill":
+                ws = cx_root / "bin" / "wineserver"
+                if ws.is_file():
+                    env = dict(os.environ)
+                    env["WINEPREFIX"] = str(cx_bottle)
+                    subprocess.run([str(ws), "-k"], env=env, capture_output=True, text=True, timeout=15)
+                print(f"Killed wineserver for CrossOver bottle '{cx_bottle.name}'")
+                return 0
+            env = dict(os.environ)
+            env["CX_BOTTLE"] = cx_bottle.name
+            if cx_bottle.parent.resolve() != user_bottles_dir().resolve():
+                env["CX_BOTTLE_PATH"] = str(cx_bottle.parent)
+            subprocess.Popen([str(cx_root / "bin" / "wine"), "--bottle", cx_bottle.name, "--no-gui", "--", action], env=env)
+            print(f"Launched '{action}' in CrossOver bottle '{cx_bottle.name}'")
+            return 0
+
+        if wine_root is None:
+            wine_root = _resolve_wine_root_arg(_read_prefix_meta(root).get("wine_root"))
+        runner, ws, env = _prefix_base_env(wine_root, root)
+        if action == "kill":
+            if ws is not None and ws.is_file():
+                subprocess.run([str(ws), "-k"], env=env, capture_output=True, text=True, timeout=15)
+            print(f"Killed wineserver for prefix '{root}'")
+            return 0
+        subprocess.Popen([str(runner), action], env=env)
+        print(f"Launched '{action}' in prefix '{root}'")
+        return 0
+
+    if sub == "extract-icon":
+        exe_p = Path(args.exe).expanduser()
+        out_p = Path(args.out).expanduser().resolve()
+        res = extract_pe_icon_png(exe_p, out_p)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+
+    fail(f"unknown prefix subcommand '{sub}'")
+    return 1
+
+
 def add_runtime_option_flags(p: argparse.ArgumentParser, include_run_only: bool = False) -> None:
     p.add_argument("--hud", action="store_true", help="Enable Metal HUD (MTL_HUD_ENABLED=1)")
     p.add_argument("--no-hud", action="store_true", help="Disable Metal HUD override")
@@ -2103,11 +3717,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_stat.add_argument("--json", action="store_true", help="Emit JSON output")
     p_stat.set_defaults(func=cmd_status)
 
-    p_run = sub.add_parser("run", help="Launch a Windows executable under D3DMetal-x86")
+    p_run = sub.add_parser("run", help="Launch a Windows executable under D3DMetal-x86 or native Wine")
     p_run.add_argument("--crossover", help="CrossOver bottle name or bottle directory path")
     p_run.add_argument("--crossover-app", help="Path to CrossOver.app")
     p_run.add_argument("--wine", help="Standalone Wine root, .app bundle (e.g. Gcenx Wine Staging.app), or 'auto'")
     p_run.add_argument("--prefix", help="Wine prefix path (required with --wine)")
+    p_run.add_argument("--backend", choices=("d3dmetal", "wine"), default="d3dmetal", help="Graphics backend: d3dmetal (default) or native wine")
+    p_run.add_argument("--cwd", help="Working directory (host path or Windows C:\\... path)")
+    p_run.add_argument("--env", action="append", default=[], help="Extra environment variable KEY=VALUE (repeatable)")
+    p_run.add_argument("--locale", help="Set LC_ALL and LANG (e.g. zh_CN.UTF-8)")
+    p_run.add_argument("--msi", action="store_true", help="Launch target via msiexec /i")
     p_run.add_argument("--gui", action="store_true", help="Allow CrossOver GUI error dialogs (default suppresses with --no-gui)")
     p_run.add_argument("--no-gui", action="store_true", help="Pass --no-gui to CrossOver wine (default)")
     p_run.add_argument("--timeout", type=float, help="Subprocess timeout in seconds")
@@ -2115,6 +3734,115 @@ def build_parser() -> argparse.ArgumentParser:
     add_runtime_option_flags(p_run, include_run_only=True)
     p_run.add_argument("program", nargs=argparse.REMAINDER, help="Windows executable and arguments")
     p_run.set_defaults(func=cmd_run)
+
+    p_pref = sub.add_parser("prefix", help="Manage Wine prefixes, CJK fonts, DPI, winetricks, folders, shortcuts, and installers")
+    px_sub = p_pref.add_subparsers(dest="prefix_cmd", required=True)
+
+    px_list = px_sub.add_parser("list", help="List Port86 standalone Wine prefixes")
+    px_list.add_argument("--extra-prefix", nargs="*", help="Additional prefix paths to inspect")
+    px_list.add_argument("--json", action="store_true", help="Emit JSON output")
+    px_list.set_defaults(func=cmd_prefix)
+
+    px_init = px_sub.add_parser("init", help="Initialize a standalone Wine prefix with optional CJK fonts, DPI, and winetricks preset")
+    px_init.add_argument("--prefix", required=True, help="Target Wine prefix directory")
+    px_init.add_argument("--wine", default="auto", help="Standalone Wine root, .app bundle, or 'auto'")
+    px_init.add_argument("--name", help="Display name stored in prefix metadata")
+    px_init.add_argument("--cjk-fonts", action="store_true", help="Inject macOS built-in CJK fonts & Wine font registry mappings")
+    px_init.add_argument("--dpi", type=int, choices=(96, 120, 144, 192), help="Set Wine DPI (LogPixels)")
+    px_init.add_argument("--preset", choices=("none", "app", "game"), default="none", help="Winetricks & font preset")
+    px_init.add_argument("--no-winetricks", action="store_true", help="Skip external winetricks verbs even if preset is app/game")
+    px_init.add_argument("--json", action="store_true", help="Emit JSON output")
+    px_init.set_defaults(func=cmd_prefix)
+
+    px_cjk = px_sub.add_parser("cjk-fonts", help="Offline macOS CJK font linking and Wine FontSubstitutes/SystemLink injection")
+    px_cjk.add_argument("--prefix", help="Standalone Wine prefix directory")
+    px_cjk.add_argument("--wine", help="Standalone Wine root, .app bundle, or 'auto'")
+    px_cjk.add_argument("--crossover", help="CrossOver bottle name or path")
+    px_cjk.add_argument("--crossover-app", help="Path to CrossOver.app")
+    px_cjk.add_argument("--dpi", type=int, choices=(96, 120, 144, 192), help="Also set DPI LogPixels")
+    px_cjk.add_argument("--copy", action="store_true", help="Copy fonts instead of symlinking")
+    px_cjk.add_argument("--json", action="store_true", help="Emit JSON output")
+    px_cjk.set_defaults(func=cmd_prefix)
+
+    px_dpi = px_sub.add_parser("dpi", help="Set Wine DPI scaling (96/120/144/192)")
+    px_dpi.add_argument("--prefix", help="Standalone Wine prefix directory")
+    px_dpi.add_argument("--wine", help="Standalone Wine root, .app bundle, or 'auto'")
+    px_dpi.add_argument("--crossover", help="CrossOver bottle name or path")
+    px_dpi.add_argument("--crossover-app", help="Path to CrossOver.app")
+    px_dpi.add_argument("--dpi", type=int, required=True, choices=(96, 120, 144, 192), help="DPI value")
+    px_dpi.add_argument("--json", action="store_true", help="Emit JSON output")
+    px_dpi.set_defaults(func=cmd_prefix)
+
+    px_wt = px_sub.add_parser("winetricks", help="Provision winetricks and silently apply presets or verbs")
+    px_wt.add_argument("--prefix", help="Standalone Wine prefix directory")
+    px_wt.add_argument("--wine", help="Standalone Wine root, .app bundle, or 'auto'")
+    px_wt.add_argument("--preset", choices=("none", "app", "game"), help="Preset ('app' or 'game')")
+    px_wt.add_argument("--verbs", nargs="*", help="Explicit winetricks verbs (e.g. vcrun2022 d3dcompiler_47)")
+    px_wt.add_argument("--force", action="store_true", help="Re-run even if already recorded in prefix metadata")
+    px_wt.add_argument("--ensure-only", action="store_true", help="Locate or download winetricks script without running verbs")
+    px_wt.add_argument("--json", action="store_true", help="Emit JSON output")
+    px_wt.set_defaults(func=cmd_prefix)
+
+    px_scan = px_sub.add_parser("scan-exe", help="Recursively scan a folder for candidate Windows .exe binaries")
+    px_scan.add_argument("--folder", required=True, help="Directory to scan")
+    px_scan.add_argument("--prefix", help="Optional Wine prefix root to map C:\\ paths")
+    px_scan.add_argument("--max-depth", type=int, default=6, help="Maximum directory recursion depth (default 6)")
+    px_scan.add_argument("--json", action="store_true", help="Emit JSON output")
+    px_scan.set_defaults(func=cmd_prefix)
+
+    px_link = px_sub.add_parser("link-folder", help="Symlink a portable app/game folder into drive_c and scan candidate .exe files")
+    px_link.add_argument("--prefix", help="Standalone Wine prefix directory")
+    px_link.add_argument("--crossover", help="CrossOver bottle name or path")
+    px_link.add_argument("--crossover-app", help="Path to CrossOver.app")
+    px_link.add_argument("--source", required=True, help="Host folder containing the portable Windows app/game")
+    px_link.add_argument("--name", help="Target symlink folder name inside drive_c/Port86Apps")
+    px_link.add_argument("--subdir", default="Port86Apps", help="Relative folder under drive_c (default: Port86Apps)")
+    px_link.add_argument("--json", action="store_true", help="Emit JSON output")
+    px_link.set_defaults(func=cmd_prefix)
+
+    px_lnk = px_sub.add_parser("parse-lnk", help="Parse a Windows .lnk shortcut binary")
+    px_lnk.add_argument("lnk", help="Path to .lnk file")
+    px_lnk.add_argument("--prefix", help="Optional Wine prefix to resolve drive_c paths")
+    px_lnk.add_argument("--json", action="store_true", help="Emit JSON output")
+    px_lnk.set_defaults(func=cmd_prefix)
+
+    px_sc = px_sub.add_parser("scan-shortcuts", help="Scan Start Menu & Desktop .lnk shortcuts in a prefix or bottle")
+    px_sc.add_argument("--prefix", help="Standalone Wine prefix directory")
+    px_sc.add_argument("--crossover", help="CrossOver bottle name or path")
+    px_sc.add_argument("--crossover-app", help="Path to CrossOver.app")
+    px_sc.add_argument("--json", action="store_true", help="Emit JSON output")
+    px_sc.set_defaults(func=cmd_prefix)
+
+    px_inst = px_sub.add_parser("install-app", help="Run a .exe/.msi installer and snapshot-diff newly created shortcuts")
+    px_inst.add_argument("--prefix", help="Standalone Wine prefix directory")
+    px_inst.add_argument("--wine", help="Standalone Wine root, .app bundle, or 'auto'")
+    px_inst.add_argument("--crossover", help="CrossOver bottle name or path")
+    px_inst.add_argument("--crossover-app", help="Path to CrossOver.app")
+    px_inst.add_argument("--installer", required=True, help="Path to .exe or .msi installer")
+    px_inst.add_argument("--backend", choices=("d3dmetal", "wine"), default="d3dmetal", help="Backend while running installer")
+    px_inst.add_argument("--auto-init", action="store_true", help="Auto-initialize standalone prefix if not yet initialized")
+    px_inst.add_argument("--cjk-fonts", action="store_true", help="Inject CJK fonts during auto-init")
+    px_inst.add_argument("--dpi", type=int, choices=(96, 120, 144, 192), help="DPI during auto-init")
+    px_inst.add_argument("--preset", choices=("none", "app", "game"), default="none", help="Preset during auto-init")
+    px_inst.add_argument("--locale", help="Locale env (e.g. zh_CN.UTF-8)")
+    px_inst.add_argument("--timeout", type=float, help="Optional timeout in seconds")
+    px_inst.add_argument("--runtime-dir", help="Override D3DMetal-x86 runtime directory")
+    px_inst.add_argument("--json", action="store_true", help="Emit JSON output")
+    px_inst.set_defaults(func=cmd_prefix)
+
+    px_tool = px_sub.add_parser("tool", help="Launch winecfg/regedit/cmd or kill wineserver for a prefix or bottle")
+    px_tool.add_argument("--prefix", help="Standalone Wine prefix directory")
+    px_tool.add_argument("--wine", help="Standalone Wine root, .app bundle, or 'auto'")
+    px_tool.add_argument("--crossover", help="CrossOver bottle name or path")
+    px_tool.add_argument("--crossover-app", help="Path to CrossOver.app")
+    px_tool.add_argument("tool_name", choices=("winecfg", "regedit", "cmd", "kill"), help="Tool or action")
+    px_tool.set_defaults(func=cmd_prefix)
+
+    px_icon = px_sub.add_parser("extract-icon", help="Extract highest-resolution PE icon from an .exe to PNG")
+    px_icon.add_argument("--exe", required=True, help="Input .exe path")
+    px_icon.add_argument("--out", required=True, help="Output .png path")
+    px_icon.add_argument("--json", action="store_true", help="Emit JSON output")
+    px_icon.set_defaults(func=cmd_prefix)
 
     p_cache = sub.add_parser("cache", help="Inspect, clean, export, or import Mullion shader & MTLBinaryArchive caches")
     c_sub = p_cache.add_subparsers(dest="cache_cmd", required=True)

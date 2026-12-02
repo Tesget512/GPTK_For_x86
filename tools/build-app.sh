@@ -43,9 +43,8 @@ done
 
 if [ -z "$APP_SRC" ]; then
   for cand in \
-    "$REPO_ROOT/apps/Port86" \
-    "$REPO_ROOT/build/port86-repo-check" \
-    "$REPO_ROOT/../Port86"
+    "$REPO_ROOT/../Port86" \
+    "$REPO_ROOT/apps/Port86"
   do
     if [ -f "$cand/Package.swift" ]; then
       APP_SRC="$cand"
@@ -187,6 +186,69 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
     <key>LSApplicationCategoryType</key><string>public.app-category.games</string>
     <key>NSHighResolutionCapable</key><true/>
     <key>NSHumanReadableCopyright</key><string>LGPL-2.1-or-later</string>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key><string>Windows Executable</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>com.microsoft.windows-executable</string>
+            </array>
+            <key>CFBundleTypeExtensions</key>
+            <array>
+                <string>exe</string>
+            </array>
+        </dict>
+        <dict>
+            <key>CFBundleTypeName</key><string>Windows Installer Package</string>
+            <key>CFBundleTypeRole</key><string>Viewer</string>
+            <key>LSHandlerRank</key><string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>com.microsoft.msi-installer</string>
+            </array>
+            <key>CFBundleTypeExtensions</key>
+            <array>
+                <string>msi</string>
+            </array>
+        </dict>
+    </array>
+    <key>UTImportedTypeDeclarations</key>
+    <array>
+        <dict>
+            <key>UTTypeIdentifier</key><string>com.microsoft.windows-executable</string>
+            <key>UTTypeDescription</key><string>Windows Executable</string>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.data</string>
+                <string>public.executable</string>
+            </array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key>
+                <array>
+                    <string>exe</string>
+                </array>
+            </dict>
+        </dict>
+        <dict>
+            <key>UTTypeIdentifier</key><string>com.microsoft.msi-installer</string>
+            <key>UTTypeDescription</key><string>Windows Installer Package</string>
+            <key>UTTypeConformsTo</key>
+            <array>
+                <string>public.data</string>
+            </array>
+            <key>UTTypeTagSpecification</key>
+            <dict>
+                <key>public.filename-extension</key>
+                <array>
+                    <string>msi</string>
+                </array>
+            </dict>
+        </dict>
+    </array>
 </dict>
 </plist>
 EOF
