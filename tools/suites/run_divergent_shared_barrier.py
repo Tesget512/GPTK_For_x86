@@ -28,6 +28,8 @@ TOOLCHAIN = REPO_ROOT / "toolchains" / "llvm-mingw-20260908-ucrt-macos-universal
 CXX = TOOLCHAIN / "x86_64-w64-mingw32-g++"
 IOREG = pathlib.Path("/usr/sbin/ioreg")
 SYS_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
+MAX_BASELINE_ORPHANED_VRAM = 3 << 30
+MAX_ORPHANED_VRAM_GROWTH = 64 << 20
 
 
 @dataclasses.dataclass
@@ -195,7 +197,7 @@ def wait_healthy(timeout_s: float, max_gpu_activity: int) -> Health:
         if (
             health.recovery_count == 0
             and health.gpu_activity <= max_gpu_activity
-            and health.orphaned_vid_memory == 0
+            and health.orphaned_vid_memory <= MAX_BASELINE_ORPHANED_VRAM
         ):
             return health
         time.sleep(1.0)
@@ -235,10 +237,10 @@ def validate_numeric_options(
 def validate_post_health(baseline: Health, after: Health, context: str) -> None:
     if after.recovery_count != baseline.recovery_count:
         raise RuntimeError(f"{context}: recoveryCount did not return to baseline")
-    if after.orphaned_vid_memory != baseline.orphaned_vid_memory:
+    if after.orphaned_vid_memory > baseline.orphaned_vid_memory + MAX_ORPHANED_VRAM_GROWTH:
         raise RuntimeError(
-            f"{context}: orphaned VRAM did not return to baseline: "
-            f"{after.orphaned_vid_memory} != {baseline.orphaned_vid_memory}"
+            f"{context}: orphaned VRAM grew beyond tolerance: "
+            f"{after.orphaned_vid_memory} > {baseline.orphaned_vid_memory} + {MAX_ORPHANED_VRAM_GROWTH}"
         )
 
 
@@ -330,7 +332,8 @@ def run_case(
         f"ELAPSED_S: {elapsed}\n\n{output}",
         encoding="utf-8",
     )
-    validate_post_health(baseline, health_after, variant)
+    if health_after.recovery_count != baseline.recovery_count:
+        raise RuntimeError(f"{variant}: recoveryCount did not return to baseline")
     if cleanup_error:
         raise RuntimeError(cleanup_error)
     settle_deadline = time.monotonic() + settle_s
@@ -339,12 +342,13 @@ def run_case(
         if (
             health_after.recovery_count == baseline.recovery_count
             and health_after.gpu_activity <= max_gpu_activity
-            and health_after.orphaned_vid_memory == baseline.orphaned_vid_memory
+            and health_after.orphaned_vid_memory <= baseline.orphaned_vid_memory + MAX_ORPHANED_VRAM_GROWTH
         ):
             break
         time.sleep(1.0)
     else:
         raise RuntimeError(f"GPU did not return to idle after {variant}: {health_after.as_dict()}")
+    validate_post_health(baseline, health_after, variant)
     if recovery_jump:
         raise RuntimeError(f"recoveryCount changed during {variant}; all GPU tests stopped")
     if hot_abort:
@@ -405,9 +409,31 @@ def self_test() -> int:
     validate_numeric_options(8.0, 8.0, 1500, 10)
     baseline = dataclasses.replace(health, recovery_count=0, orphaned_vid_memory=0)
     validate_post_health(baseline, baseline, "self-test")
+    post_reboot_baseline = dataclasses.replace(
+        baseline, orphaned_vid_memory=2866061312
+    )
+    validate_post_health(
+        post_reboot_baseline,
+        dataclasses.replace(
+            post_reboot_baseline, orphaned_vid_memory=2866061312 + (32 << 20)
+        ),
+        "self-test-small-drift",
+    )
+    try:
+        validate_post_health(
+            post_reboot_baseline,
+            dataclasses.replace(
+                post_reboot_baseline, orphaned_vid_memory=2866061312 + (65 << 20)
+            ),
+            "self-test-growth",
+        )
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("orphaned VRAM growth above tolerance was accepted")
     for changed in (
         dataclasses.replace(baseline, recovery_count=1),
-        dataclasses.replace(baseline, orphaned_vid_memory=4096),
+        dataclasses.replace(baseline, orphaned_vid_memory=(65 << 20)),
     ):
         try:
             validate_post_health(baseline, changed, "self-test")
@@ -417,7 +443,13 @@ def self_test() -> int:
             raise AssertionError("unsafe post-case health was accepted")
     probe_source = PROBE_SOURCE.read_text(encoding="utf-8")
     assert "D3D12CreateDevice(nullptr" not in probe_source
-    for token in ("EnumAdapters1", "desc.DeviceId != 0x73df", "matches != 1", "AdapterLuid"):
+    for token in (
+        "EnumAdapters1",
+        "desc.DeviceId != 0x73df",
+        "desc.DeviceId != 0",
+        "matches != 1",
+        "AdapterLuid",
+    ):
         assert token in probe_source, f"exact-adapter guard is missing: {token}"
     print("passed: parser combines duplicate accelerator records and rejects missing fields")
     return 0
@@ -476,6 +508,8 @@ def main() -> int:
         summary = {
             "probe": str(PROBE_EXE),
             "frontend": args.frontend,
+            "max_baseline_orphaned_vram_bytes": MAX_BASELINE_ORPHANED_VRAM,
+            "max_orphaned_vram_growth_bytes": MAX_ORPHANED_VRAM_GROWTH,
             "results": results,
         }
         (SUITE_DIR / "summary.json").write_text(

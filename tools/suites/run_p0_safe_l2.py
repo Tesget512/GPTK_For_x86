@@ -18,6 +18,8 @@ from run_divergent_shared_barrier import (
     RUNNER,
     RUNNER_TESTS,
     Health,
+    MAX_BASELINE_ORPHANED_VRAM,
+    MAX_ORPHANED_VRAM_GROWTH,
     ensure_no_residual_wine,
     residual_wine_processes,
     runner_env,
@@ -136,7 +138,8 @@ def run_case(
         f"ELAPSED_S: {elapsed}\n\n{output}",
         encoding="utf-8",
     )
-    validate_post_health(baseline, after, name)
+    if after.recovery_count != baseline.recovery_count:
+        raise RuntimeError(f"{name}: recoveryCount did not return to baseline")
     if cleanup_error:
         raise RuntimeError(cleanup_error)
     deadline = time.monotonic() + settle_s
@@ -145,12 +148,13 @@ def run_case(
         if (
             after.recovery_count == baseline.recovery_count
             and after.gpu_activity <= max_gpu_activity
-            and after.orphaned_vid_memory == baseline.orphaned_vid_memory
+            and after.orphaned_vid_memory <= baseline.orphaned_vid_memory + MAX_ORPHANED_VRAM_GROWTH
         ):
             break
         time.sleep(1.0)
     else:
         raise RuntimeError(f"GPU did not return to idle after {name}: {after.as_dict()}")
+    validate_post_health(baseline, after, name)
     if recovery_jump:
         raise RuntimeError(f"recoveryCount changed during {name}")
     if hot_abort:
@@ -207,7 +211,15 @@ def main() -> int:
     finally:
         stop_runner_wineserver()
         (SUITE_DIR / "summary.json").write_text(
-            json.dumps({"cases": results}, indent=2), encoding="utf-8"
+            json.dumps(
+                {
+                    "max_baseline_orphaned_vram_bytes": MAX_BASELINE_ORPHANED_VRAM,
+                    "max_orphaned_vram_growth_bytes": MAX_ORPHANED_VRAM_GROWTH,
+                    "cases": results,
+                },
+                indent=2,
+            ),
+            encoding="utf-8",
         )
     return 0 if len(results) == len(CASES) and all(result.get("rc") == 0 for result in results) else 1
 

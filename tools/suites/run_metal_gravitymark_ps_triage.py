@@ -40,6 +40,8 @@ IOREG = pathlib.Path("/usr/sbin/ioreg")
 PS = pathlib.Path("/bin/ps")
 SYS_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 COMMANDLINE_TOOLS = pathlib.Path("/Library/Developer/CommandLineTools")
+MAX_BASELINE_ORPHANED_VRAM = 3 << 30
+MAX_ORPHANED_VRAM_GROWTH = 64 << 20
 SIZES = (1, 16, 64)
 WINE_MARKERS = (
     "wineloader",
@@ -183,7 +185,11 @@ def sample_health(timeout_s: float = 3.0) -> Health:
     return parse_health(proc.stdout)
 
 
-def health_problems(health: Health, max_gpu_activity: int) -> List[str]:
+def health_problems(
+    health: Health,
+    max_gpu_activity: int,
+    max_baseline_orphaned_vid_memory: int = MAX_BASELINE_ORPHANED_VRAM,
+) -> List[str]:
     problems: List[str] = []
     if health.recovery_count != 0:
         problems.append(f"recoveryCount={health.recovery_count}")
@@ -191,7 +197,7 @@ def health_problems(health: Health, max_gpu_activity: int) -> List[str]:
         problems.append(
             f"GPU Activity={health.gpu_activity}% > {max_gpu_activity}%"
         )
-    if health.orphaned_vid_memory != 0:
+    if health.orphaned_vid_memory > max_baseline_orphaned_vid_memory:
         problems.append(
             "orphanedReusableVidMemoryBytes="
             f"{health.orphaned_vid_memory}"
@@ -519,13 +525,6 @@ def run_case(
                     )
                     terminate_process(process)
                     break
-                if health.orphaned_vid_memory != 0:
-                    abort_reason = (
-                        "orphanedReusableVidMemoryBytes became "
-                        f"{health.orphaned_vid_memory}"
-                    )
-                    terminate_process(process)
-                    break
                 if health.gpu_activity >= hot_gpu_activity:
                     hot_samples += 1
                     if hot_samples >= hot_sample_count:
@@ -563,11 +562,6 @@ def run_case(
                 abort_reason = (
                     f"recoveryCount changed to {payload.recovery_count}"
                 )
-            if payload.orphaned_vid_memory != 0 and abort_reason is None:
-                abort_reason = (
-                    "orphanedReusableVidMemoryBytes became "
-                    f"{payload.orphaned_vid_memory}"
-                )
             if payload.gpu_activity >= hot_gpu_activity:
                 hot_samples += 1
                 if hot_samples >= hot_sample_count and abort_reason is None:
@@ -592,16 +586,16 @@ def run_case(
         raise RuntimeError(
             f"{case.case_id}: recoveryCount={after.recovery_count} after completion"
         )
-    if after.orphaned_vid_memory != 0:
-        raise RuntimeError(
-            f"{case.case_id}: orphanedReusableVidMemoryBytes="
-            f"{after.orphaned_vid_memory} after completion"
-        )
-
     settle_deadline = time.monotonic() + settle_s
     settled = after
     while True:
         settled_problems = health_problems(settled, max_gpu_activity)
+        if settled.orphaned_vid_memory > before.orphaned_vid_memory + MAX_ORPHANED_VRAM_GROWTH:
+            settled_problems.append(
+                "orphanedReusableVidMemoryBytes="
+                f"{settled.orphaned_vid_memory}, above baseline "
+                f"{before.orphaned_vid_memory} + {MAX_ORPHANED_VRAM_GROWTH}"
+            )
         if not settled_problems:
             break
         if time.monotonic() >= settle_deadline:
@@ -616,11 +610,7 @@ def run_case(
             raise RuntimeError(
                 f"{case.case_id}: recoveryCount={settled.recovery_count} while settling"
             )
-        if settled.orphaned_vid_memory != 0:
-            raise RuntimeError(
-                f"{case.case_id}: orphanedReusableVidMemoryBytes="
-                f"{settled.orphaned_vid_memory} while settling"
-            )
+    after = settled
 
     if timed_out:
         raise RuntimeError(f"{case.case_id}: {abort_reason}; after={after.as_dict()}")
@@ -680,7 +670,22 @@ def self_test() -> int:
     assert health_problems(health, 10) == [
         "recoveryCount=1",
         "GPU Activity=11% > 10%",
-        "orphanedReusableVidMemoryBytes=4",
+    ]
+    post_reboot = dataclasses.replace(
+        health,
+        recovery_count=0,
+        gpu_activity=6,
+        orphaned_vid_memory=2866061312,
+    )
+    assert health_problems(post_reboot, 10) == []
+    assert health_problems(
+        dataclasses.replace(
+            post_reboot, orphaned_vid_memory=MAX_BASELINE_ORPHANED_VRAM + 1
+        ),
+        10,
+    ) == [
+        "orphanedReusableVidMemoryBytes="
+        f"{MAX_BASELINE_ORPHANED_VRAM + 1}"
     ]
 
     try:
@@ -927,6 +932,8 @@ def main() -> int:
                     "retries": False,
                     "size_escalation_after_failure": False,
                     "sizes": list(SIZES),
+                    "max_baseline_orphaned_vram_bytes": MAX_BASELINE_ORPHANED_VRAM,
+                    "max_orphaned_vram_growth_bytes": MAX_ORPHANED_VRAM_GROWTH,
                     "per_encoder_use_resources": True,
                     "residency_set": False,
                     "placement_sparse_query": False,

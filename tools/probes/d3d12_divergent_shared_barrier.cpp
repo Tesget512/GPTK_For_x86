@@ -22,12 +22,18 @@ create_target_device(ComPtr<ID3D12Device> &device) {
     DXGI_ADAPTER_DESC1 desc{};
     if (FAILED(adapter->GetDesc1(&desc)))
       continue;
-    if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) || desc.VendorId != 0x1002 || desc.DeviceId != 0x73df ||
+    printf("dxgi_adapter[%u]=%04x:%04x name=%ls flags=%#lx\n",
+           index, desc.VendorId, desc.DeviceId, desc.Description,
+           static_cast<unsigned long>(desc.Flags));
+    // Wine's DXGI wrapper reports the verified AMD device as 1002:0000; the exact name remains the identity.
+    if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) || desc.VendorId != 0x1002 ||
+        (desc.DeviceId != 0x73df && desc.DeviceId != 0) ||
         wcscmp(desc.Description, L"AMD Radeon RX 6750 GRE"))
       continue;
     target = adapter;
     matches++;
   }
+  printf("dxgi_matching_adapters=%u\n", matches);
   if (matches != 1 || !target)
     return E_FAIL;
   DXGI_ADAPTER_DESC1 desc{};
@@ -37,7 +43,9 @@ create_target_device(ComPtr<ID3D12Device> &device) {
          desc.VendorId, desc.DeviceId, desc.Description,
          static_cast<unsigned long>(desc.AdapterLuid.LowPart),
          static_cast<unsigned long>(desc.AdapterLuid.HighPart));
-  return D3D12CreateDevice(target.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device));
+  hr = D3D12CreateDevice(target.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device));
+  printf("D3D12CreateDevice(target)=%#lx\n", static_cast<unsigned long>(hr));
+  return hr;
 }
 
 static const char hlsl[] = R"hlsl(
