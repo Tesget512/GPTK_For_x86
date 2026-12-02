@@ -16,6 +16,7 @@ import plistlib
 import re
 import shlex
 import shutil
+import socket
 import sqlite3
 import struct
 import subprocess
@@ -504,6 +505,12 @@ def _build_wine_overlay(
     symlinked per-file, x86_64-unix is copied so dll_dir resolves into the overlay.
     """
     assert_not_protected_app(overlay)
+    if (
+        is_inside_dir(overlay, wine_root)
+        or is_inside_dir(wine_root, overlay)
+        or is_inside_dir(overlay, PORT86_ENGINES_DIR)
+    ):
+        fail(f"refusing unsafe wine overlay path inside Wine/Engines tree: '{overlay}'")
     marker = overlay / WINE_OVERLAY_MARKER
     if marker.is_file():
         try:
@@ -837,9 +844,122 @@ def layer_status(kind: str) -> dict[str, Any]:
     }
 
 
+def _tcp_port_reachable(host: str, port: int, timeout: float = 0.15) -> bool:
+    try:
+        with socket.create_connection((host, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _detect_macos_system_proxy() -> str | None:
+    try:
+        proc = subprocess.run(["/usr/sbin/scutil", "--proxy"], capture_output=True, text=True, timeout=2.0)
+        if proc.returncode != 0:
+            return None
+    except Exception:
+        return None
+    kv: dict[str, str] = {}
+    for line in proc.stdout.splitlines():
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        kv[k.strip()] = v.strip()
+    for prefix in ("HTTPS", "HTTP"):
+        if kv.get(f"{prefix}Enable") == "1":
+            host = kv.get(f"{prefix}Proxy", "")
+            port_s = kv.get(f"{prefix}Port", "")
+            if host and port_s.isdigit():
+                port = int(port_s)
+                if _tcp_port_reachable(host, port, 0.2):
+                    return f"http://{host}:{port}"
+    return None
+
+
+def _preferred_proxy_url() -> str | None:
+    for key in ("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "ALL_PROXY", "all_proxy"):
+        val = os.environ.get(key, "").strip()
+        if val:
+            return val
+    sys_proxy = _detect_macos_system_proxy()
+    if sys_proxy:
+        return sys_proxy
+    if _tcp_port_reachable("127.0.0.1", 7890, 0.15):
+        return DEFAULT_CLASH_PROXY
+    return None
+
+
+def _resolve_proxy_candidates() -> list[str | None]:
+    pref = _preferred_proxy_url()
+    return [pref, None] if pref else [None]
+
+
+def _inject_proxy_env(env: dict[str, str]) -> str | None:
+    pref = _preferred_proxy_url()
+    if pref:
+        for key in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY"):
+            env.setdefault(key, pref)
+    return pref
+
+
+def _emit_progress(step: int, total: int, message: str) -> None:
+    print(f"PORT86_PROGRESS:{step}/{max(1, total)}:{message}", file=sys.stderr, flush=True)
+
+
+def _run_streaming_to_stderr(
+    cmd: list[str],
+    *,
+    env: dict[str, str],
+    timeout: float = 600.0,
+) -> tuple[int, str]:
+    proc = subprocess.Popen(
+        cmd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+        bufsize=1,
+    )
+    tail_buf: list[str] = []
+    tail_chars = 0
+    deadline = time.monotonic() + timeout
+    assert proc.stdout is not None
+    try:
+        while True:
+            if time.monotonic() > deadline:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                return 124, "".join(tail_buf)[-4000:]
+            line = proc.stdout.readline()
+            if line == "":
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+                continue
+            cleaned = line.rstrip("\r\n")
+            if cleaned:
+                print(cleaned, file=sys.stderr, flush=True)
+                tail_buf.append(cleaned + "\n")
+                tail_chars += len(cleaned) + 1
+                while tail_chars > 8000 and len(tail_buf) > 1:
+                    removed = tail_buf.pop(0)
+                    tail_chars -= len(removed)
+    finally:
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+    rc = proc.wait()
+    return rc, "".join(tail_buf)[-4000:]
+
+
 def _github_json(url: str) -> Any:
     last_err: Exception | None = None
-    for proxy in (None, DEFAULT_CLASH_PROXY):
+    for proxy in _resolve_proxy_candidates():
         handlers: list[Any] = [urllib.request.ProxyHandler({"http": proxy, "https": proxy} if proxy else {})]
         opener = urllib.request.build_opener(*handlers)
         req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "gptk-x86"})
@@ -854,7 +974,7 @@ def _github_json(url: str) -> Any:
 
 def _download_url(url: str, dest: Path) -> None:
     last_err: Exception | None = None
-    for proxy in (None, DEFAULT_CLASH_PROXY):
+    for proxy in _resolve_proxy_candidates():
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy} if proxy else {}))
         req = urllib.request.Request(url, headers={"User-Agent": "gptk-x86"})
         try:
@@ -3225,7 +3345,7 @@ def _ensure_open_cjk_fonts() -> list[dict[str, str]]:
             last_err = ""
             downloaded = False
             for url in urls:
-                for proxy in (None, DEFAULT_CLASH_PROXY):
+                for proxy in _resolve_proxy_candidates():
                     try:
                         via = f" via {proxy}" if proxy else ""
                         eprint(f"Downloading open-source CJK font {filename}{via}...")
@@ -3897,13 +4017,13 @@ def _clone_prefix_impl(
     cow_used = True
     proc = subprocess.run(["/bin/cp", "-cRP", str(src), str(dest)], capture_output=True, text=True, timeout=300)
     if proc.returncode != 0:
-        if dest.is_dir():
-            shutil.rmtree(dest, ignore_errors=True)
+        if dest.is_dir() or dest.is_symlink():
+            safe_remove_tree(dest)
         cow_used = False
         fallback = subprocess.run(["/bin/cp", "-RP", str(src), str(dest)], capture_output=True, text=True, timeout=300)
         if fallback.returncode != 0:
-            if dest.is_dir():
-                shutil.rmtree(dest, ignore_errors=True)
+            if dest.is_dir() or dest.is_symlink():
+                safe_remove_tree(dest)
             detail = fallback.stderr.strip() or proc.stderr.strip() or f"cp exited {fallback.returncode}"
             fail(f"failed to clone prefix: {detail}")
 
@@ -4110,10 +4230,12 @@ def _kill_stuck_redistributables(
     killed_pids: list[int] = []
     redist_re = re.compile(r"(vc_redist|vcredist|dxsetup|dxwebsetup|msiexec|ndp4|dotnetfx)", re.IGNORECASE)
     marker = f"CX_BOTTLE={crossover_bottle.name}" if crossover_bottle is not None else f"WINEPREFIX={target_root}"
+    marker_re = re.compile(rf"(?:^|\s){re.escape(marker)}(?:\s|$)")
+    self_pids = {os.getpid(), os.getppid()}
     try:
         ps = subprocess.run(["ps", "eww", "-axo", "pid=,command="], capture_output=True, text=True, timeout=5)
         for line in ps.stdout.splitlines():
-            if marker not in line or not redist_re.search(line):
+            if not marker_re.search(line) or not redist_re.search(line):
                 continue
             parts = line.strip().split(None, 1)
             if not parts:
@@ -4122,7 +4244,7 @@ def _kill_stuck_redistributables(
                 pid = int(parts[0])
             except ValueError:
                 continue
-            if pid == os.getpid():
+            if pid in self_pids:
                 continue
             try:
                 os.kill(pid, 15)
@@ -4191,7 +4313,7 @@ def _find_or_download_winetricks(download_if_missing: bool = True) -> tuple[Path
     tmp_dst = PORT86_BIN_DIR / "winetricks.tmp"
     content: bytes | None = None
     last_err = ""
-    for proxy in (None, DEFAULT_CLASH_PROXY):
+    for proxy in _resolve_proxy_candidates():
         try:
             handlers = [urllib.request.ProxyHandler({"https": proxy, "http": proxy})] if proxy else []
             opener = urllib.request.build_opener(*handlers)
@@ -4245,9 +4367,9 @@ def _apply_winetricks_prefix(
     presets_applied = list(meta.get("presets_applied", [])) if isinstance(meta.get("presets_applied"), list) else []
 
     _, ws, env = _prefix_base_env(wine_root, prefix)
-    if not env.get("https_proxy") and not env.get("HTTPS_PROXY"):
-        # Keep existing env; winetricks respects http_proxy/https_proxy when configured.
-        pass
+    used_proxy = _inject_proxy_env(env)
+    if used_proxy:
+        eprint(f"[winetricks] using proxy: {used_proxy}")
 
     verbs_to_run = [v for v in wanted if force or v not in applied_set]
     deps = _check_winetricks_deps(env)
@@ -4281,23 +4403,23 @@ def _apply_winetricks_prefix(
     for idx, verb in enumerate(wanted, start=1):
         if verb in applied_set and not force:
             skipped_now.append(verb)
-            eprint(f"[winetricks {idx}/{total_verbs}] skip already installed: {verb}")
+            _emit_progress(idx, total_verbs, f"skip already installed: {verb}")
             continue
-        eprint(f"[winetricks {idx}/{total_verbs}] installing {verb}...")
-        proc = subprocess.run([str(wt_path), "-q", verb], env=env, capture_output=True, text=True, timeout=600)
+        _emit_progress(idx, total_verbs, f"winetricks: installing {verb}...")
+        rc, tail_out = _run_streaming_to_stderr([str(wt_path), "-q", verb], env=env, timeout=600)
         _wait_wineserver(ws, env, timeout=20.0)
-        if proc.returncode == 0:
-            eprint(f"[winetricks {idx}/{total_verbs}] completed: {verb}")
+        if rc == 0:
+            _emit_progress(idx, total_verbs, f"winetricks: completed {verb}")
             installed_now.append(verb)
             if verb not in already:
                 already.append(verb)
             applied_set.add(verb)
         else:
-            eprint(f"[winetricks {idx}/{total_verbs}] failed: {verb} (rc={proc.returncode})")
+            eprint(f"[winetricks {idx}/{total_verbs}] failed: {verb} (rc={rc})")
             failed_verbs.append({
                 "verb": verb,
-                "returncode": proc.returncode,
-                "output": (proc.stderr or proc.stdout)[-1000:],
+                "returncode": rc,
+                "output": tail_out[-1000:],
             })
 
     if preset and preset not in ("none", "") and not failed_verbs and preset not in presets_applied:
@@ -4502,8 +4624,8 @@ def _read_counted_lnk_string(data: bytes, offset: int, is_unicode: bool) -> tupl
     raw = data[offset : offset + byte_len]
     offset += byte_len
     if is_unicode:
-        return raw.decode("utf-16-le", errors="replace"), offset
-    return raw.decode("cp1252", errors="replace"), offset
+        return raw.decode("utf-16-le", errors="replace").replace("\x00", ""), offset
+    return raw.decode("cp1252", errors="replace").replace("\x00", ""), offset
 
 
 def _read_cstr_ascii(data: bytes, start: int, end: int) -> str:
@@ -4511,7 +4633,7 @@ def _read_cstr_ascii(data: bytes, start: int, end: int) -> str:
         return ""
     nul = data.find(b"\x00", start, end)
     chunk = data[start : (nul if nul != -1 else end)]
-    return chunk.decode("cp1252", errors="replace")
+    return chunk.decode("cp1252", errors="replace").replace("\x00", "")
 
 
 def _read_cstr_utf16(data: bytes, start: int, end: int) -> str:
@@ -4520,9 +4642,9 @@ def _read_cstr_utf16(data: bytes, start: int, end: int) -> str:
     pos = start
     while pos + 1 < end and pos + 1 < len(data):
         if data[pos : pos + 2] == b"\x00\x00":
-            return data[start:pos].decode("utf-16-le", errors="replace")
+            return data[start:pos].decode("utf-16-le", errors="replace").replace("\x00", "")
         pos += 2
-    return data[start:min(end, len(data))].decode("utf-16-le", errors="replace")
+    return data[start:min(end, len(data))].decode("utf-16-le", errors="replace").replace("\x00", "")
 
 
 def parse_lnk_file(lnk_path: Path, drive_c: Path | None = None) -> dict[str, Any]:
@@ -4584,6 +4706,12 @@ def parse_lnk_file(lnk_path: Path, drive_c: Path | None = None) -> dict[str, Any
         target_win = work_dir.rstrip("\\") + "\\" + rel_path.lstrip("\\")
     elif rel_path:
         target_win = rel_path
+
+    target_win = target_win.replace("\x00", "").strip()
+    work_dir = work_dir.replace("\x00", "").strip()
+    arguments = arguments.replace("\x00", "").strip()
+    icon_loc = icon_loc.replace("\x00", "").strip()
+    name_str = name_str.replace("\x00", "").strip()
 
     target_host: str | None = None
     if drive_c is not None and target_win:
@@ -4952,12 +5080,16 @@ def _init_prefix_impl(
     assert_not_protected_app(prefix)
     prefix.mkdir(parents=True, exist_ok=True)
     runner, ws, env = _prefix_base_env(wine_root, prefix)
+    will_wt = preset in ("app", "game") and not no_winetricks
+    total_steps = 4 if will_wt else 3
+
+    _emit_progress(1, total_steps, "Initializing Wine prefix (wineboot -u)...")
     boot_env = dict(env)
     boot_env["WINEDLLOVERRIDES"] = "mscoree,mshtml="
-    proc = subprocess.run([str(runner), "wineboot", "-u"], env=boot_env, capture_output=True, text=True, timeout=120)
+    rc_boot, boot_tail = _run_streaming_to_stderr([str(runner), "wineboot", "-u"], env=boot_env, timeout=120)
     _wait_wineserver(ws, boot_env, timeout=30.0)
-    if proc.returncode != 0 and not (prefix / "system.reg").is_file():
-        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+    if rc_boot != 0 and not (prefix / "system.reg").is_file():
+        detail = boot_tail.strip() or f"exit {rc_boot}"
         fail(f"wineboot -u failed: {detail}")
 
     _write_prefix_meta(
@@ -4978,6 +5110,7 @@ def _init_prefix_impl(
     dpi_res: dict[str, Any] | None = None
     wt_res: dict[str, Any] | None = None
 
+    _emit_progress(2, total_steps, "Configuring fonts, smoothing & DPI...")
     should_cjk = bool(cjk_fonts or preset in ("app", "game"))
     if should_cjk:
         cjk_res = _apply_cjk_fonts_target(target_root=prefix, wine_root=wine_root, dpi=dpi, mode=effective_mode, smooth=font_smooth)
@@ -4986,9 +5119,11 @@ def _init_prefix_impl(
         if dpi is not None:
             dpi_res = _apply_dpi_target(target_root=prefix, dpi=dpi, wine_root=wine_root)
 
-    if preset in ("app", "game") and not no_winetricks:
+    if will_wt:
+        _emit_progress(3, total_steps, f"Running winetricks preset ({preset})...")
         wt_res = _apply_winetricks_prefix(prefix=prefix, wine_root=wine_root, preset=preset)
 
+    _emit_progress(total_steps, total_steps, "Prefix initialization complete")
     summary = _inspect_single_prefix(prefix)
     return {
         "ok": True if wt_res is None else wt_res.get("ok", True),
@@ -5373,12 +5508,18 @@ def cmd_prefix(args: argparse.Namespace) -> int:
             try:
                 sys.stdout.flush()
                 os.dup2(2, 1)
-                rc = cmd_run(run_ns)
+                try:
+                    rc = cmd_run(run_ns)
+                except SystemExit as exc:
+                    rc = exc.code if isinstance(exc.code, int) else 1
             finally:
                 os.dup2(saved_out, 1)
                 os.close(saved_out)
         else:
-            rc = cmd_run(run_ns)
+            try:
+                rc = cmd_run(run_ns)
+            except SystemExit as exc:
+                rc = exc.code if isinstance(exc.code, int) else 1
         if mode == "wine" and wine_root is not None:
             _, ws, base_env = _prefix_base_env(wine_root, root)
             _wait_wineserver(ws, base_env, timeout=15.0)

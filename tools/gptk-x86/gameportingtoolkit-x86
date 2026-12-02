@@ -8,7 +8,6 @@ here=$(cd "$(dirname "$0")" && pwd)
 gptk="$here/gptk-x86"
 [ -x "$gptk" ] || { echo "gameportingtoolkit-x86: missing $gptk" >&2; exit 1; }
 
-opts=""
 usage() {
   cat >&2 <<'EOF'
 Usage: gameportingtoolkit-x86 [options] <bottle-or-prefix> <program.exe> [args...]
@@ -27,7 +26,6 @@ EOF
 }
 
 wine_root=${GPTK_X86_WINE:-}
-set -- "$@"
 # Parse wrapper options up to <bottle-or-prefix>
 opt_hud=""
 opt_metalfx=""
@@ -71,16 +69,16 @@ if [ -f "$target/cxbottle.conf" ] || [ -f "$cx_bottles/$target/cxbottle.conf" ];
   is_crossover=1
 fi
 
-set -- "$@"
+set -- -- "$@"
+[ -z "$opt_dry_run" ] || set -- "$opt_dry_run" "$@"
+[ -z "$opt_gpu_errors" ] || set -- "$opt_gpu_errors" "$@"
+[ -z "$opt_no_dxr" ] || set -- "$opt_no_dxr" "$@"
+[ -z "$opt_cache_dir" ] || set -- --cache-dir "$opt_cache_dir" "$@"
+[ -z "$opt_metalfx" ] || set -- "$opt_metalfx" "$@"
+[ -z "$opt_hud" ] || set -- "$opt_hud" "$@"
+
 if [ "$is_crossover" -eq 1 ]; then
-  exec "$gptk" run --crossover "$target" \
-    ${opt_hud:+"$opt_hud"} \
-    ${opt_metalfx:+"$opt_metalfx"} \
-    ${opt_cache_dir:+--cache-dir "$opt_cache_dir"} \
-    ${opt_no_dxr:+"$opt_no_dxr"} \
-    ${opt_gpu_errors:+"$opt_gpu_errors"} \
-    ${opt_dry_run:+"$opt_dry_run"} \
-    -- "$@"
+  exec "$gptk" run --crossover "$target" "$@"
 fi
 
 if [ -z "$wine_root" ]; then
@@ -107,11 +105,4 @@ fi
   exit 1
 }
 
-exec "$gptk" run --wine "$wine_root" --prefix "$target" \
-  ${opt_hud:+"$opt_hud"} \
-  ${opt_metalfx:+"$opt_metalfx"} \
-  ${opt_cache_dir:+--cache-dir "$opt_cache_dir"} \
-  ${opt_no_dxr:+"$opt_no_dxr"} \
-  ${opt_gpu_errors:+"$opt_gpu_errors"} \
-  ${opt_dry_run:+"$opt_dry_run"} \
-  -- "$@"
+exec "$gptk" run --wine "$wine_root" --prefix "$target" "$@"
