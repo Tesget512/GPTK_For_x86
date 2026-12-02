@@ -3174,44 +3174,108 @@ def _check_winetricks_deps(env: dict[str, str] | None = None) -> dict[str, Any]:
     }
 
 
+def _shortcut_dict_from_candidate(title: str, cand: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "lnk_path": "",
+        "title": title,
+        "name": title,
+        "target_win_path": cand.get("windows_path") or cand["path"],
+        "target_host_path": cand["path"],
+        "working_dir": cand.get("windows_workdir") or "",
+        "arguments": "",
+        "icon_location": "",
+    }
+
+
 def _discover_install_apps_since(
     root: Path,
     before_lnks: set[str],
     before_pf: set[str],
     *,
+    started_at: float | None = None,
     fallback_all: bool = False,
-) -> tuple[list[dict[str, Any]], int]:
+) -> tuple[list[dict[str, Any]], int, bool]:
     drive_c = root / "drive_c"
     after_lnks = _find_lnk_files(drive_c)
-    new_lnks = [p for p in after_lnks if str(p) not in before_lnks]
-    discovered = _scan_shortcuts_impl(drive_c, lnk_paths=new_lnks) if new_lnks else []
+    all_shortcuts = _scan_shortcuts_impl(drive_c, lnk_paths=after_lnks) if after_lnks else []
+
+    matched_shortcuts: list[dict[str, Any]] = []
+    for sc in all_shortcuts:
+        lnk_p = sc.get("lnk_path") or ""
+        is_new = bool(lnk_p) and lnk_p not in before_lnks
+        is_updated = False
+        if started_at is not None:
+            try:
+                if lnk_p and Path(lnk_p).stat().st_mtime >= started_at:
+                    is_updated = True
+            except OSError:
+                pass
+            host_exe = sc.get("target_host_path") or ""
+            if not is_updated and host_exe:
+                try:
+                    if Path(host_exe).stat().st_mtime >= started_at:
+                        is_updated = True
+                except OSError:
+                    pass
+        if is_new or is_updated:
+            matched_shortcuts.append(sc)
+
+    if matched_shortcuts:
+        return matched_shortcuts, len(matched_shortcuts), False
+
     pf_dirs = [drive_c / "Program Files", drive_c / "Program Files (x86)"]
-    if not discovered:
-        new_dirs: list[Path] = []
-        for pfd in pf_dirs:
-            if pfd.is_dir():
-                for c in sorted(pfd.iterdir()):
-                    if c.is_dir() and str(c) not in before_pf:
-                        new_dirs.append(c)
-        for nd in new_dirs:
-            scan = scan_folder_executables(nd, prefix_root=root, max_depth=4)
-            if scan["recommended"]:
-                rec = scan["recommended"]
-                discovered.append(
-                    {
-                        "lnk_path": "",
-                        "title": nd.name,
-                        "name": nd.name,
-                        "target_win_path": rec.get("windows_path") or rec["path"],
-                        "target_host_path": rec["path"],
-                        "working_dir": rec.get("windows_workdir") or "",
-                        "arguments": "",
-                        "icon_location": "",
-                    }
-                )
-    if not discovered and fallback_all and after_lnks:
-        discovered = _scan_shortcuts_impl(drive_c, lnk_paths=after_lnks)
-    return discovered, len(new_lnks)
+    discovered: list[dict[str, Any]] = []
+    seen_targets: set[str] = set()
+
+    for pfd in pf_dirs:
+        if not pfd.is_dir():
+            continue
+        for c in sorted(pfd.iterdir()):
+            if not c.is_dir():
+                continue
+            is_new_dir = str(c) not in before_pf
+            scan = scan_folder_executables(c, prefix_root=root, max_depth=4)
+            chosen: dict[str, Any] | None = None
+            if is_new_dir:
+                chosen = scan.get("recommended")
+            elif started_at is not None:
+                for cand in scan.get("candidates") or []:
+                    try:
+                        if Path(cand["path"]).stat().st_mtime >= started_at:
+                            chosen = cand
+                            break
+                    except OSError:
+                        pass
+            if chosen:
+                target_key = chosen.get("windows_path") or chosen["path"]
+                if target_key not in seen_targets:
+                    seen_targets.add(target_key)
+                    discovered.append(_shortcut_dict_from_candidate(c.name, chosen))
+
+    if discovered:
+        return discovered, 0, False
+
+    if fallback_all:
+        if all_shortcuts:
+            return all_shortcuts, 0, True
+        fallback_apps: list[dict[str, Any]] = []
+        for parent_dir in pf_dirs + [drive_c / "Port86Apps"]:
+            if not parent_dir.is_dir():
+                continue
+            for c in sorted(parent_dir.iterdir()):
+                if not c.is_dir():
+                    continue
+                scan = scan_folder_executables(c, prefix_root=root, max_depth=4)
+                rec = scan.get("recommended")
+                if rec:
+                    target_key = rec.get("windows_path") or rec["path"]
+                    if target_key not in seen_targets:
+                        seen_targets.add(target_key)
+                        fallback_apps.append(_shortcut_dict_from_candidate(c.name, rec))
+        if fallback_apps:
+            return fallback_apps, 0, True
+
+    return [], 0, False
 
 
 def _kill_stuck_redistributables(
@@ -4411,10 +4475,18 @@ def cmd_prefix(args: argparse.Namespace) -> int:
             if pfd.is_dir():
                 before_pf.update(str(c) for c in pfd.iterdir() if c.is_dir())
 
+        install_started_at = time.time() - 1.0
         snapshot_path = root / INSTALL_SNAPSHOT_NAME
         try:
             snapshot_path.write_text(
-                json.dumps({"before_lnks": sorted(before_lnks), "before_pf": sorted(before_pf)}, indent=2) + "\n",
+                json.dumps(
+                    {
+                        "before_lnks": sorted(before_lnks),
+                        "before_pf": sorted(before_pf),
+                        "install_started_at": install_started_at,
+                    },
+                    indent=2,
+                ) + "\n",
                 encoding="utf-8",
             )
         except OSError:
@@ -4479,7 +4551,13 @@ def cmd_prefix(args: argparse.Namespace) -> int:
             _, ws, base_env = _prefix_base_env(wine_root, root)
             _wait_wineserver(ws, base_env, timeout=15.0)
 
-        discovered, new_lnk_count = _discover_install_apps_since(root, before_lnks, before_pf, fallback_all=False)
+        discovered, new_lnk_count, is_fallback = _discover_install_apps_since(
+            root,
+            before_lnks,
+            before_pf,
+            started_at=install_started_at,
+            fallback_all=(rc == 0),
+        )
         try:
             snapshot_path.unlink(missing_ok=True)
         except OSError:
@@ -4490,6 +4568,7 @@ def cmd_prefix(args: argparse.Namespace) -> int:
             "installer_exit_code": rc,
             "root": str(root),
             "new_lnk_count": new_lnk_count,
+            "is_fallback": is_fallback,
             "init_result": init_res,
             "discovered_apps": discovered,
         }
@@ -4504,19 +4583,30 @@ def cmd_prefix(args: argparse.Namespace) -> int:
         snapshot_path = root / INSTALL_SNAPSHOT_NAME
         before_lnks: set[str] = set()
         before_pf: set[str] = set()
+        started_at: float | None = None
         if snapshot_path.is_file():
             try:
                 snap = json.loads(snapshot_path.read_text(encoding="utf-8"))
                 before_lnks = set(snap.get("before_lnks") or [])
                 before_pf = set(snap.get("before_pf") or [])
+                raw_ts = snap.get("install_started_at")
+                if isinstance(raw_ts, (int, float)):
+                    started_at = float(raw_ts)
             except Exception:
                 pass
-        discovered, new_lnk_count = _discover_install_apps_since(root, before_lnks, before_pf, fallback_all=True)
+        discovered, new_lnk_count, is_fallback = _discover_install_apps_since(
+            root,
+            before_lnks,
+            before_pf,
+            started_at=started_at,
+            fallback_all=True,
+        )
         payload = {
             "ok": True,
             "installer_exit_code": 0,
             "root": str(root),
             "new_lnk_count": new_lnk_count,
+            "is_fallback": is_fallback,
             "discovered_apps": discovered,
         }
         print(json.dumps(payload, indent=2, ensure_ascii=False))
