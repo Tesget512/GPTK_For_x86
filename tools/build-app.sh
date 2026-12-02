@@ -110,14 +110,17 @@ ZIP_PATH="$DIST_ROOT/$ZIP_NAME"
 
 mkdir -p "$DIST_ROOT" "$TOOLS_DIR/bin"
 
-echo "[1/6] Compiling gptk-x86-doctor (x86_64)..."
+echo "[1/7] Building Steam wrapper and WoW64 probe..."
+"$REPO_ROOT/tools/build-steam-tools.sh" "$REPO_ROOT/build/tools/steam"
+
+echo "[2/7] Compiling gptk-x86-doctor (x86_64)..."
 PATH="$SYS_PATH" xcrun -sdk macosx clang -Wall -Wextra -Werror -O2 -arch x86_64 -fobjc-arc \
   -framework Foundation -framework Metal -framework MetalFX -framework IOKit -framework CoreFoundation \
   "$TOOLS_DIR/src/gptk_x86_doctor.m" \
   -o "$TOOLS_DIR/bin/gptk-x86-doctor"
 PATH="$SYS_PATH" codesign --force -s - "$TOOLS_DIR/bin/gptk-x86-doctor"
 
-echo "[2/6] Building Port86 SwiftUI release binary (x86_64)..."
+echo "[3/7] Building Port86 SwiftUI release binary (x86_64)..."
 (
   cd "$APP_SRC"
   PATH="$SYS_PATH" xcrun -sdk macosx swift build -c release --arch x86_64
@@ -125,16 +128,17 @@ echo "[2/6] Building Port86 SwiftUI release binary (x86_64)..."
 SWIFT_BIN=$(cd "$APP_SRC" && PATH="$SYS_PATH" xcrun -sdk macosx swift build -c release --arch x86_64 --show-bin-path)/Port86
 [ -x "$SWIFT_BIN" ] || { echo "build-app: missing built executable $SWIFT_BIN" >&2; exit 1; }
 
-echo "[3/6] Generating AppIcon.icns..."
+echo "[4/7] Generating AppIcon.icns..."
 TMP_ICON=$(mktemp -d "${TMPDIR:-/tmp}/port86-icon.XXXXXX")
 trap 'rm -rf "$TMP_ICON"' EXIT
 PATH="$SYS_PATH" xcrun -sdk macosx swift "$REPO_ROOT/tools/make-app-icon.swift" "$TMP_ICON/AppIcon.icns"
 
-echo "[4/6] Assembling ${APP_BUNDLE}..."
+echo "[5/7] Assembling ${APP_BUNDLE}..."
 rm -rf "$APP_BUNDLE"
 mkdir -p \
   "$APP_BUNDLE/Contents/MacOS" \
   "$APP_BUNDLE/Contents/Resources/bin" \
+  "$APP_BUNDLE/Contents/Resources/bin/steam-wrapper" \
   "$APP_BUNDLE/Contents/Resources/runtime/x86_64-windows" \
   "$APP_BUNDLE/Contents/Resources/runtime/x86_64-unix" \
   "$APP_BUNDLE/Contents/Resources/share"
@@ -146,6 +150,11 @@ cp -p "$TMP_ICON/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 cp -p "$TOOLS_DIR/gptk-x86" "$APP_BUNDLE/Contents/Resources/bin/gptk-x86"
 cp -p "$TOOLS_DIR/gameportingtoolkit-x86" "$APP_BUNDLE/Contents/Resources/bin/gameportingtoolkit-x86"
 cp -p "$TOOLS_DIR/bin/gptk-x86-doctor" "$APP_BUNDLE/Contents/Resources/bin/gptk-x86-doctor"
+rm -rf "$APP_BUNDLE/Contents/Resources/bin/port86_core"
+cp -R "$TOOLS_DIR/port86_core" "$APP_BUNDLE/Contents/Resources/bin/port86_core"
+cp -p "$REPO_ROOT/build/tools/steam/steamwebhelper-wrapper32.exe" "$APP_BUNDLE/Contents/Resources/bin/steam-wrapper/"
+cp -p "$REPO_ROOT/build/tools/steam/steamwebhelper-wrapper64.exe" "$APP_BUNDLE/Contents/Resources/bin/steam-wrapper/"
+cp -p "$REPO_ROOT/build/tools/steam/port86-wow64-probe32.exe" "$APP_BUNDLE/Contents/Resources/bin/steam-wrapper/"
 chmod 755 \
   "$APP_BUNDLE/Contents/Resources/bin/gptk-x86" \
   "$APP_BUNDLE/Contents/Resources/bin/gameportingtoolkit-x86" \
@@ -253,7 +262,7 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-echo "[5/6] Ad-hoc signing inner Mach-O binaries and app bundle (inside-out)..."
+echo "[6/7] Ad-hoc signing inner Mach-O binaries and app bundle (inside-out)..."
 PATH="$SYS_PATH" codesign --force -s - "$APP_BUNDLE/Contents/Resources/bin/gptk-x86-doctor"
 PATH="$SYS_PATH" codesign --force -s - "$APP_BUNDLE/Contents/Resources/runtime/x86_64-unix/winemetal.so"
 PATH="$SYS_PATH" codesign --force -s - "$APP_BUNDLE"
@@ -261,7 +270,7 @@ PATH="$SYS_PATH" codesign --verify --strict "$APP_BUNDLE/Contents/Resources/bin/
 PATH="$SYS_PATH" codesign --verify --strict "$APP_BUNDLE/Contents/Resources/runtime/x86_64-unix/winemetal.so"
 PATH="$SYS_PATH" codesign --verify --deep --strict "$APP_BUNDLE"
 
-echo "[6/6] Packaging $ZIP_PATH..."
+echo "[7/7] Packaging $ZIP_PATH..."
 rm -f "$ZIP_PATH" "${ZIP_PATH}.sha256"
 ditto -c -k --sequesterRsrc --keepParent "$APP_BUNDLE" "$ZIP_PATH"
 (
