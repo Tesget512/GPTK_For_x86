@@ -4,7 +4,7 @@
 >
 > **Architecture**: Direct-to-Metal `D3D12` / `D3D11` / `D3D10` / `DXGI` translation (`D3DMetal-x86`, forked from `dttdrv/mullion`) running under CrossOver 26.3 isolated `CX_ROOT` overlay (`CX_GRAPHICS_BACKEND=dxvk` -> `lib/vkd3d-proton`) or pluggable standalone Wine (Gcenx `macOS_Wine_builds` / custom `WINEPREFIX`), managed via `gptk-x86` CLI and **`Port86.app`** (`com.tesget512.port86`).
 >
-> **AIRCONV_VERSION**: `134` (`engine/mullion/src/airconv/airconv_public.h`, HEAD `ca7ae45`)
+> **AIRCONV_VERSION**: `135` (`engine/mullion/src/airconv/airconv_public.h`, HEAD `b0d397d`)
 
 ---
 
@@ -14,10 +14,14 @@
 - **Primary Workspace Repo** (`/Users/tesget/Documents/GPTK_For_x86`, branch `main`):
   - Contains `tools/gptk-x86/`, `tools/probes/`, `tools/suites/`, `AGENTS.md`, `PLAN.md`, `PROGRESS.md`, `docs/UPSTREAM_PR_PLAN.md`; the SwiftUI frontend `Port86` (`com.tesget512.port86`) is split into its own repository (`Tesget512/Port86`, MIT License), and `engine/` is gitignored.
 - **Engine Sub-Repo** (`engine/mullion`, forked from `https://github.com/dttdrv/mullion.git`, License: `LGPL-2.1`):
-  - Active branch: `x86-d3dmetal` at **`ca7ae45`** (`fix(d3d12,airconv): parallelize pipeline stats, fix void-VS PSO, enable Metal 3.1 buffer coherency (v134)`).
+  - Active branch: `x86-d3dmetal` at **`b0d397d`** (`fix(airconv): reject cyclic and helper implicit SIMD barriers`).
   - Upstream baseline (`origin/main`): `11e77a8` (`Merge pull request #336 from cyyever/perf/move-format-stream-result`).
-  - Divergence `11e77a8..ca7ae45`: **21 non-merge commits**, **`66 files changed, 4675 insertions(+), 466 deletions(-)`**.
+  - Divergence `11e77a8..b0d397d`: **25 commits**, **`70 files changed, 5057 insertions(+), 494 deletions(-)`**.
   - See [docs/UPSTREAM_PR_PLAN.md](UPSTREAM_PR_PLAN.md) for the 5-PR zero-overlap upstream split blueprint (`[A]`) vs downstream `[B]` boundary.
+- **Current `v135` AIR Safety Note**:
+  - `23df801` raises `AIRCONV_VERSION` to `135` and proves implicit SIMD execution barriers remain on uniform entry paths. `b0d397d` completes the gate: only AIR kernels may receive the implicit barrier, the store block must be acyclic, and it must postdominate entry. Natural loops, irreducible cycles, divergent branches, and helper functions are skipped; explicit `air.wg.barrier` synchronization is preserved.
+  - Host CFG coverage reports `0 wrong results`. Offline AIR evidence keeps `air.simdgroup.barrier` in `uniform.v135.ll` and omits it from `divergent.v135.ll`, while retaining the explicit workgroup barrier.
+  - The prior v135 divergent live probe returned correct values and process `rc=0`, but global `GPU Activity` and orphaned-VRAM readings later identified an external Microsoft Edge GPU submitter rather than a Wine process. Crash-safe runners now persist every preflight/sample/settle event with `fLastSubmissionPID` process attribution. This is evidence-quality hardening, not a claim that the AMD driver boundary is resolved.
 - **Historical `v133 -> v134` Note**:
   - `ca7ae45` (`v134`) added 4 `[A]` spec fixes (parallel 256-thread `sum_pipeline_statistics` + 56 B `mullion_draw_statistics`, wave-reduced DXBC `PSInvocations`, positionless `void` VS `rasterization_enabled = false`, and Metal 3.1 `air.atomic.global` + `air.atomic.fence`).
   - `TD-04` (`gptk-x86` `AIRCONV_VERSION` sync & `package-release.sh` staging) is **resolved** (`AIRCONV_VERSION = 134`, `package-release.sh` delegates staging to `tools/build-runtime.sh --skip-build`).

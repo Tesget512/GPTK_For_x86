@@ -7,7 +7,7 @@
 > **三仓库协作架构**
 > - **主仓库与工具链（`GPTK_For_x86`，`GPL-3.0`）**：[github.com/Tesget512/GPTK_For_x86](https://github.com/Tesget512/GPTK_For_x86) —— 包含 `gptk-x86` 命令行工具、`gptk-x86-doctor` 硬件探针、CrossOver `CX_ROOT` 隔离覆盖层安装器、可插拔独立 Wine 启动器、L1/L2 回归探针、套件测试脚本、微基准与技术文档。
 > - **独立图形界面前端（`Port86`，`MIT`）**：[github.com/Tesget512/Port86](https://github.com/Tesget512/Port86) —— 原生 `x86_64` SwiftUI 控制中心（`Port86.app`，Bundle ID `com.tesget512.port86`），已通过 `git subtree split` 拆仓独立维护，主仓库不再保留重复代码副本。
-> - **转译引擎分支（`engine/mullion`，`LGPL-2.1`）**：[github.com/Tesget512/mullion](https://github.com/Tesget512/mullion)（`x86-d3dmetal` 分支，`ca7ae45`，Fork 自 [`dttdrv/mullion`](https://github.com/dttdrv/mullion)）—— 核心 Direct3D-to-Metal 转译 DLLs、`winemetal.so` Unix thunk 以及 `airconv` DXBC/DXIL → AIR 编译器（`AIRCONV_VERSION=134`）。
+> - **转译引擎分支（`engine/mullion`，`LGPL-2.1`）**：[github.com/Tesget512/mullion](https://github.com/Tesget512/mullion)（`x86-d3dmetal` 分支，`b0d397d`，Fork 自 [`dttdrv/mullion`](https://github.com/dttdrv/mullion)）—— 核心 Direct3D-to-Metal 转译 DLLs、`winemetal.so` Unix thunk 以及 `airconv` DXBC/DXIL → AIR 编译器（`AIRCONV_VERSION=135`）。
 
 ---
 
@@ -19,11 +19,12 @@
 3. 非苹果离散 AMD 显卡（`MTLGPUFamilyMac2` + `MTLGPUFamilyMetal3`）缺少 `MTLResidencySet`、`hasUnifiedMemory`、`Metal 4` 与 `Apple9` Placement Sparse，同时存在 32 个 stage-in 属性 / 124 个标量分量上限、32 字节常量缓冲偏移对齐、逐编码器资源驻留要求及多项 AMDGPU 驱动/编译器限制。
 
 **GPTK_For_x86** 从引擎层与 Wine 宿主层协同解决上述问题：
-- **引擎层（`D3DMetal-x86`，`AIRCONV_VERSION=134` / `ca7ae45`）**：将 `Mullion` 适配至 `!Apple7` / Non-UMA / Metal 3，提供逐编码器去重批量回退驻留、离散内存 `Private` 堆与 DS/MSAA 堆、D3D12+D3D11 `Mac2` Varying 签名投影与向量打包、`airconv` 半精度与 RX 6750 GRE 专项修复、边界计数器采样回退、MetalFX `MTLSharedEvent` 同步、Release 扩展性能 HUD 与清理后的 `MTLBinaryArchive` 错误处理，并合入 **`v134` 四项通用修复**：
+- **引擎层（`D3DMetal-x86`，`AIRCONV_VERSION=135` / `b0d397d`）**：将 `Mullion` 适配至 `!Apple7` / Non-UMA / Metal 3，提供逐编码器去重批量回退驻留、离散内存 `Private` 堆与 DS/MSAA 堆、D3D12+D3D11 `Mac2` Varying 签名投影与向量打包、`airconv` 半精度与 RX 6750 GRE 专项修复、边界计数器采样回退、MetalFX `MTLSharedEvent` 同步、Release 扩展性能 HUD 与清理后的 `MTLBinaryArchive` 错误处理，并合入 **`v134` 四项通用修复**及 **`v135` AIR 控制流安全修复**：
   1. 256 线程并行的 `sum_pipeline_statistics` 与间接统计归约，修复 `mullion_draw_statistics` 56 B 结构体步长错位（RX 6750 GRE 上耗时由 `248.89 ms` 降至 `0.041 ms`，加速 **>4,000×**）。
   2. Wave 归约版 DXBC `PSInvocations`（`air.simd_ballot.i64` + `ctpop` + `air.simd_is_first()`），消除逐像素原子争用并绕过 RX 6750 GRE 上异常的 `simd_is_helper_thread()`。
   3. 对无 `SV_Position` 输出（`void` 返回）的顶点着色器，即使绑定了 `DSVFormat` 也自动关闭 `rasterization_enabled`（`c0d733013f` PSO 报错清零）。
   4. 通过 `air.atomic.global.load/store.i32` + `air.atomic.fence` 启用 Metal 3.1 `globallycoherent` 缓冲区一致读写（替代在 AMDGPU 上触发 `MTLCompilerService` 崩溃的 Metal 3.2 `air.*.device_coherent`）。
+  5. 隐式 SIMD-group 执行屏障只在 AIR kernel 中、无环且后支配入口的 block 插入；非统一分支、helper 调用、自然循环与不可归约循环均保守跳过，显式工作组同步保持不变。
 - **可插拔 Wine 底座（`gptk-x86` & `Port86.app`）**：
   1. **CrossOver 隔离覆盖模式（`--crossover`）**：在 `~/Library/Application Support/GPTK-x86/` 下为每个容器构建独立 `CX_ROOT` 覆盖层，通过无 Rosetta 检查的 `CX_GRAPHICS_BACKEND=dxvk` 优先加载 `$CX_ROOT/lib/vkd3d-proton`，**100% 不触碰 `/Applications/CrossOver.app`**。
   2. **独立开源 Wine 模式（`--wine`，重点兼容 Gcenx `macOS_Wine_builds`）**：自动探测 `/Applications/Wine *.app/Contents/Resources/wine`（支持 `--wine auto`、`.app` 路径标准化与自定义 Wine 根目录 + `WINEPREFIX`），通过标准 `WINEDLLPATH`、`WINEDLLOVERRIDES=...=b` 与 `DYLD_FALLBACK_LIBRARY_PATH` 无损挂载 `D3DMetal-x86`（保持 `winemetal.so` `@rpath/{ntdll,winemac}.so` 解析与缺失 `macdrv_functions` 时的 `WineWindow` `MullionMetalHost` 呈现回退）。
@@ -39,9 +40,9 @@
 | 层次 / 验证载体 | 状态 | 实测说明 |
 | :--- | :--- | :--- |
 | **L1 微软 D3D12 官方样例** | 已验证 | `DynamicIndexing`（与 WARP 对比 `92.02%` 精确像素一致，MAE `0.033/255`）、`ExecuteIndirect`、`Multithreading`、`MiniEngine` Sponza（177 个 SM 6.2 着色器，`61.5–126.75 FPS`） |
-| **L2 契约与驱动回归套件** | 已验证（`v134`） | 5/5 `vkd3d-proton` 契约套件（`100%`）、核心 `dxil` 17/17、`d3d12_varyings` 11/12、`d3d11_varyings` 5/5、AMD `Smoldr` 7/8（`8/8` GPU 计算全部正确），以及 **`v134` 安全回归 13/13 全绿**（`d3d12_void_vs_uav`、`d3d12_pipeline_statistics`、`d3d12_indirect`、`d3d12_groupsync`、`d3d12_buffer_stores`） |
+| **L2 契约与驱动回归套件** | `v134` 已实机验证；`v135` 已做主机/IR 验证 | 5/5 `vkd3d-proton` 契约套件（`100%`）、核心 `dxil` 17/17、`d3d12_varyings` 11/12、`d3d11_varyings` 5/5、AMD `Smoldr` 7/8（`8/8` GPU 计算全部正确），以及 **`v134` 安全回归 13/13 全绿**。`v135` 新增的 CFG/helper AIR 修复已有主机单测与离线 IR 覆盖；GPU 安全 L2 留待下次自然重启。 |
 | **L3 FidelityFX FSR 2.2.1** | 已验证 | `AbandonedWarehouse` Perf `137.5–143.3 FPS`、Quality `91.9 FPS`、Native `57.6 FPS`；`Sponza-New` Quality `40.7 FPS`、Native `33.2 FPS`（`D3D12_ERRORS=NONE`） |
-| **L3/L4 `GravityMark 1.89`（`1920x1080` 光栅，20 万小行星）** | 离线止损排障中 | 原生 Metal 天花板 `124.1 FPS`（`Score=20728`，均值 `8.058 ms`）；`v133` D3D12 均值 `0.5 FPS`（`1,988.42 ms`）。`v134` 清除了 `c0d733013f` PSO 报错并将 D3D12 正常主帧压降至 `5.50–10.11 ms`，但仍存在跨 D3D12/D3D11 复现的 `AMDRadeonX6000MTLDriver` `GFX` 间歇性挂起（`Code=2`）及 `AcquireICB` 5.37 GB 显存膨胀，当前已安全止损转入离线分析。 |
+| **L3/L4 `GravityMark 1.89`（`1920x1080` 光栅，20 万小行星）** | 离线止损排障中 | 原生 Metal 天花板 `124.1 FPS`（`Score=20728`，均值 `8.058 ms`）；`v133` D3D12 均值 `0.5 FPS`（`1,988.42 ms`）。`v134` 清除了 `c0d733013f` PSO 报错并将 D3D12 正常主帧压降至 `5.50–10.11 ms`。`v135` 已移除非统一隐式 AIR SIMD 屏障，但合法 divergent 探针仍需后台归因取证与后续安全 L2 确认，完整 GravityMark DX12 仍禁止运行。 |
 | **L4 `Ghostrunner Demo`** | 已止损建档 | 菜单 `116.6 FPS`（DX12）/ `165.0 FPS`（DX11）。Case A（`1024x1024x6 D16_UNORM` 6 切片 GS 立方体贴图挂起）已定性为驱动/GS 仿真硬限制并写入 `AGENTS.md` #20；Case B（GS `discard + user(reg)` 链接）待定。 |
 
 完整上游分叉清单、上游 PR 拆分蓝图与技术债台账请见 [docs/EXTERNAL_TECH_BRIEF.md](docs/EXTERNAL_TECH_BRIEF.md) 与 [docs/UPSTREAM_PR_PLAN.md](docs/UPSTREAM_PR_PLAN.md)。

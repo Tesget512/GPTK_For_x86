@@ -12,6 +12,13 @@
 
 ## Log Entries
 
+### 2026-12-02 v135 AIR 控制流安全修复、宿主证据归因与 Port86 收口
+- **引擎修复**：`23df801` 将 `AIRCONV_VERSION` 提升至 `135`，`b0d397d` 完成 `SimdgroupImplicitMemBarrierPass` 的保守 CFG 门禁。隐式 `air.simdgroup.barrier` 现在只允许插入 AIR kernel 中无环、且后支配 entry 的 threadgroup store block；自然循环、不可归约循环、非统一分支与 helper 均跳过，显式 workgroup barrier 不变。`host_simdgroup_barrier` 输出 `passed: 0 wrong results`，离线 `uniform.v135.ll` / `divergent.v135.ll` 分别保留 / 移除隐式 SIMD barrier。
+- **R1 归因纠正**：已确认实机 divergent 用例加载的是最终 v135 运行时而非 v134；子进程 `rc=0` 且输出 `0x12345678 / 0xb791f3dd`。持久化 ioreg 中 `fLastSubmissionPID=5648` 对应 Microsoft Edge GPU process，证明后续 74% Activity 不能直接归因为 Wine 挂死。全局 GPU 统计没有逐命令 PID 归属，`submitted-completed` 也不能单独证明队列属于探针。
+- **取证修复**：新增 [health_evidence.py](tools/suites/health_evidence.py)，三个 P0 runner 共用逐事件 JSONL (`flush` + `fsync`)、原子 `case.json`、baseline/preflight/sample/after/settle 全量保留，以及 `fLastSubmissionPID` 到进程名的解析和 `case/wine/external/unknown` 分类。R1、R2 与安全 L2 runner 的 CPU self-test 全部退出 `0`；外部后台 Activity 不再计入 case-attributed hot 熔断，`recoveryCount` 与 orphaned-VRAM 硬门禁保留。
+- **部署**：`build/dist/Port86.app` 的 `AIRCONV_VERSION=135`、`winemetal.so` SHA-256 `ad3312f4...46241a` 与 `build/runtime` 一致。覆盖部署后 `/Applications/Port86.app` 通过 `codesign --verify --deep --strict`，旧 v134 保留于 `build/archive/Port86-v134.app`。本轮未启动 App、未运行 `doctor`、未调用 Metal/Wine/D3D。
+- **待验证边界**：v135 的 GPU 安全 L2（divergent barrier、groupsync、void VS UAV、indirect、pipeline statistics）留到下一次自然重启后的健康基线执行；完整 GravityMark DX12 继续封禁。
+
 ### 2026-12-02 P0：REA、重启后基线、CJK 缺口与 GravityMark 离线 shader 取证
 - **REA MCP**：从项目外目录通过 Clash 代理运行 `npx rea-agents@latest setup --client codex`，安装 `rea-agents 7.0.0`、MCP 注册与 REA skill v63（274 tools）。`rea doctor --client codex --skill --json` 报告 Node、Codex 注册与 skill 均健康；配置备份为 `~/.codex/config.toml.rea.backup`。当前轮次未配置 Hopper/Ghidra/IDA provider。
 - **重启后基线**：macOS 于 `18:14:34` 重启；`recoveryCount=0`。静置后 AMD 侧约为 `GPU Activity 25% / 35 W / orphanedReusableVidMemoryBytes 2.9 GB`，活动主要来自 Codex/ChatGPT renderer 与 WindowServer。`gptk-x86 doctor --json` 在 2.23 s 内退出 0，确认 RX 6750 GRE、Metal 3、Mac2、非 UMA、AIRCONV v134。`/Applications/Port86.app` 通过 `codesign --verify --deep --strict`。三仓基线为根 `a1d918e`、Port86 `fb6a657`、Mullion `c7b2f1a`；删除用户确认的生成缓存 `engine/mullion/tests/__pycache__/`。

@@ -2,7 +2,7 @@
 
 > **Engine Baseline**: `11e77a8` (`Merge pull request #336 from cyyever/perf/move-format-stream-result`)
 >
-> **Fork HEAD (`Tesget512/mullion`, branch `x86-d3dmetal`)**: `ca7ae45` (`AIRCONV_VERSION = 134`, `21` non-merge commits ahead of `11e77a8`, `66 files changed, 4675 insertions(+), 466 deletions(-)`)
+> **Fork HEAD (`Tesget512/mullion`, branch `x86-d3dmetal`)**: `b0d397d` (`AIRCONV_VERSION = 135`, `25` commits ahead of `11e77a8`, `70 files changed, 5057 insertions(+), 494 deletions(-)`)
 >
 > **Scope Rule**: Only `[A]` changes strictly grounded in Metal 3 / Direct3D 11–12 / AIR specifications are proposed as upstream PRs. All `[B]` AMD RDNA2 / `AMDRadeonX6000MTLDriver` workarounds and downstream tooling helpers remain cleanly isolated on `fork/x86-d3dmetal`.
 
@@ -12,7 +12,7 @@
 
 1. **Zero Cross-PR Dependency**: Each PR targets a distinct subsystem (`airconv` intrinsic legalization, `d3d12` void-VS + `PIPELINE_STATISTICS`, `airconv` Metal 3.1 `globallycoherent`, `mullion` Mac2 varying packing + 32B constant alignment, `d3d12`/`winemetal` binary archive handling) and can be reviewed, rebased, and CI-tested independently against `dttdrv/mullion/main`.
 2. **Coordinate `AIRCONV_VERSION` at Upstream Merge Time**:
-   - Our local fork uses `126 -> 133 -> 134`.
+   - Our local fork uses `126 -> 133 -> 134 -> 135`.
    - Each upstream PR touching `src/airconv/*` should bump `AIRCONV_VERSION` by `+1` relative to upstream `main` at the time that PR lands (do not hardcode `134` in PR diffs).
 3. **Clean Separation at Shared Files**:
    - In `src/d3d12/d3d12_pipeline_graphics.cpp`, `VertexShaderHasPosition` (PR-2), `VaryingLayout` projection/packing (PR-4), and `GeometryVariant` failure diagnostics (PR-5 / `[B]`) touch disjoint functions/hunks.
@@ -32,6 +32,7 @@
   - `bad7d25` (full commit)
   - `e760764` (**excluding** `SM50_SHADER_FLAG_NO_HELPER_QUERY` and RX 6750 GRE string gate in `src/mullion/mullion_info.cpp` / `src/airconv/dxbc_converter.cpp`)
   - `b93366d` (**subset only**: `src/airconv/air_signature.cpp`, `src/airconv/dxil_converter.cpp`, `src/mullion/mullion_command.metal`)
+  - `23df801` + `b0d397d` (implicit SIMD-group execution-barrier uniformity gate and host CFG coverage)
 - **Files Modified**:
   - `src/airconv/nt/air_builder.hpp`, `src/airconv/nt/air_builder.cpp`
   - `src/airconv/airconv_context.cpp`
