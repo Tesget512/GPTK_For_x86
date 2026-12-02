@@ -6246,7 +6246,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     st_patch = st_sub.add_parser("patch-webhelper", help="Atomically install the Port86 Steam WebHelper wrapper")
     st_patch.add_argument("--prefix", required=True, help="Port86-managed Steam prefix")
-    st_patch.add_argument("--mode", choices=tuple(mode.value for mode in CefMode), default=CefMode.IN_PROCESS_GPU.value)
+    st_patch.add_argument("--mode", choices=tuple(mode.value for mode in CefMode), default=CefMode.IN_PROCESS_DISABLE_GPU.value)
     st_patch.add_argument("--resume-updates", action="store_true", help="Remove BootStrapperInhibitAll instead of patching")
     st_patch.add_argument("--wrapper-dir", help="Directory containing steamwebhelper wrapper binaries")
     st_patch.add_argument("--json", action="store_true")
@@ -6256,7 +6256,7 @@ def build_parser() -> argparse.ArgumentParser:
     st_launch.add_argument("--prefix", required=True, help="Port86-managed Steam prefix")
     st_launch.add_argument("--wine", default="auto", help="Standalone Wine root, .app bundle, or auto")
     st_launch.add_argument("--appid", help="Optional Steam AppID")
-    st_launch.add_argument("--mode", choices=tuple(mode.value for mode in CefMode), default=CefMode.IN_PROCESS_GPU.value)
+    st_launch.add_argument("--mode", choices=tuple(mode.value for mode in CefMode), default=CefMode.IN_PROCESS_DISABLE_GPU.value)
     st_launch.add_argument("--timeout", type=float, default=120.0)
     st_launch.add_argument("--dry-run", action="store_true")
     st_launch.add_argument("--wrapper-dir", help="Directory containing steamwebhelper wrapper binaries")

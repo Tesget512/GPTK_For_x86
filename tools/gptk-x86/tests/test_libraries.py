@@ -66,6 +66,29 @@ class SteamLibraryTests(unittest.TestCase):
             self.assertEqual(result.skipped[0].appid, "300")
             self.assertEqual(result.skipped[0].reason, "install_missing")
 
+    def test_maps_windows_c_drive_library_into_wine_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            prefix = pathlib.Path(td) / "Prefixes/Steam"
+            drive_c = prefix / "drive_c"
+            root = drive_c / "Program Files (x86)/Steam"
+            (prefix / "dosdevices").mkdir(parents=True)
+            (prefix / "dosdevices/c:").symlink_to(drive_c, target_is_directory=True)
+            self._write(
+                root / "config/libraryfolders.vdf",
+                '"libraryfolders" { "0" { "path" '
+                '"C:\\\\Program Files (x86)\\\\Steam" } }',
+            )
+            (root / "steamapps/common/GameA").mkdir(parents=True)
+            self._write(
+                root / "steamapps/appmanifest_400.acf",
+                '"AppState" { "appid" "400" "name" "Game A" '
+                '"installdir" "GameA" "StateFlags" "4" }',
+            )
+            result = scan_steam_libraries(root)
+            self.assertEqual(len(result.libraries), 1)
+            self.assertEqual(result.libraries[0].path, root.resolve())
+            self.assertEqual([item.appid for item in result.apps], ["400"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -46,6 +46,29 @@ def _load_vdf(path: pathlib.Path) -> Optional[Dict[str, object]]:
         return None
 
 
+def _resolve_library_path(steam_root: pathlib.Path, raw_path: str) -> pathlib.Path:
+    raw_path = raw_path.strip()
+    is_windows_drive = (
+        len(raw_path) >= 2
+        and raw_path[1] == ":"
+        and raw_path[0].isalpha()
+        and (len(raw_path) == 2 or raw_path[2] in "\\/")
+    )
+    if is_windows_drive:
+        drive_c = next(
+            (parent for parent in steam_root.parents if parent.name == "drive_c"),
+            None,
+        )
+        if drive_c is not None:
+            drive = raw_path[0].lower()
+            relative = raw_path[2:].lstrip("\\/").replace("\\", "/")
+            candidate = drive_c.parent / "dosdevices" / f"{drive}:" / relative
+            if candidate.exists() or drive != "c":
+                return candidate.resolve(strict=False)
+            return (drive_c / relative).resolve(strict=False)
+    return pathlib.Path(raw_path).expanduser().resolve(strict=False)
+
+
 def _library_paths(steam_root: pathlib.Path) -> List[pathlib.Path]:
     candidates = [
         steam_root / "config/libraryfolders.vdf",
@@ -66,7 +89,7 @@ def _library_paths(steam_root: pathlib.Path) -> List[pathlib.Path]:
                 continue
             raw_path = entry.get("path")
             if isinstance(raw_path, str) and raw_path.strip():
-                paths.append(pathlib.Path(raw_path).expanduser().resolve(strict=False))
+                paths.append(_resolve_library_path(steam_root, raw_path))
         break
     deduped: List[pathlib.Path] = []
     seen = set()

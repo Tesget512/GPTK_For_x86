@@ -13,7 +13,7 @@ from typing import Callable, Dict, Mapping, MutableMapping, Optional, Sequence
 
 from .libraries import scan_steam_libraries
 from .paths import resolve_managed_path
-from .steam_policy import CefMode
+from .steam_policy import CefMode, main_process_arguments
 from .steam_state import SteamCfgState
 
 
@@ -288,13 +288,17 @@ class SteamService:
         self,
         *,
         appid: Optional[str] = None,
-        mode: CefMode = CefMode.IN_PROCESS_GPU,
+        mode: CefMode = CefMode.IN_PROCESS_DISABLE_GPU,
         base_env: Optional[MutableMapping[str, str]] = None,
     ) -> LaunchPlan:
         root = self._require_steam_root()
         if self.wine is None:
             raise SteamError("Wine executable is required for Steam launch")
-        args = [str(self.wine), str(root / "steam.exe")]
+        args = [
+            str(self.wine),
+            str(root / "steam.exe"),
+            *main_process_arguments(mode),
+        ]
         if appid:
             args.extend(["-silent", "-applaunch", str(appid)])
         env = dict(base_env or os.environ)

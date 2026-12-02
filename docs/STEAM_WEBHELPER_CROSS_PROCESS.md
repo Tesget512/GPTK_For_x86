@@ -1,15 +1,15 @@
-# Steam WebHelper Cross-Process Presentation Audit
+# Steam WebHelper Cross-Process Presentation Resolution
 
-Date: 2026-12-02
+Date: 2026-12-03
 
 ## Scope
 
-This investigation tested Windows Steam inside a disposable Port86-owned
-Wine prefix with Gcenx Wine 11.21 and local D3DMetal-x86 v135. It did not
-touch `/Applications/CrossOver.app`, a formal Steam bottle, `DailyApps`, or an
+This investigation validated Windows Steam in a disposable Port86-owned Wine
+prefix with Gcenx Wine 11.21 and local D3DMetal-x86 v135. It did not touch
+`/Applications/CrossOver.app`, a formal Steam bottle, `DailyApps`, or an
 external Steam library. GravityMark and the blacklisted L2 tests were not run.
 
-## Root-Cause Evidence
+## Root Cause
 
 Gcenx Wine 11.21's `winemac.so` contains:
 
@@ -17,66 +17,60 @@ Gcenx Wine 11.21's `winemac.so` contains:
 Cross-process child window Metal swapchains are not implemented
 ```
 
-The local D3DMetal v135 bridge resolves a process-local HWND/Metal view, but a
-Steam CEF surface is hosted by `steam.exe` while rendering occurs in
-`steamwebhelper_real.exe`. Wine's process-local `get_win_data()` lookup cannot
-resolve that foreign root window.
+Steam CEF renders in `steamwebhelper_real.exe`, while its parent HWND belongs
+to `steam.exe`. A GPU child process combined with Metal presentation therefore
+crosses Wine's process-local window boundary.
 
-## Wrapper Verification
+## Verified Resolution
 
-The MinGW wrapper was verified to preserve argv, environment, working
-directory, inherited handles, and child exit status. It appends switches only
-to browser invocations, repairs state after Steam updates, and atomically
-updates its sidecar manifest when the mode changes.
-
-Live process inspection confirmed the wrapper was active:
+The working strategy keeps GPU handling in the CEF browser process and forces
+software compositing:
 
 ```text
-steamwebhelper_real.exe ... --in-process-gpu
-steamwebhelper_real.exe ... --disable-gpu --disable-gpu-compositing
-steamwebhelper_real.exe ... --disable-gpu --single-process
+steam.exe:
+  -cef-disable-gpu
+  -cef-disable-gpu-compositing
+
+steamwebhelper browser process:
+  --in-process-gpu
+  --disable-gpu
+  --disable-gpu-compositing
 ```
 
-## CEF Ladder
+These switches are applied together. The first prevents a separate browser GPU
+process from stalling in the known partial mode; the latter two avoid the
+cross-process Metal swapchain path.
 
-Each test used a finite 300-second launch budget in
-`/tmp/p86_steam_e2e`.
+## Live Evidence
 
-| Mode | Process observation | Window result |
-|---|---|---|
-| `--in-process-gpu` | No GPU child process | 700x440 `Sign in to Steam`, captured surface all zero |
-| `--disable-gpu --disable-gpu-compositing` | SwiftShader GPU child present | 700x440, captured surface all zero |
-| `--disable-gpu --single-process` | No GPU child process | 700x440, captured surface all zero |
-| Single-process helper plus `-no-cef-sandbox -cef-single-process` | Main flags reached the real helper | 700x440, captured surface all zero |
-| WineD3D whole-process fallback | WineD3D path active | 700x440, captured surface all zero |
-| D3DMetal virtual desktop | Explorer-owned desktop topology | Win32 capture helper found no visible surface |
+The isolated validation produced:
 
-Successful Windows-side captures reported:
+- No `steamwebhelper_real.exe --type=gpu-process` process.
+- A live `--type=renderer` process.
+- Browser CPU fell from a short startup peak of about `27.9%` to about `1%`
+  rather than remaining pinned at 100%.
+- Zero matches for
+  `Cross-process child window Metal swapchains are not implemented` under
+  `WINEDEBUG=+macdrv`.
+- Steam created the expected `705x440` `Sign in to Steam` window.
+- `webhelper.txt` reported `WaitingForCredentials`, and `webhelper_js.txt`
+  reported a connected transport and completed login UI stores.
+- User-visible screenshot confirmation showed the complete Steam login screen,
+  including account/password fields, QR code, and help links.
 
-```text
-min=0
-max=0
-mean=0.0
-std=0.0
-non_black_fraction=0.0
-unique_colors=1
-```
+The confirmed screenshot has `1,240,800` non-black pixels
+(`non_black_fraction=1.0`) and `1,108` unique colors.
 
-macOS Screen Recording permission is unavailable to the harness, so
-`screencapture` and `CGWindowListCreateImage` could not be used. The Windows
-`PrintWindow` path has the known limitation that it may not read GPU-backed
-surfaces. The capture result is therefore not used alone; it agrees with the
-independently observed foreign-child Metal FIXME.
+## Capture Limitation
+
+Win32 `PrintWindow` returned a successful call but an all-zero surface for both
+flag 0 and `PW_RENDERFULLCONTENT` (`0x2`). macOS `screencapture` and
+`CGWindowListCreateImage` were blocked by the host's Screen Recording
+permission. The visual conclusion therefore uses the user-confirmed on-screen
+image, consistent with the independent process and `+macdrv` evidence.
 
 ## Result
 
-The approved CEF flag ladder did not fix Steam rendering on this Wine and
-D3DMetal combination. `--single-process` does not remove the cross-process
-window-ownership boundary because `steam.exe` still owns the parent HWND.
-
-The next technically sound path is a Wine `winemac.drv` remote-child
-`CAMetalLayer`/`CALayerHost` bridge, or an equivalent Wine capability used by
-the D3DMetal swapchain. That requires changing a Wine runtime or the Metal
-bridge and was outside this task's source/hardware redlines.
-
-This work is therefore not reported as a completed black-screen fix.
+The combined CEF mode is the default Port86 Steam rendering policy. The old
+single-switch modes remain explicit compatibility options. `Steam.cfg` update
+pausing and wrapper repair behavior remain part of the managed lifecycle.

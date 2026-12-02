@@ -150,11 +150,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command_line,
     return PORT86_EXIT_CREATE_FAILED;
   }
 
-  wchar_t mode[64] = L"in-process-gpu";
+  wchar_t mode[64] = L"in-process-disable-gpu";
   DWORD mode_length = GetEnvironmentVariableW(
       L"PORT86_CEF_MODE", mode, (DWORD)ARRAYSIZE(mode));
   if (mode_length == 0 || mode_length >= ARRAYSIZE(mode)) {
-    wcscpy(mode, L"in-process-gpu");
+    wcscpy(mode, L"in-process-disable-gpu");
   }
 
   size_t capacity = quoted_argument_length(real_path) + 1;
@@ -178,6 +178,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous, PWSTR command_line,
       append_mode_flag(argc, argv, L"--disable-gpu", mode,
                        ARRAYSIZE(mode), new_command_line, capacity, &used);
       append_mode_flag(argc, argv, L"--single-process", mode,
+                       ARRAYSIZE(mode), new_command_line, capacity, &used);
+    } else if (_wcsicmp(mode, L"in-process-disable-gpu") == 0) {
+      append_mode_flag(argc, argv, L"--in-process-gpu", mode,
+                       ARRAYSIZE(mode), new_command_line, capacity, &used);
+      append_mode_flag(argc, argv, L"--disable-gpu", mode,
+                       ARRAYSIZE(mode), new_command_line, capacity, &used);
+      append_mode_flag(argc, argv, L"--disable-gpu-compositing", mode,
                        ARRAYSIZE(mode), new_command_line, capacity, &used);
     } else if (_wcsicmp(mode, L"disable-gpu-compositing") == 0) {
       append_mode_flag(argc, argv, L"--disable-gpu", mode,

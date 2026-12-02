@@ -127,6 +127,57 @@ class SteamServiceTests(unittest.TestCase):
             self.assertEqual(plan.env["PORT86_CEF_MODE"], "disable-gpu-compositing")
             self.assertEqual(plan.env["WINEPREFIX"], str(prefix.resolve()))
 
+    def test_launch_plan_pairs_combined_webhelper_and_main_switches(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            prefix, wrapper64, wrapper32, _ = self._fixture(td)
+            wine = pathlib.Path(td) / "wine"
+            wine.write_text("#!/bin/sh\n", encoding="utf-8")
+            service = SteamService(
+                prefix=prefix,
+                wine=wine,
+                wrapper64=wrapper64,
+                wrapper32=wrapper32,
+            )
+            plan = service.launch_plan(
+                appid="100",
+                mode=CefMode.IN_PROCESS_DISABLE_GPU,
+            )
+            self.assertEqual(
+                plan.argv[2:6],
+                (
+                    "-cef-disable-gpu",
+                    "-cef-disable-gpu-compositing",
+                    "-silent",
+                    "-applaunch",
+                ),
+            )
+            self.assertEqual(plan.argv[-1], "100")
+            self.assertEqual(
+                plan.env["PORT86_CEF_MODE"],
+                "in-process-disable-gpu",
+            )
+
+    def test_launch_plan_defaults_to_verified_combined_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            prefix, wrapper64, wrapper32, _ = self._fixture(td)
+            wine = pathlib.Path(td) / "wine"
+            wine.write_text("#!/bin/sh\n", encoding="utf-8")
+            service = SteamService(
+                prefix=prefix,
+                wine=wine,
+                wrapper64=wrapper64,
+                wrapper32=wrapper32,
+            )
+            plan = service.launch_plan()
+            self.assertEqual(
+                plan.argv[2:4],
+                ("-cef-disable-gpu", "-cef-disable-gpu-compositing"),
+            )
+            self.assertEqual(
+                plan.env["PORT86_CEF_MODE"],
+                "in-process-disable-gpu",
+            )
+
     def test_scan_games_reads_acf_under_managed_prefix(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             prefix, wrapper64, wrapper32, helper = self._fixture(td)

@@ -7,7 +7,11 @@ import unittest
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from port86_core.steam_policy import CefMode, wrapper_arguments
+from port86_core.steam_policy import (
+    CefMode,
+    main_process_arguments,
+    wrapper_arguments,
+)
 
 
 class SteamPolicyTests(unittest.TestCase):
@@ -15,6 +19,7 @@ class SteamPolicyTests(unittest.TestCase):
         self.assertEqual(
             tuple(CefMode),
             (
+                CefMode.IN_PROCESS_DISABLE_GPU,
                 CefMode.IN_PROCESS_GPU,
                 CefMode.DISABLE_GPU_COMPOSITING,
                 CefMode.SINGLE_PROCESS,
@@ -32,6 +37,23 @@ class SteamPolicyTests(unittest.TestCase):
         for child in ("renderer", "utility", "gpu-process"):
             args = [f"--type={child}", "--lang=en_US"]
             self.assertEqual(wrapper_arguments(args, CefMode.SINGLE_PROCESS), args)
+
+    def test_browser_process_gets_combined_in_process_software_mode(self) -> None:
+        self.assertEqual(
+            wrapper_arguments([], CefMode.IN_PROCESS_DISABLE_GPU),
+            [
+                "--in-process-gpu",
+                "--disable-gpu",
+                "--disable-gpu-compositing",
+            ],
+        )
+
+    def test_combined_mode_pairs_main_steam_cef_switches(self) -> None:
+        self.assertEqual(
+            main_process_arguments(CefMode.IN_PROCESS_DISABLE_GPU),
+            ["-cef-disable-gpu", "-cef-disable-gpu-compositing"],
+        )
+        self.assertEqual(main_process_arguments(CefMode.IN_PROCESS_GPU), [])
 
     def test_duplicate_flags_are_not_appended(self) -> None:
         args = ["--disable-gpu", "--disable-gpu-compositing"]

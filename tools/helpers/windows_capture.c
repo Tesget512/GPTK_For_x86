@@ -83,7 +83,7 @@ static BOOL CALLBACK capture_window(HWND window, LPARAM raw_context) {
   HDC memory = CreateCompatibleDC(screen);
   HBITMAP print_bitmap = CreateCompatibleBitmap(screen, width, height);
   HGDIOBJ previous = SelectObject(memory, print_bitmap);
-  BOOL rendered = PrintWindow(window, memory, 0);
+  BOOL rendered = PrintWindow(window, memory, 0x00000002);
   SelectObject(memory, previous);
 
   HBITMAP screen_bitmap = CreateCompatibleBitmap(screen, width, height);
