@@ -406,11 +406,6 @@ def run_case(
             "refusing to launch with residual Wine processes:\n"
             + "\n".join(residual)
         )
-    before = sample_health()
-    problems = health_problems(before, max_gpu_activity)
-    if problems:
-        raise RuntimeError("GPU is not clean before launch: " + ", ".join(problems))
-
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     log_path = LOG_DIR / f"{case.case_id}.log"
     command = [
@@ -421,7 +416,12 @@ def run_case(
         case.phase,
     ]
     evidence.command = command
+    before = sample_health()
     evidence.record("baseline", before)
+    problems = health_problems(before, max_gpu_activity)
+    if problems:
+        raise RuntimeError("GPU is not clean before launch: " + ", ".join(problems))
+
     started = time.monotonic()
     events: "queue.Queue[Tuple[str, object]]" = queue.Queue()
     samples: List[Health] = []
@@ -535,6 +535,10 @@ def run_case(
                 hot_samples = 0
 
     elapsed_s = round(time.monotonic() - started, 3)
+    evidence.set_run_meta(
+        rc=process.returncode,
+        elapsed_s=elapsed_s,
+    )
     output = log_path.read_text(errors="replace")
     result = parse_probe_result(output)
 
@@ -909,9 +913,17 @@ def main() -> int:
                 "error": error,
             }
             if current_evidence is not None:
+                log_path = LOG_DIR / f"{current_case.case_id}.log"
+                abort_result["log"] = str(log_path)
+                output_tail = (
+                    log_path.read_text(errors="replace")
+                    if log_path.is_file()
+                    else ""
+                )
                 current_evidence.finish(
                     "ABORT",
                     error=error,
+                    output=output_tail,
                 )
                 abort_result["evidence"] = current_evidence.snapshot()
             results.append(abort_result)

@@ -15,6 +15,7 @@ from typing import Dict, List, Optional, Tuple
 
 from health_evidence import (
     CaseEvidence,
+    process_failure,
     self_test as health_evidence_self_test,
     submission_class,
     write_json_atomic,
@@ -146,6 +147,10 @@ def run_case(
         stop_runner_wineserver()
         ensure_no_residual_wine(f"after {name}")
         elapsed = round(time.monotonic() - started, 3)
+        evidence.set_run_meta(
+            rc=124 if timed_out else process.returncode,
+            elapsed_s=elapsed,
+        )
 
         after = sample_health()
         evidence.record("after", after)
@@ -175,6 +180,9 @@ def run_case(
                 f"last_submission_class={submission_class(after, process.pid)}"
             )
         validate_post_health(baseline, after, name)
+        failure = process_failure(name, timed_out, process.returncode, timeout_s)
+        if failure:
+            raise RuntimeError(failure)
         if recovery_jump:
             raise RuntimeError(f"recoveryCount changed during {name}")
         if hot_abort:

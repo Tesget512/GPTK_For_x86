@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
-import json
 import math
 import os
 import pathlib
@@ -19,9 +18,11 @@ from health_evidence import (
     CaseEvidence,
     Health,
     parse_health,
+    process_failure,
     sample_health,
     self_test as health_evidence_self_test,
     submission_class,
+    write_json_atomic,
 )
 
 
@@ -284,6 +285,10 @@ def run_case(
         stop_runner_wineserver()
         ensure_no_residual_wine(f"after {variant}")
         elapsed = round(time.monotonic() - started, 3)
+        evidence.set_run_meta(
+            rc=124 if timed_out else process.returncode,
+            elapsed_s=elapsed,
+        )
 
         health_after = sample_health()
         evidence.record("after", health_after)
@@ -314,6 +319,14 @@ def run_case(
                 f"last_submission_class={submission_class(health_after, process.pid)}"
             )
         validate_post_health(baseline, health_after, variant)
+        failure = process_failure(
+            variant,
+            timed_out,
+            process.returncode,
+            case_timeout_s,
+        )
+        if failure:
+            raise RuntimeError(failure)
         if recovery_jump:
             raise RuntimeError(
                 f"recoveryCount changed during {variant}; all GPU tests stopped"
@@ -514,9 +527,7 @@ def main() -> int:
             "max_orphaned_vram_growth_bytes": MAX_ORPHANED_VRAM_GROWTH,
             "results": results,
         }
-        (SUITE_DIR / "summary.json").write_text(
-            json.dumps(summary, indent=2), encoding="utf-8"
-        )
+        write_json_atomic(SUITE_DIR / "summary.json", summary)
     return 0 if results and all(result.get("rc") == 0 for result in results) else 1
 
 

@@ -11,6 +11,7 @@ import pathlib
 import re
 import subprocess
 import tempfile
+import time
 from typing import Dict, List, Optional, Sequence, Tuple
 
 
@@ -87,7 +88,9 @@ def parse_health(text: str, sampled_at: Optional[str] = None) -> Health:
     )
 
 
-def resolve_submission_processes(pids: Sequence[int]) -> Tuple[str, ...]:
+def resolve_submission_processes(
+    pids: Sequence[int], timeout_s: float = 1.0
+) -> Tuple[str, ...]:
     unique_pids = tuple(dict.fromkeys(pid for pid in pids if pid > 0))
     if not unique_pids:
         return ()
@@ -97,7 +100,7 @@ def resolve_submission_processes(pids: Sequence[int]) -> Tuple[str, ...]:
             env={"PATH": SYS_PATH},
             capture_output=True,
             text=True,
-            timeout=1.0,
+            timeout=max(0.1, timeout_s),
             check=False,
         )
     except Exception:
@@ -118,6 +121,7 @@ def resolve_submission_processes(pids: Sequence[int]) -> Tuple[str, ...]:
 
 
 def sample_health(timeout_s: float = 3.0) -> Health:
+    started = time.monotonic()
     proc = subprocess.run(
         [str(IOREG), "-r", "-c", "IOAccelerator", "-k", "IOPCIMatch"],
         env={"PATH": SYS_PATH},
@@ -127,10 +131,11 @@ def sample_health(timeout_s: float = 3.0) -> Health:
         check=True,
     )
     health = parse_health(proc.stdout)
+    remaining = max(0.1, timeout_s - (time.monotonic() - started))
     return dataclasses.replace(
         health,
         last_submission_processes=resolve_submission_processes(
-            health.last_submission_pids
+            health.last_submission_pids, remaining
         ),
     )
 
@@ -143,6 +148,8 @@ def submission_class(health: Health, case_pid: Optional[int] = None) -> str:
     names = " ".join(health.last_submission_processes).lower()
     if any(marker in names for marker in WINE_MARKERS):
         return "wine"
+    if not names or "<exited>" in names or "<unresolved>" in names:
+        return "unknown"
     return "external"
 
 
@@ -152,6 +159,21 @@ def health_payload(
     payload = health.as_dict()
     payload["submission_class"] = submission_class(health, case_pid)
     return payload
+
+
+def process_failure(
+    context: str,
+    timed_out: bool,
+    returncode: Optional[int],
+    timeout_s: float,
+) -> Optional[str]:
+    if timed_out:
+        return f"{context}: case deadline exceeded ({timeout_s:.3f}s)"
+    if returncode is None:
+        return f"{context}: child process has no exit code"
+    if returncode != 0:
+        return f"{context}: child process exited with rc={returncode}"
+    return None
 
 
 def write_json_atomic(path: pathlib.Path, payload: object) -> None:
@@ -197,6 +219,7 @@ class CaseEvidence:
         self.after: Optional[Health] = None
         self.settle_samples: List[Health] = []
         self.events: List[Dict[str, object]] = []
+        self._terminal = False
         self.started_at = _sampled_at()
         self.health_path.parent.mkdir(parents=True, exist_ok=True)
         self.health_path.write_text("", encoding="utf-8")
@@ -241,6 +264,18 @@ class CaseEvidence:
     def _write_case(self) -> None:
         write_json_atomic(self.case_path, self._snapshot())
 
+    def set_run_meta(
+        self,
+        *,
+        rc: Optional[int] = None,
+        elapsed_s: Optional[float] = None,
+    ) -> None:
+        if rc is not None:
+            self.rc = rc
+        if elapsed_s is not None:
+            self.elapsed_s = elapsed_s
+        self._write_case()
+
     def record(self, event: str, health: Optional[Health] = None, **extra: object) -> None:
         payload: Dict[str, object] = {
             "event": event,
@@ -276,9 +311,26 @@ class CaseEvidence:
         text_log_path: Optional[pathlib.Path] = None,
     ) -> Dict[str, object]:
         self.status = status
-        self.rc = rc
-        self.elapsed_s = elapsed_s
-        self.error = error
+        if rc is not None:
+            self.rc = rc
+        if elapsed_s is not None:
+            self.elapsed_s = elapsed_s
+        if error is not None:
+            self.error = error
+        terminal_event = {
+            "event": "finish_update" if self._terminal else "finish",
+            "case": self.case_id,
+            "recorded_at": _sampled_at(),
+            "status": self.status,
+            "rc": self.rc,
+            "elapsed_s": self.elapsed_s,
+            "error": self.error,
+        }
+        if output:
+            terminal_event["output_tail"] = output[-8192:]
+        _append_jsonl(self.health_path, terminal_event)
+        self.events.append(terminal_event)
+        self._terminal = True
         self._write_case()
         if text_log_path is not None:
             lines = [
@@ -355,6 +407,20 @@ def self_test() -> None:
             last_submission_processes=("wineloader",),
         )
     ) == "wine"
+    assert submission_class(
+        dataclasses.replace(
+            health,
+            last_submission_pids=(42,),
+            last_submission_processes=("<exited>",),
+        )
+    ) == "unknown"
+    assert process_failure("fixture", True, 124, 1.5) == (
+        "fixture: case deadline exceeded (1.500s)"
+    )
+    assert process_failure("fixture", False, 7, 1.5) == (
+        "fixture: child process exited with rc=7"
+    )
+    assert process_failure("fixture", False, 0, 1.5) is None
 
     try:
         parse_health('"recoveryCount"=0')
@@ -385,6 +451,12 @@ def self_test() -> None:
         assert snapshot["baseline"] is not None
         assert len(snapshot["samples"]) == 1
         assert snapshot["error"] == "simulated abort"
-        assert len((root / "fixture.health.jsonl").read_text().splitlines()) == 3
+        assert snapshot["rc"] == 0
+        assert snapshot["elapsed_s"] == 1.25
+        assert len((root / "fixture.health.jsonl").read_text().splitlines()) == 4
         assert json.loads((root / "fixture.case.json").read_text())["status"] == "ABORT"
         assert "EVENT=" in (root / "fixture.log").read_text()
+        updated = evidence.finish("ABORT", error="simulated follow-up")
+        assert updated["rc"] == 0
+        assert updated["elapsed_s"] == 1.25
+        assert updated["error"] == "simulated follow-up"
