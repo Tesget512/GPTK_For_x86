@@ -490,18 +490,24 @@ def wine_overlay_path(wine_root: Path, runtime_dir: Path) -> Path:
     return (Path.home() / "Library" / "Application Support" / "GPTK-x86" / "WineOverlays" / slug).resolve()
 
 
-def ensure_wine_overlay(wine_root: Path, runtime_dir: Path) -> Path:
-    """Create a read-only-source isolated overlay so WINEDLLDIR0 resolves to D3DMetal-x86."""
-    if (wine_root / WINE_BACKUP_DIR_NAME / "manifest.json").is_file():
-        return wine_root
-    overlay = wine_overlay_path(wine_root, runtime_dir)
+def _build_wine_overlay(
+    wine_root: Path,
+    overlay: Path,
+    replacements: dict[str, dict[str, Path]],
+    marker_meta: dict[str, Any],
+) -> Path:
+    """Build an isolated Wine-root overlay whose lib/wine/<arch> dirs carry replacement builtins.
+
+    Wine resolves its own dll_dir from the location of ntdll.so and searches it *before*
+    WINEDLLPATH (dlls/ntdll/unix/loader.c set_dll_path), so translation-layer builtins must
+    live inside an overlay dll_dir. The source Wine tree is never modified: windows dirs are
+    symlinked per-file, x86_64-unix is copied so dll_dir resolves into the overlay.
+    """
     assert_not_protected_app(overlay)
     marker = overlay / WINE_OVERLAY_MARKER
-    sig = _runtime_sig(runtime_dir)
     if marker.is_file():
         try:
-            meta = json.loads(marker.read_text(encoding="utf-8"))
-            if meta.get("wine_root") == str(wine_root) and meta.get("runtime_dir") == str(runtime_dir) and meta.get("sig") == sig:
+            if json.loads(marker.read_text(encoding="utf-8")) == marker_meta:
                 return overlay
         except Exception:
             pass
@@ -518,30 +524,424 @@ def ensure_wine_overlay(wine_root: Path, runtime_dir: Path) -> Path:
     for item in (wine_root / "lib").iterdir():
         if item.name != "wine":
             os.symlink(item, overlay / "lib" / item.name)
+    materialized = set(replacements) | {"x86_64-unix"}
     for item in (wine_root / "lib" / "wine").iterdir():
-        if item.name not in ("x86_64-windows", "x86_64-unix"):
+        if item.name not in materialized:
             os.symlink(item, overlay / "lib" / "wine" / item.name)
-    win_ovl = overlay / "lib" / "wine" / "x86_64-windows"
-    win_ovl.mkdir(parents=True, exist_ok=True)
-    src_win = wine_root / "lib" / "wine" / "x86_64-windows"
-    if src_win.is_dir():
-        for item in src_win.iterdir():
-            os.symlink(item, win_ovl / item.name)
-    for name in WINDOWS_DLLS:
-        dst = win_ovl / name
-        if dst.exists() or dst.is_symlink():
-            dst.unlink()
-        os.symlink(runtime_dir / "x86_64-windows" / name, dst)
-    unix_ovl = overlay / "lib" / "wine" / "x86_64-unix"
-    unix_ovl.mkdir(parents=True, exist_ok=True)
-    src_unix = wine_root / "lib" / "wine" / "x86_64-unix"
-    if src_unix.is_dir():
-        for item in src_unix.iterdir():
-            if item.name != "winemetal.so" and item.is_file():
-                shutil.copy2(item, unix_ovl / item.name)
-    shutil.copy2(runtime_dir / "x86_64-unix" / "winemetal.so", unix_ovl / "winemetal.so")
-    marker.write_text(json.dumps({"wine_root": str(wine_root), "runtime_dir": str(runtime_dir), "sig": sig}, indent=2) + "\n", encoding="utf-8")
+    for arch_dir in sorted(materialized):
+        dst_dir = overlay / "lib" / "wine" / arch_dir
+        dst_dir.mkdir(parents=True, exist_ok=True)
+        src_dir = wine_root / "lib" / "wine" / arch_dir
+        repl = replacements.get(arch_dir, {})
+        is_unix = arch_dir.endswith("-unix")
+        if src_dir.is_dir():
+            for item in src_dir.iterdir():
+                if item.name in repl:
+                    continue
+                if is_unix:
+                    if item.is_file():
+                        shutil.copy2(item, dst_dir / item.name)
+                else:
+                    os.symlink(item, dst_dir / item.name)
+        for name, src in repl.items():
+            dst = dst_dir / name
+            if dst.exists() or dst.is_symlink():
+                dst.unlink()
+            if is_unix:
+                shutil.copy2(src, dst)
+            else:
+                os.symlink(src, dst)
+    marker.write_text(json.dumps(marker_meta, indent=2) + "\n", encoding="utf-8")
     return overlay
+
+
+def ensure_wine_overlay(wine_root: Path, runtime_dir: Path) -> Path:
+    """Create a read-only-source isolated overlay so WINEDLLDIR0 resolves to D3DMetal-x86."""
+    if (wine_root / WINE_BACKUP_DIR_NAME / "manifest.json").is_file():
+        return wine_root
+    overlay = wine_overlay_path(wine_root, runtime_dir)
+    replacements = {
+        "x86_64-windows": {name: runtime_dir / "x86_64-windows" / name for name in WINDOWS_DLLS},
+        "x86_64-unix": {"winemetal.so": runtime_dir / "x86_64-unix" / "winemetal.so"},
+    }
+    meta = {"wine_root": str(wine_root), "runtime_dir": str(runtime_dir), "sig": _runtime_sig(runtime_dir)}
+    return _build_wine_overlay(wine_root, overlay, replacements, meta)
+
+
+# ---------------------------------------------------------------------------
+# Third-party graphics translation layers (DXVK-macOS / DXMT)
+# ---------------------------------------------------------------------------
+
+PORT86_LAYERS_DIR = PORT86_SUPPORT_DIR / "Layers"
+LAYER_MARKER_NAME = "port86-layer.json"
+WINE_BUILTIN_SIGNATURE = b"Wine builtin DLL"
+GRAPHICS_BACKENDS = ("d3dmetal", "dxvk", "dxmt", "wine")
+LAYER_SPECS: dict[str, dict[str, Any]] = {
+    "dxvk": {
+        "label": "DXVK-macOS",
+        "repo": "Gcenx/DXVK-macOS",
+        "asset_suffixes": ("-builtin.tar.gz", "-builtin.tar.xz"),
+        # Gcenx removed d3d9/dxgi from the macOS repack; dxgi is accepted only if present.
+        "dlls": ("d3d10core.dll", "d3d11.dll", "dxgi.dll"),
+        "required_win": ("d3d11.dll",),
+        "unix": (),
+        "override_dlls": ("d3d10core", "d3d11", "dxgi"),
+        "override_mode": "n,b",
+    },
+    "dxmt": {
+        "label": "DXMT",
+        "repo": "3Shain/dxmt",
+        "asset_suffixes": ("-builtin.tar.gz", "-builtin.tar.xz"),
+        "dlls": ("d3d10core.dll", "d3d11.dll", "dxgi.dll", "winemetal.dll", "nvapi64.dll", "nvngx.dll"),
+        "required_win": ("d3d11.dll", "dxgi.dll", "winemetal.dll"),
+        "unix": ("winemetal.so",),
+        "override_dlls": ("d3d10core", "d3d11", "dxgi", "winemetal"),
+        "override_mode": "b",
+    },
+}
+_LAYER_ARCH_ALIASES = {
+    "x86_64-windows": "x86_64-windows",
+    "x64": "x86_64-windows",
+    "i386-windows": "i386-windows",
+    "x32": "i386-windows",
+    "x86_64-unix": "x86_64-unix",
+}
+
+
+def _is_wine_builtin_pe(path: Path) -> bool:
+    try:
+        with path.open("rb") as f:
+            head = f.read(0x40 + len(WINE_BUILTIN_SIGNATURE))
+    except OSError:
+        return False
+    return head[:2] == b"MZ" and head[0x40:0x40 + len(WINE_BUILTIN_SIGNATURE)] == WINE_BUILTIN_SIGNATURE
+
+
+def _find_layer_base(root: Path, kind: str) -> Path | None:
+    """Locate the directory holding x86_64-windows/ (or x64/) with d3d11.dll under root."""
+    root = root.expanduser()
+    if not root.is_dir():
+        return None
+    cands = [root, root / "lib" / "wine", root / "lib"]
+    try:
+        for child in sorted(root.iterdir()):
+            if child.is_dir() and not child.name.startswith("."):
+                cands.extend([child, child / "lib" / "wine"])
+    except OSError:
+        pass
+    for cand in cands:
+        for alias in ("x86_64-windows", "x64"):
+            if (cand / alias / "d3d11.dll").is_file():
+                return cand
+    return None
+
+
+def _layer_arch_dirs(base: Path) -> dict[str, Path]:
+    out: dict[str, Path] = {}
+    for alias, canon in _LAYER_ARCH_ALIASES.items():
+        d = base / alias
+        if d.is_dir() and canon not in out:
+            out[canon] = d
+    return out
+
+
+def validate_layer_dir(kind: str, root: Path) -> dict[str, Any]:
+    spec = LAYER_SPECS[kind]
+    base = _find_layer_base(root, kind)
+    res: dict[str, Any] = {"kind": kind, "path": str(root), "base": str(base) if base else None, "ok": False, "errors": [], "files": {}}
+    if base is None:
+        res["errors"].append(f"no x86_64-windows/d3d11.dll found under '{root}'")
+        return res
+    arch = _layer_arch_dirs(base)
+    files: dict[str, dict[str, str]] = {}
+    non_builtin: list[str] = []
+    for canon in ("x86_64-windows", "i386-windows"):
+        d = arch.get(canon)
+        if d is None:
+            continue
+        for name in spec["dlls"]:
+            p = d / name
+            if p.is_file():
+                files.setdefault(canon, {})[name] = str(p.resolve())
+                if not _is_wine_builtin_pe(p):
+                    non_builtin.append(f"{canon}/{name}")
+    if non_builtin:
+        res["errors"].append(
+            f"not Wine builtin PE DLLs ({', '.join(non_builtin)}); Wine ignores non-builtin DLLs in its dll dir, "
+            "use the '*-builtin.tar.gz' release asset"
+        )
+    for name in spec["required_win"]:
+        if name not in files.get("x86_64-windows", {}):
+            res["errors"].append(f"missing required x86_64-windows/{name}")
+    unix_dir = arch.get("x86_64-unix")
+    for name in spec["unix"]:
+        p = unix_dir / name if unix_dir else None
+        if p is None or not p.is_file():
+            res["errors"].append(f"missing required x86_64-unix/{name}")
+        else:
+            files.setdefault("x86_64-unix", {})[name] = str(p.resolve())
+    res["files"] = files
+    res["ok"] = not res["errors"]
+    return res
+
+
+def layer_install_dir(kind: str) -> Path:
+    return PORT86_LAYERS_DIR / kind
+
+
+def resolve_layer_dir(kind: str, explicit: str | None) -> dict[str, Any]:
+    root = Path(explicit).expanduser().resolve() if explicit else layer_install_dir(kind)
+    info = validate_layer_dir(kind, root)
+    if not info["ok"]:
+        hint = "" if explicit else f"; install it with: gptk-x86 layers install {kind}"
+        fail(f"{LAYER_SPECS[kind]['label']} layer not usable at '{root}': {'; '.join(info['errors'])}{hint}")
+    return info
+
+
+def layer_overlay_path(wine_root: Path, kind: str, layer_base: Path) -> Path:
+    slug = hashlib.sha1(f"{wine_root}|{kind}|{layer_base}".encode("utf-8")).hexdigest()[:12]
+    return (Path.home() / "Library" / "Application Support" / "GPTK-x86" / "WineOverlays" / f"{kind}-{slug}").resolve()
+
+
+def ensure_layer_overlay(wine_root: Path, kind: str, layer_info: dict[str, Any]) -> Path:
+    base = Path(layer_info["base"])
+    overlay = layer_overlay_path(wine_root, kind, base)
+    replacements: dict[str, dict[str, Path]] = {}
+    sig: list[Any] = []
+    for arch_dir, names in sorted(layer_info["files"].items()):
+        for name, src in sorted(names.items()):
+            replacements.setdefault(arch_dir, {})[name] = Path(src)
+            sig.append([arch_dir, name, int(Path(src).stat().st_mtime_ns)])
+    meta = {"kind": kind, "wine_root": str(wine_root), "layer_base": str(base), "sig": sig}
+    return _build_wine_overlay(wine_root, overlay, replacements, meta)
+
+
+def layer_overrides(kind: str, layer_info: dict[str, Any]) -> dict[str, str]:
+    spec = LAYER_SPECS[kind]
+    present = {Path(n).stem for n in layer_info["files"].get("x86_64-windows", {})}
+    return {stem: spec["override_mode"] for stem in spec["override_dlls"] if stem in present}
+
+
+def layer_runtime_env(kind: str, hud: bool) -> dict[str, str]:
+    env: dict[str, str] = {}
+    if kind == "dxvk":
+        # All x86_64 Macs use Intel/AMD GPUs; MoltenVK argument buffers regress frame pacing there.
+        env["MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS"] = "0"
+        if hud:
+            env["DXVK_HUD"] = "fps,devinfo"
+    elif kind == "dxmt":
+        if hud:
+            env["DXMT_HUD"] = "1"
+    return env
+
+
+def _safe_extract_tar(archive: Path, dest: Path) -> None:
+    dest_res = dest.resolve()
+    with tarfile.open(archive, "r:*") as tf:
+        members = []
+        for m in tf.getmembers():
+            name = m.name
+            if name.startswith("/") or ".." in Path(name).parts:
+                fail(f"refusing unsafe tar member path '{name}'")
+            if m.issym() or m.islnk() or m.isdev():
+                continue
+            target = (dest / name).resolve()
+            if target != dest_res and dest_res not in target.parents:
+                fail(f"refusing tar member escaping destination '{name}'")
+            members.append(m)
+        tf.extractall(dest, members=members)
+
+
+def _layer_version_from_name(name: str) -> str:
+    for ext in (".tar.gz", ".tar.xz", ".tgz", ".txz", ".tar"):
+        if name.lower().endswith(ext):
+            name = name[: -len(ext)]
+            break
+    m = re.search(r"v\d+(?:\.\d+)+(?:-[0-9A-Za-z.]+)*", name)
+    if not m:
+        return name
+    ver = m.group(0)
+    for suffix in ("-builtin", "-repack"):
+        ver = ver.replace(suffix, "")
+    return ver
+
+
+def install_layer(kind: str, source: Path, version: str | None = None, source_url: str | None = None) -> dict[str, Any]:
+    spec = LAYER_SPECS[kind]
+    source = source.expanduser().resolve()
+    if not source.exists():
+        fail(f"layer source '{source}' does not exist")
+    PORT86_LAYERS_DIR.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=f".staging-{kind}-", dir=str(PORT86_LAYERS_DIR)))
+    try:
+        if source.is_dir():
+            src_root = source
+        else:
+            low = source.name.lower()
+            if not low.endswith((".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar")):
+                fail(f"unsupported layer archive '{source.name}' (expect .tar.gz/.tar.xz or a folder)")
+            src_root = staging / "extract"
+            src_root.mkdir()
+            _safe_extract_tar(source, src_root)
+        info = validate_layer_dir(kind, src_root)
+        if not info["ok"]:
+            fail(f"invalid {spec['label']} layer: {'; '.join(info['errors'])}")
+        out = staging / "layer"
+        for arch_dir, names in info["files"].items():
+            (out / arch_dir).mkdir(parents=True, exist_ok=True)
+            for name, src in names.items():
+                shutil.copyfile(src, out / arch_dir / name)
+                (out / arch_dir / name).chmod(0o755 if arch_dir.endswith("-unix") else 0o644)
+        meta = {
+            "kind": kind,
+            "label": spec["label"],
+            "version": version or _layer_version_from_name(source.name),
+            "source": str(source),
+            "source_url": source_url,
+            "installed_at": int(time.time()),
+        }
+        (out / LAYER_MARKER_NAME).write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        subprocess.run(["/usr/bin/xattr", "-dr", "com.apple.quarantine", str(out)], capture_output=True, timeout=30)
+        dest = layer_install_dir(kind)
+        if dest.exists() or dest.is_symlink():
+            safe_remove_tree(dest, require_marker=LAYER_MARKER_NAME if dest.is_dir() and not dest.is_symlink() else None)
+        os.rename(out, dest)
+    finally:
+        if staging.exists():
+            safe_remove_tree(staging)
+    return layer_status(kind)
+
+
+def layer_status(kind: str) -> dict[str, Any]:
+    spec = LAYER_SPECS[kind]
+    dest = layer_install_dir(kind)
+    meta: dict[str, Any] = {}
+    marker = dest / LAYER_MARKER_NAME
+    if marker.is_file():
+        try:
+            meta = json.loads(marker.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+    info = validate_layer_dir(kind, dest) if dest.is_dir() else {"ok": False, "errors": ["not installed"], "files": {}}
+    return {
+        "kind": kind,
+        "label": spec["label"],
+        "repo": spec["repo"],
+        "path": str(dest),
+        "installed": bool(info["ok"]),
+        "version": meta.get("version"),
+        "installed_at": meta.get("installed_at"),
+        "source_url": meta.get("source_url"),
+        "has_i386": "i386-windows" in info.get("files", {}),
+        "errors": [] if info["ok"] else info.get("errors", []),
+    }
+
+
+def _github_json(url: str) -> Any:
+    last_err: Exception | None = None
+    for proxy in (None, DEFAULT_CLASH_PROXY):
+        handlers: list[Any] = [urllib.request.ProxyHandler({"http": proxy, "https": proxy} if proxy else {})]
+        opener = urllib.request.build_opener(*handlers)
+        req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "gptk-x86"})
+        try:
+            with opener.open(req, timeout=20) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+    fail(f"GitHub API request failed ({url}): {last_err}")
+    raise AssertionError("unreachable")
+
+
+def _download_url(url: str, dest: Path) -> None:
+    last_err: Exception | None = None
+    for proxy in (None, DEFAULT_CLASH_PROXY):
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy} if proxy else {}))
+        req = urllib.request.Request(url, headers={"User-Agent": "gptk-x86"})
+        try:
+            with opener.open(req, timeout=60) as resp, dest.open("wb") as f:
+                shutil.copyfileobj(resp, f, 1024 * 1024)
+            return
+        except Exception as exc:  # noqa: BLE001
+            last_err = exc
+    fail(f"download failed ({url}): {last_err}")
+
+
+def latest_layer_asset(kind: str) -> dict[str, Any]:
+    spec = LAYER_SPECS[kind]
+    releases = _github_json(f"https://api.github.com/repos/{spec['repo']}/releases?per_page=10")
+    for rel in releases if isinstance(releases, list) else []:
+        for asset in rel.get("assets", []):
+            if str(asset.get("name", "")).lower().endswith(spec["asset_suffixes"]):
+                return {
+                    "tag": rel.get("tag_name"),
+                    "name": asset["name"],
+                    "size": asset.get("size"),
+                    "url": asset["browser_download_url"],
+                }
+    fail(f"no '*-builtin' release asset found for {spec['repo']}")
+    raise AssertionError("unreachable")
+
+
+def cmd_layers(args: argparse.Namespace) -> int:
+    sub = args.layers_cmd
+    if sub == "list":
+        d3d: dict[str, Any] = {"kind": "d3dmetal", "label": "D3DMetal-x86", "installed": False, "path": None, "builtin": True}
+        try:
+            rt = discover_runtime_dir(getattr(args, "runtime_dir", None))
+            d3d.update({"installed": True, "path": str(rt)})
+        except SystemExit:
+            pass
+        payload = {"layers_dir": str(PORT86_LAYERS_DIR), "layers": [d3d] + [layer_status(k) for k in LAYER_SPECS]}
+        if args.json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            for item in payload["layers"]:
+                state = "installed" if item["installed"] else "not installed"
+                print(f"{item['label']:<14} {state:<14} {item.get('version') or ''} {item.get('path') or ''}")
+        return 0
+    if sub == "latest":
+        res = latest_layer_asset(args.kind)
+        print(json.dumps(res, indent=2, ensure_ascii=False) if args.json else f"{res['tag']} {res['url']}")
+        return 0
+    if sub == "install":
+        kind = args.kind
+        source_url = args.url
+        version = args.version
+        tmp_archive: Path | None = None
+        try:
+            if args.source:
+                src = Path(args.source)
+            else:
+                if not source_url:
+                    asset = latest_layer_asset(kind)
+                    source_url = asset["url"]
+                    version = version or _layer_version_from_name(asset["name"])
+                fd, tmp_name = tempfile.mkstemp(prefix=f"port86-{kind}-", suffix=Path(source_url).name)
+                os.close(fd)
+                tmp_archive = Path(tmp_name)
+                eprint(f"Downloading {source_url}")
+                _download_url(source_url, tmp_archive)
+                src = tmp_archive.with_name(Path(source_url).name)
+                os.replace(tmp_archive, src)
+                tmp_archive = src
+            res = install_layer(kind, src, version=version, source_url=source_url)
+        finally:
+            if tmp_archive is not None and tmp_archive.exists():
+                tmp_archive.unlink()
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            print(f"Installed {res['label']} {res.get('version') or ''} -> {res['path']}")
+        return 0 if res["installed"] else 1
+    if sub == "remove":
+        dest = layer_install_dir(args.kind)
+        if dest.exists():
+            safe_remove_tree(dest, require_marker=LAYER_MARKER_NAME)
+        res = layer_status(args.kind)
+        print(json.dumps(res, indent=2, ensure_ascii=False) if args.json else f"Removed {res['label']} layer")
+        return 0
+    fail(f"unknown layers subcommand '{sub}'")
+    return 1
 
 
 def user_bottles_dir() -> Path:
@@ -1732,6 +2132,14 @@ def cmd_run(args: argparse.Namespace) -> int:
         fail("missing Windows program executable to run")
 
     backend = getattr(args, "backend", "d3dmetal") or "d3dmetal"
+    if backend not in GRAPHICS_BACKENDS:
+        fail(f"unsupported --backend '{backend}' (use {', '.join(GRAPHICS_BACKENDS)})")
+    if args.crossover and backend in LAYER_SPECS:
+        fail(
+            f"--backend {backend} is only supported with a standalone Wine prefix (--wine/--prefix); "
+            "CrossOver bottles keep their own CX_GRAPHICS_BACKEND handling"
+        )
+    layer_env_keys: list[str] = []
     is_msi = bool(getattr(args, "msi", False)) or exe_and_args[0].lower().endswith(".msi")
     if is_msi and Path(exe_and_args[0]).name.lower() != "msiexec":
         exe_and_args = ["msiexec", "/i", exe_and_args[0], *exe_and_args[1:]]
@@ -1864,8 +2272,39 @@ def cmd_run(args: argparse.Namespace) -> int:
             wine_lib_dir = effective_wine_root / "lib" / "wine"
             if user_overrides:
                 env["WINEDLLOVERRIDES"] = merge_winedlloverrides(env.get("WINEDLLOVERRIDES", ""), user_overrides)
+        elif backend in LAYER_SPECS:
+            layer_info = resolve_layer_dir(backend, getattr(args, "layer_dir", None))
+            layer_base = Path(layer_info["base"])
+            if args.dry_run:
+                effective_wine_root = layer_overlay_path(wine_root, backend, layer_base)
+                runner = effective_wine_root / "bin" / raw_runner.name
+            else:
+                effective_wine_root = ensure_layer_overlay(wine_root, backend, layer_info)
+                runner = find_wine_executable(effective_wine_root) or (effective_wine_root / "bin" / raw_runner.name)
+            wineserver = effective_wine_root / "bin" / "wineserver"
+            if wineserver.is_file() or (args.dry_run and (wine_root / "bin" / "wineserver").is_file()):
+                env["WINESERVER"] = str(wineserver)
+            wine_lib_dir = effective_wine_root / "lib" / "wine"
+            dll_paths = [str(layer_base), str(wine_lib_dir)]
+            for item in env.get("WINEDLLPATH", "").split(":"):
+                if item and item not in dll_paths:
+                    dll_paths.append(item)
+            env["WINEDLLPATH"] = ":".join(dll_paths)
+            merged_ov = layer_overrides(backend, layer_info)
+            merged_ov.update(user_overrides)
+            env["WINEDLLOVERRIDES"] = merge_winedlloverrides(env.get("WINEDLLOVERRIDES", ""), merged_ov)
+            for k, v in layer_runtime_env(backend, bool(args.hud)).items():
+                if k not in custom_env:
+                    env[k] = v
+                    layer_env_keys.append(k)
+            if backend == "dxmt" and getattr(args, "no_cache", False) and "DXMT_SHADER_CACHE" not in custom_env:
+                env["DXMT_SHADER_CACHE"] = "0"
+                layer_env_keys.append("DXMT_SHADER_CACHE")
+            if backend == "dxvk" and args.hud and "MTL_HUD_ENABLED" not in custom_env:
+                # DXVK draws its own HUD; avoid stacking the Metal performance HUD on top.
+                env.pop("MTL_HUD_ENABLED", None)
         else:
-            rt_dir = discover_runtime_dir(args.runtime_dir)
+            rt_dir = discover_runtime_dir(args.runtime_dir or getattr(args, "layer_dir", None))
             if args.dry_run:
                 effective_wine_root = (
                     wine_root
@@ -1913,14 +2352,18 @@ def cmd_run(args: argparse.Namespace) -> int:
     if args.dry_run:
         shown = {k: env[k] for k in sorted(set(opt_set) | set(custom_env)) if k in env}
         if not args.crossover:
-            for k in ("WINEPREFIX", "WINEARCH", "WINESERVER", "WINEDLLPATH", "WINEDLLOVERRIDES", "DYLD_FALLBACK_LIBRARY_PATH"):
+            for k in ("WINEPREFIX", "WINEARCH", "WINESERVER", "WINEDLLPATH", "WINEDLLOVERRIDES", "DYLD_FALLBACK_LIBRARY_PATH", *layer_env_keys):
                 if k in env:
                     shown[k] = env[k]
+            if backend == "dxvk" and args.hud:
+                shown.pop("MTL_HUD_ENABLED", None)
         else:
             shown["CX_GRAPHICS_BACKEND"] = "wined3d" if backend == "wine" else "bottle-default"
         if "CX_BOTTLE_PATH" in env:
             shown["CX_BOTTLE_PATH"] = env["CX_BOTTLE_PATH"]
         print("Backend :", backend)
+        if not args.crossover and backend != "wine":
+            print("Overlay :", effective_wine_root)
         if resolved_cwd:
             print("Cwd     :", resolved_cwd)
         print("Command :", " ".join(shlex.quote(c) for c in cmd))
@@ -4532,6 +4975,7 @@ def cmd_prefix(args: argparse.Namespace) -> int:
             log_dir=None,
             clear_log_dir=False,
             runtime_dir=args.runtime_dir,
+            layer_dir=getattr(args, "layer_dir", None),
             config=None,
             profile=False,
             program=[str(installer)],
@@ -4759,12 +5203,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_stat.add_argument("--json", action="store_true", help="Emit JSON output")
     p_stat.set_defaults(func=cmd_status)
 
-    p_run = sub.add_parser("run", help="Launch a Windows executable under D3DMetal-x86 or native Wine")
+    p_run = sub.add_parser("run", help="Launch a Windows executable under D3DMetal-x86, DXVK-macOS, DXMT, or WineD3D")
     p_run.add_argument("--crossover", help="CrossOver bottle name or bottle directory path")
     p_run.add_argument("--crossover-app", help="Path to CrossOver.app")
     p_run.add_argument("--wine", help="Standalone Wine root, .app bundle (e.g. Gcenx Wine Staging.app), or 'auto'")
     p_run.add_argument("--prefix", help="Wine prefix path (required with --wine)")
-    p_run.add_argument("--backend", choices=("d3dmetal", "wine"), default="d3dmetal", help="Graphics backend: d3dmetal (default) or native wine")
+    p_run.add_argument("--backend", choices=GRAPHICS_BACKENDS, default="d3dmetal", help="Graphics translation layer: d3dmetal (default, DX10/11/12->Metal), dxvk (DXVK-macOS, DX10/11->Vulkan->MoltenVK), dxmt (DXMT, DX10/11->Metal), or wine (WineD3D)")
+    p_run.add_argument("--layer-dir", help="Custom translation layer directory for --backend dxvk/dxmt (or D3DMetal-x86 runtime for d3dmetal)")
     p_run.add_argument("--cwd", help="Working directory (host path or Windows C:\\... path)")
     p_run.add_argument("--env", action="append", default=[], help="Extra environment variable KEY=VALUE (repeatable)")
     p_run.add_argument("--dll-override", action="append", default=[], help="Per-launch DLL override NAME=MODE (e.g. winmm=n,b)")
@@ -4778,6 +5223,28 @@ def build_parser() -> argparse.ArgumentParser:
     add_runtime_option_flags(p_run, include_run_only=True)
     p_run.add_argument("program", nargs=argparse.REMAINDER, help="Windows executable and arguments")
     p_run.set_defaults(func=cmd_run)
+
+    p_layers = sub.add_parser("layers", help="Manage isolated graphics translation layers (DXVK-macOS / DXMT) under Port86/Layers")
+    ly_sub = p_layers.add_subparsers(dest="layers_cmd", required=True)
+    ly_list = ly_sub.add_parser("list", help="Show D3DMetal-x86 / DXVK-macOS / DXMT install state")
+    ly_list.add_argument("--runtime-dir", help="Override D3DMetal-x86 runtime directory")
+    ly_list.add_argument("--json", action="store_true", help="Emit JSON output")
+    ly_list.set_defaults(func=cmd_layers)
+    ly_latest = ly_sub.add_parser("latest", help="Query the latest '*-builtin' GitHub release asset for a layer")
+    ly_latest.add_argument("kind", choices=tuple(LAYER_SPECS))
+    ly_latest.add_argument("--json", action="store_true", help="Emit JSON output")
+    ly_latest.set_defaults(func=cmd_layers)
+    ly_inst = ly_sub.add_parser("install", help="Install a layer from GitHub (default), a URL, a local .tar.gz/.tar.xz, or a folder")
+    ly_inst.add_argument("kind", choices=tuple(LAYER_SPECS))
+    ly_inst.add_argument("--source", help="Local archive (.tar.gz/.tar.xz) or extracted folder")
+    ly_inst.add_argument("--url", help="Explicit download URL (Clash 127.0.0.1:7890 fallback)")
+    ly_inst.add_argument("--version", help="Version label to record")
+    ly_inst.add_argument("--json", action="store_true", help="Emit JSON output")
+    ly_inst.set_defaults(func=cmd_layers)
+    ly_rm = ly_sub.add_parser("remove", help="Remove an installed layer")
+    ly_rm.add_argument("kind", choices=tuple(LAYER_SPECS))
+    ly_rm.add_argument("--json", action="store_true", help="Emit JSON output")
+    ly_rm.set_defaults(func=cmd_layers)
 
     p_pref = sub.add_parser("prefix", help="Manage Wine prefixes, CJK fonts, DPI, winetricks, folders, shortcuts, and installers")
     px_sub = p_pref.add_subparsers(dest="prefix_cmd", required=True)
@@ -4906,7 +5373,8 @@ def build_parser() -> argparse.ArgumentParser:
     px_inst.add_argument("--crossover", help="CrossOver bottle name or path")
     px_inst.add_argument("--crossover-app", help="Path to CrossOver.app")
     px_inst.add_argument("--installer", required=True, help="Path to .exe or .msi installer")
-    px_inst.add_argument("--backend", choices=("d3dmetal", "wine"), default="d3dmetal", help="Backend while running installer")
+    px_inst.add_argument("--backend", choices=GRAPHICS_BACKENDS, default="d3dmetal", help="Graphics layer while running installer")
+    px_inst.add_argument("--layer-dir", help="Custom translation layer directory for --backend dxvk/dxmt")
     px_inst.add_argument("--auto-init", action="store_true", help="Auto-initialize standalone prefix if not yet initialized")
     px_inst.add_argument("--cjk-fonts", action="store_true", help="Inject CJK fonts during auto-init")
     px_inst.add_argument("--dpi", type=int, choices=(96, 120, 144, 192), help="DPI during auto-init")
