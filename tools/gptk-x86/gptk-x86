@@ -1487,6 +1487,47 @@ def scan_cache_summary(cache_root: Path | None = None, exe_filter: str | None = 
     }
 
 
+def _probe_host_tools() -> dict[str, Any]:
+    merged = _merged_homebrew_path()
+
+    def _find_tool(names: tuple[str, ...]) -> str | None:
+        for nm in names:
+            p = shutil.which(nm, path=merged)
+            if p:
+                return p
+            for prefix_dir in ("/opt/homebrew/bin", "/usr/local/bin"):
+                cand = Path(prefix_dir) / nm
+                if cand.is_file() and os.access(cand, os.X_OK):
+                    return str(cand)
+        return None
+
+    cab_path = _find_tool(("cabextract",))
+    seven_path = _find_tool(("7zz", "7z", "7za"))
+    wt_cached = PORT86_BIN_DIR / "winetricks"
+    wt_path = str(wt_cached) if (wt_cached.is_file() and os.access(wt_cached, os.X_OK)) else _find_tool(("winetricks",))
+
+    return {
+        "cabextract": {
+            "name": "cabextract",
+            "found": cab_path is not None,
+            "path": cab_path,
+            "install_hint": "brew install cabextract",
+        },
+        "sevenzip": {
+            "name": "7z / 7zz",
+            "found": seven_path is not None,
+            "path": seven_path,
+            "install_hint": "brew install 7zip",
+        },
+        "winetricks": {
+            "name": "winetricks",
+            "found": wt_path is not None,
+            "path": wt_path,
+            "install_hint": "brew install winetricks",
+        },
+    }
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     doctor_bin = discover_doctor_binary()
     proc = subprocess.run([str(doctor_bin), "--json"], capture_output=True, text=True)
@@ -1527,6 +1568,20 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     cache_summary = scan_cache_summary()
     wine_engines = discover_standalone_wines()
+    host_tools = _probe_host_tools()
+
+    d3d_layer: dict[str, Any] = {
+        "kind": "d3dmetal",
+        "label": "D3DMetal-x86",
+        "repo": "Tesget512/mullion",
+        "installed": bool(rt_info is not None and rt_info.get("ok", False)),
+        "builtin": True,
+        "path": rt_info.get("runtime_dir") if rt_info is not None else None,
+        "version": f"AIRCONV v{AIRCONV_VERSION}",
+        "has_i386": False,
+        "errors": [] if (rt_info is not None and rt_info.get("ok", False)) else ([rt_error] if rt_error else ["incomplete runtime"]),
+    }
+    graphics_layers = [d3d_layer, layer_status("dxvk"), layer_status("dxmt")]
 
     combined = {
         "tool_version": TOOL_VERSION,
@@ -1535,6 +1590,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "runtime": rt_info if rt_info is not None else {"ok": False, "error": rt_error},
         "crossover": cx_info,
         "wine_engines": wine_engines,
+        "host_tools": host_tools,
+        "graphics_layers": graphics_layers,
         "bottles": bottles_info,
         "shader_cache": {
             "root": cache_summary["cache_root"],
@@ -1568,6 +1625,17 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             print(f"Standalone Wine : {labels}")
         else:
             print("Standalone Wine : Not detected (supports Gcenx /Applications/Wine *.app or custom --wine)")
+
+        tools_summary = ", ".join(
+            f"{t['name']}={'OK' if t['found'] else 'MISSING (' + t['install_hint'] + ')'}"
+            for t in (host_tools["cabextract"], host_tools["sevenzip"], host_tools["winetricks"])
+        )
+        print(f"Host Tools      : {tools_summary}")
+        layers_summary = ", ".join(
+            f"{ly['label']}={'OK' if ly['installed'] else 'not installed'}"
+            for ly in graphics_layers
+        )
+        print(f"Graphics Layers : {layers_summary}")
 
         if bottles_info:
             print(f"User Bottles ({len(bottles_info)}):")
@@ -3545,6 +3613,317 @@ def _apply_retina_mode_target(
     return {"ok": True, "target_root": str(target_root), "retina_mode": bool(enabled), "value": val}
 
 
+WINVER_SPECS: dict[str, dict[str, Any]] = {
+    "win11": {
+        "CurrentVersion": "6.3",
+        "CurrentBuild": "22000",
+        "Major": 10,
+        "Minor": 0,
+        "ProductName": "Microsoft Windows 11",
+        "CSDVersion": "",
+    },
+    "win10": {
+        "CurrentVersion": "6.3",
+        "CurrentBuild": "19045",
+        "Major": 10,
+        "Minor": 0,
+        "ProductName": "Microsoft Windows 10",
+        "CSDVersion": "",
+    },
+    "win81": {
+        "CurrentVersion": "6.3",
+        "CurrentBuild": "9600",
+        "Major": 6,
+        "Minor": 3,
+        "ProductName": "Microsoft Windows 8.1",
+        "CSDVersion": "",
+    },
+    "win7": {
+        "CurrentVersion": "6.1",
+        "CurrentBuild": "7601",
+        "Major": 6,
+        "Minor": 1,
+        "ProductName": "Microsoft Windows 7",
+        "CSDVersion": "Service Pack 1",
+    },
+    "winxp": {
+        "CurrentVersion": "5.1",
+        "CurrentBuild": "2600",
+        "Major": 5,
+        "Minor": 1,
+        "ProductName": "Microsoft Windows XP",
+        "CSDVersion": "Service Pack 3",
+    },
+}
+
+
+def _infer_prefix_winver(p: Path, meta: dict[str, Any]) -> str:
+    raw = str(meta.get("winver") or "").strip().lower()
+    if raw in WINVER_SPECS:
+        return raw
+    user_reg = p / "user.reg"
+    if user_reg.is_file():
+        try:
+            ureg = user_reg.read_text(encoding="utf-8", errors="replace")
+            m = re.search(r'\[Software\\\\Wine\][^\[]*?"Version"="([a-zA-Z0-9]+)"', ureg, re.DOTALL)
+            if m and m.group(1).lower() in WINVER_SPECS:
+                return m.group(1).lower()
+        except OSError:
+            pass
+    sys_reg = p / "system.reg"
+    if sys_reg.is_file():
+        try:
+            sreg = sys_reg.read_text(encoding="utf-8", errors="replace")
+            m = re.search(r'"CurrentBuild"="(\d+)"', sreg)
+            if m:
+                build = m.group(1)
+                if build.startswith("22") or build.startswith("26"):
+                    return "win11"
+                if build in ("19045", "19044", "19043", "19042", "19041", "18363", "17763", "10240"):
+                    return "win10"
+                if build in ("9600", "9200"):
+                    return "win81"
+                if build in ("7601", "7600"):
+                    return "win7"
+                if build in ("2600", "3790"):
+                    return "winxp"
+        except OSError:
+            pass
+    return "win10"
+
+
+def _apply_winver_target(
+    *,
+    target_root: Path,
+    version: str,
+    wine_root: Path | None = None,
+    crossover_bottle: Path | None = None,
+    crossover_app: Path | None = None,
+) -> dict[str, Any]:
+    ver = version.strip().lower()
+    if ver not in WINVER_SPECS:
+        fail(f"unsupported Windows version '{version}'; choose from {', '.join(WINVER_SPECS)}")
+    assert_not_protected_app(target_root)
+    spec = WINVER_SPECS[ver]
+
+    if crossover_bottle is None and wine_root is not None:
+        runner, ws, env = _prefix_base_env(wine_root, target_root)
+        cfg_env = dict(env)
+        cfg_env["WINEDLLOVERRIDES"] = "mscoree,mshtml="
+        try:
+            subprocess.run(
+                [str(runner), "winecfg", "-v", ver],
+                env=cfg_env,
+                capture_output=True,
+                text=True,
+                timeout=45,
+            )
+        except subprocess.TimeoutExpired:
+            pass
+        _wait_wineserver(ws, cfg_env, timeout=15.0)
+
+    reg_lines = [
+        "Windows Registry Editor Version 5.00",
+        "",
+        "[HKEY_CURRENT_USER\\Software\\Wine]",
+        f'"Version"="{ver}"',
+    ]
+    for nt_key in (
+        "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+        "HKEY_LOCAL_MACHINE\\SOFTWARE\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion",
+    ):
+        reg_lines.extend([
+            "",
+            f"[{nt_key}]",
+            f'"CurrentVersion"="{spec["CurrentVersion"]}"',
+            f'"CurrentBuild"="{spec["CurrentBuild"]}"',
+            f'"CurrentBuildNumber"="{spec["CurrentBuild"]}"',
+            f'"CurrentMajorVersionNumber"=dword:{spec["Major"]:08x}',
+            f'"CurrentMinorVersionNumber"=dword:{spec["Minor"]:08x}',
+            f'"ProductName"="{spec["ProductName"]}"',
+            f'"CSDVersion"="{spec["CSDVersion"]}"',
+        ])
+    _import_reg_text(
+        reg_text="\n".join(reg_lines) + "\n",
+        prefix=target_root,
+        wine_root=wine_root,
+        crossover_bottle=crossover_bottle,
+        crossover_app=crossover_app,
+    )
+    if crossover_bottle is None:
+        _write_prefix_meta(target_root, {"winver": ver})
+    return {
+        "ok": True,
+        "target_root": str(target_root),
+        "winver": ver,
+        "product_name": spec["ProductName"],
+    }
+
+
+def _list_prefix_drives(target_root: Path) -> list[dict[str, Any]]:
+    dosdevices = target_root / "dosdevices"
+    drives: list[dict[str, Any]] = []
+    if not dosdevices.is_dir():
+        return drives
+    try:
+        entries = list(dosdevices.iterdir())
+    except OSError:
+        return drives
+    for entry in entries:
+        if not re.fullmatch(r"[a-z]:", entry.name, re.IGNORECASE):
+            continue
+        letter = entry.name[0].upper()
+        is_sym = entry.is_symlink()
+        raw_target = ""
+        resolved_str = ""
+        exists = False
+        if is_sym:
+            try:
+                raw_target = os.readlink(entry)
+            except OSError:
+                raw_target = ""
+        else:
+            raw_target = str(entry)
+        try:
+            res_p = (dosdevices / raw_target).resolve() if (is_sym and not os.path.isabs(raw_target)) else entry.resolve()
+            resolved_str = str(res_p)
+            exists = entry.exists()
+        except OSError:
+            resolved_str = raw_target
+            exists = False
+        drives.append({
+            "letter": letter,
+            "link_name": entry.name.lower(),
+            "target": raw_target,
+            "resolved": resolved_str,
+            "is_symlink": is_sym,
+            "exists": exists,
+            "protected": letter == "C",
+        })
+    drives.sort(key=lambda d: d["letter"])
+    return drives
+
+
+def _manage_prefix_drives_target(
+    *,
+    target_root: Path,
+    set_mappings: list[str] | None = None,
+    remove_letters: list[str] | None = None,
+    z_drive: str | None = None,
+    is_crossover: bool = False,
+) -> dict[str, Any]:
+    assert_not_protected_app(target_root)
+    dosdevices = target_root / "dosdevices"
+    if not target_root.is_dir():
+        fail(f"prefix/bottle directory does not exist: '{target_root}'")
+    dosdevices.mkdir(parents=True, exist_ok=True)
+    assert_not_protected_app(dosdevices)
+
+    for raw_item in set_mappings or []:
+        if "=" not in raw_item:
+            fail(f"--set expects LETTER=/host/path (e.g. D=/Volumes/Games), got '{raw_item}'")
+        raw_letter, raw_path = raw_item.split("=", 1)
+        letter = raw_letter.strip().rstrip(":").upper()
+        if not re.fullmatch(r"[A-Z]", letter):
+            fail(f"invalid drive letter '{raw_letter}' (use single letter A-Z)")
+        if letter == "C":
+            fail("C: is protected and cannot be reassigned")
+        target_dir = Path(raw_path.strip()).expanduser()
+        if not target_dir.is_dir():
+            fail(f"drive target directory does not exist: '{target_dir}'")
+        link_path = dosdevices / f"{letter.lower()}:"
+        if link_path.exists() or link_path.is_symlink():
+            if not link_path.is_symlink():
+                fail(f"refusing to overwrite non-symlink drive entry '{link_path}'")
+            link_path.unlink()
+        os.symlink(str(target_dir.resolve()), link_path)
+
+    for raw_letter in remove_letters or []:
+        letter = raw_letter.strip().rstrip(":").upper()
+        if not re.fullmatch(r"[A-Z]", letter):
+            fail(f"invalid drive letter '{raw_letter}' (use single letter A-Z)")
+        if letter == "C":
+            fail("C: is protected and cannot be removed")
+        link_path = dosdevices / f"{letter.lower()}:"
+        if link_path.is_symlink():
+            link_path.unlink()
+        elif link_path.exists():
+            fail(f"refusing to remove non-symlink drive entry '{link_path}'")
+
+    z_link = dosdevices / "z:"
+    if z_drive == "on":
+        if z_link.is_symlink():
+            z_link.unlink()
+        elif z_link.exists():
+            fail(f"refusing to overwrite non-symlink Z: entry '{z_link}'")
+        os.symlink("/", z_link)
+    elif z_drive == "off":
+        if z_link.is_symlink():
+            z_link.unlink()
+        elif z_link.exists():
+            fail(f"refusing to remove non-symlink Z: entry '{z_link}'")
+
+    z_enabled = z_link.is_symlink() or z_link.exists()
+    if not is_crossover:
+        _write_prefix_meta(target_root, {"z_drive_enabled": z_enabled})
+    return {
+        "ok": True,
+        "root": str(target_root),
+        "z_drive_enabled": z_enabled,
+        "drives": _list_prefix_drives(target_root),
+    }
+
+
+def _clone_prefix_impl(
+    *,
+    source: Path,
+    name: str,
+    dest_dir: Path | None = None,
+) -> dict[str, Any]:
+    src = source.expanduser().resolve()
+    if not src.is_dir():
+        fail(f"source prefix directory does not exist: '{src}'")
+    assert_not_protected_app(src)
+    clean_name = name.strip()
+    if not clean_name or clean_name in (".", "..") or "/" in clean_name or "\\" in clean_name:
+        fail(f"invalid cloned prefix name '{name}'")
+    parent_dir = dest_dir.expanduser().resolve() if dest_dir else src.parent
+    parent_dir.mkdir(parents=True, exist_ok=True)
+    dest = (parent_dir / clean_name).resolve()
+    assert_not_protected_app(dest)
+    if dest.exists() or dest.is_symlink():
+        fail(f"destination already exists: '{dest}'")
+
+    cow_used = True
+    proc = subprocess.run(["/bin/cp", "-cRP", str(src), str(dest)], capture_output=True, text=True, timeout=300)
+    if proc.returncode != 0:
+        if dest.is_dir():
+            shutil.rmtree(dest, ignore_errors=True)
+        cow_used = False
+        fallback = subprocess.run(["/bin/cp", "-RP", str(src), str(dest)], capture_output=True, text=True, timeout=300)
+        if fallback.returncode != 0:
+            if dest.is_dir():
+                shutil.rmtree(dest, ignore_errors=True)
+            detail = fallback.stderr.strip() or proc.stderr.strip() or f"cp exited {fallback.returncode}"
+            fail(f"failed to clone prefix: {detail}")
+
+    _write_prefix_meta(
+        dest,
+        {
+            "name": clean_name,
+            "cloned_from": str(src),
+            "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        },
+    )
+    return {
+        "ok": True,
+        "cow_used": cow_used,
+        "source": str(src),
+        "dest": str(dest),
+        "prefix": _inspect_single_prefix(dest),
+    }
+
+
 def _ensure_vc_runtime_registry(
     *,
     target_root: Path,
@@ -4529,6 +4908,10 @@ def _inspect_single_prefix(p: Path) -> dict[str, Any]:
                     retina_mode = True
             except OSError:
                 pass
+    z_link = p / "dosdevices" / "z:"
+    z_enabled = z_link.is_symlink() or z_link.exists()
+    winver = _infer_prefix_winver(p, meta)
+    drives = _list_prefix_drives(p)
     return {
         "name": meta.get("name") or p.name,
         "path": str(p),
@@ -4539,6 +4922,9 @@ def _inspect_single_prefix(p: Path) -> dict[str, Any]:
         "font_mode": font_mode,
         "font_smooth": font_smooth,
         "retina_mode": bool(retina_mode),
+        "winver": winver,
+        "z_drive_enabled": bool(z_enabled),
+        "drives": drives,
         "custom_fonts": custom_fonts,
         "dpi": dpi or 96,
         "wine_root": meta.get("wine_root"),
@@ -4583,6 +4969,8 @@ def _init_prefix_impl(
             "dpi": dpi if dpi is not None else (_read_prefix_meta(prefix).get("dpi") or 96),
             "font_mode": effective_mode if (cjk_fonts or preset in ("app", "game")) else "reset",
             "font_smooth": font_smooth,
+            "winver": _read_prefix_meta(prefix).get("winver") or "win10",
+            "z_drive_enabled": (prefix / "dosdevices" / "z:").is_symlink() or (prefix / "dosdevices" / "z:").exists(),
         },
     )
 
@@ -5116,6 +5504,65 @@ def cmd_prefix(args: argparse.Namespace) -> int:
         print(f"Launched '{action}' in prefix '{root}'")
         return 0
 
+    if sub == "winver":
+        mode, root, wine_root, cx_bottle, cx_app = _resolve_prefix_or_crossover(args)
+        if mode == "wine" and wine_root is None:
+            wine_root = _resolve_wine_root_arg(_read_prefix_meta(root).get("wine_root"))
+        res = _apply_winver_target(
+            target_root=root,
+            version=args.version,
+            wine_root=wine_root,
+            crossover_bottle=cx_bottle,
+            crossover_app=cx_app,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            print(f"Set Windows version to {res['winver']} ({res['product_name']}) in '{root}'")
+        return 0
+
+    if sub == "clone":
+        dest_dir = Path(args.dest_dir) if getattr(args, "dest_dir", None) else None
+        res = _clone_prefix_impl(
+            source=Path(args.source),
+            name=args.name,
+            dest_dir=dest_dir,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            print(f"Cloned '{res['source']}' -> '{res['dest']}' (cow={res['cow_used']})")
+        return 0
+
+    if sub == "drives":
+        mode, root, _, cx_bottle, _ = _resolve_prefix_or_crossover(args)
+        set_list = getattr(args, "set", None)
+        remove_list = getattr(args, "remove", None)
+        z_drive = getattr(args, "z_drive", None)
+        if getattr(args, "list", False) and not set_list and not remove_list and not z_drive:
+            z_link = root / "dosdevices" / "z:"
+            res = {
+                "ok": True,
+                "root": str(root),
+                "z_drive_enabled": z_link.is_symlink() or z_link.exists(),
+                "drives": _list_prefix_drives(root),
+            }
+        else:
+            res = _manage_prefix_drives_target(
+                target_root=root,
+                set_mappings=set_list,
+                remove_letters=remove_list,
+                z_drive=z_drive,
+                is_crossover=(cx_bottle is not None),
+            )
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            print(f"Drives in '{root}' (Z:={'ON' if res['z_drive_enabled'] else 'OFF'}):")
+            for d in res["drives"]:
+                print(f"  {d['letter']}: -> {d['target']} ({d['resolved']})")
+        return 0
+
     if sub == "extract-icon":
         exe_p = Path(args.exe).expanduser()
         out_p = Path(args.out).expanduser().resolve()
@@ -5318,6 +5765,33 @@ def build_parser() -> argparse.ArgumentParser:
     px_ret.add_argument("--mode", required=True, choices=("on", "off"), help="RetinaMode setting ('on' or 'off')")
     px_ret.add_argument("--json", action="store_true", help="Emit JSON output")
     px_ret.set_defaults(func=cmd_prefix)
+
+    px_winver = px_sub.add_parser("winver", help="Set Windows version (win11/win10/win81/win7/winxp) for a prefix or bottle")
+    px_winver.add_argument("--prefix", help="Standalone Wine prefix directory")
+    px_winver.add_argument("--wine", help="Standalone Wine root, .app bundle, or 'auto'")
+    px_winver.add_argument("--crossover", help="CrossOver bottle name or path")
+    px_winver.add_argument("--crossover-app", help="Path to CrossOver.app")
+    px_winver.add_argument("--version", required=True, choices=tuple(WINVER_SPECS), help="Windows version")
+    px_winver.add_argument("--json", action="store_true", help="Emit JSON output")
+    px_winver.set_defaults(func=cmd_prefix)
+
+    px_clone = px_sub.add_parser("clone", help="Instant APFS CoW clone of a Wine prefix preserving symlinks")
+    px_clone.add_argument("--source", required=True, help="Source Wine prefix directory")
+    px_clone.add_argument("--name", required=True, help="Name of the cloned prefix directory")
+    px_clone.add_argument("--dest-dir", help="Parent directory for cloned prefix (default: source parent)")
+    px_clone.add_argument("--json", action="store_true", help="Emit JSON output")
+    px_clone.set_defaults(func=cmd_prefix)
+
+    px_drives = px_sub.add_parser("drives", help="Inspect or manage Wine dosdevices drive letters and Z: root sandbox")
+    px_drives.add_argument("--prefix", help="Standalone Wine prefix directory")
+    px_drives.add_argument("--crossover", help="CrossOver bottle name or path")
+    px_drives.add_argument("--crossover-app", help="Path to CrossOver.app")
+    px_drives.add_argument("--list", action="store_true", help="List active drive letters")
+    px_drives.add_argument("--set", action="append", default=[], metavar="LETTER=PATH", help="Map drive letter D-Z (except C) to host directory")
+    px_drives.add_argument("--remove", action="append", default=[], metavar="LETTER", help="Remove symlinked drive mapping (except C)")
+    px_drives.add_argument("--z-drive", choices=("on", "off"), help="Enable or disable Z: -> / host root mapping")
+    px_drives.add_argument("--json", action="store_true", help="Emit JSON output")
+    px_drives.set_defaults(func=cmd_prefix)
 
     px_vcreg = px_sub.add_parser("vc-reg", help="Write VC++ 2015-2022 registry detection keys to avoid repeat redistributable installs")
     px_vcreg.add_argument("--prefix", help="Standalone Wine prefix directory")
