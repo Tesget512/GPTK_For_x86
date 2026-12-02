@@ -132,6 +132,7 @@ echo "[4/7] Generating AppIcon.icns..."
 TMP_ICON=$(mktemp -d "${TMPDIR:-/tmp}/port86-icon.XXXXXX")
 trap 'rm -rf "$TMP_ICON"' EXIT
 PATH="$SYS_PATH" xcrun -sdk macosx swift "$REPO_ROOT/tools/make-app-icon.swift" "$TMP_ICON/AppIcon.icns"
+PATH="$SYS_PATH" "$APP_SRC/scripts/build-wine-app.sh" "$TMP_ICON/Wine.app"
 
 echo "[5/7] Assembling ${APP_BUNDLE}..."
 rm -rf "$APP_BUNDLE"
@@ -146,6 +147,7 @@ mkdir -p \
 cp -p "$SWIFT_BIN" "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 chmod 755 "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 cp -p "$TMP_ICON/AppIcon.icns" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+cp -R "$TMP_ICON/Wine.app" "$APP_BUNDLE/Contents/Resources/Wine.app"
 
 cp -p "$TOOLS_DIR/gptk-x86" "$APP_BUNDLE/Contents/Resources/bin/gptk-x86"
 cp -p "$TOOLS_DIR/gameportingtoolkit-x86" "$APP_BUNDLE/Contents/Resources/bin/gameportingtoolkit-x86"
@@ -263,9 +265,11 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
 EOF
 
 echo "[6/7] Ad-hoc signing inner Mach-O binaries and app bundle (inside-out)..."
+PATH="$SYS_PATH" codesign --force -s - "$APP_BUNDLE/Contents/Resources/Wine.app"
 PATH="$SYS_PATH" codesign --force -s - "$APP_BUNDLE/Contents/Resources/bin/gptk-x86-doctor"
 PATH="$SYS_PATH" codesign --force -s - "$APP_BUNDLE/Contents/Resources/runtime/x86_64-unix/winemetal.so"
 PATH="$SYS_PATH" codesign --force -s - "$APP_BUNDLE"
+PATH="$SYS_PATH" codesign --verify --deep --strict "$APP_BUNDLE/Contents/Resources/Wine.app"
 PATH="$SYS_PATH" codesign --verify --strict "$APP_BUNDLE/Contents/Resources/bin/gptk-x86-doctor"
 PATH="$SYS_PATH" codesign --verify --strict "$APP_BUNDLE/Contents/Resources/runtime/x86_64-unix/winemetal.so"
 PATH="$SYS_PATH" codesign --verify --deep --strict "$APP_BUNDLE"

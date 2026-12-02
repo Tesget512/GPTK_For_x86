@@ -2642,17 +2642,33 @@ def cmd_steam(args: argparse.Namespace) -> int:
         if args.dry_run:
             payload = {"ok": True, "dry_run": True, **plan.as_dict()}
         else:
-            result = run_command(plan.argv, env=plan.env, timeout=args.timeout)
+            run_parser = build_parser()
+            run_args = run_parser.parse_args(
+                [
+                    "run",
+                    "--wine", str(wine_root),
+                    "--prefix", str(prefix),
+                    "--backend", "d3dmetal",
+                    "--cwd", plan.cwd,
+                    "--timeout", str(args.timeout),
+                    "--no-gui",
+                    "--env", f"PORT86_CEF_MODE={CefMode(args.mode).value}",
+                    "--",
+                    *plan.argv[1:],
+                ]
+            )
+            run_args._spatial_on = False
+            run_args._spatial_factor = None
+            rc = cmd_run(run_args)
             payload = {
-                "ok": result.returncode == 0,
-                "timed_out": result.timed_out,
-                "returncode": result.returncode,
-                "elapsed_s": result.elapsed_s,
-                "output": result.output,
+                "ok": rc == 0,
+                "returncode": rc,
                 "argv": list(plan.argv),
             }
     elif sub == "scan-games":
         payload = {"ok": True, **service.scan_games(steam_root=args.steam_root)}
+    elif sub == "status":
+        payload = {"ok": True, **service.status()}
     else:
         fail(f"unsupported steam command '{sub}'", code=2)
         raise AssertionError("unreachable")
@@ -6253,6 +6269,12 @@ def build_parser() -> argparse.ArgumentParser:
     st_scan.add_argument("--wrapper-dir", help="Directory containing steamwebhelper wrapper binaries")
     st_scan.add_argument("--json", action="store_true")
     st_scan.set_defaults(func=cmd_steam)
+
+    st_status = st_sub.add_parser("status", help="Inspect the managed Steam installation")
+    st_status.add_argument("--prefix", required=True, help="Port86-managed Steam prefix")
+    st_status.add_argument("--wrapper-dir", help="Directory containing steamwebhelper wrapper binaries")
+    st_status.add_argument("--json", action="store_true")
+    st_status.set_defaults(func=cmd_steam)
 
     p_cache = sub.add_parser("cache", help="Inspect, clean, export, or import Mullion shader & MTLBinaryArchive caches")
     c_sub = p_cache.add_subparsers(dest="cache_cmd", required=True)

@@ -227,11 +227,35 @@ class SteamService:
             wrapper_hash = _sha256(wrapper)
             current_hash = _sha256(helper)
             if real.is_file() and manifest_path.is_file() and current_hash == wrapper_hash:
+                try:
+                    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+                except Exception:
+                    manifest = {}
+                if manifest.get("mode") != mode.value:
+                    manifest.update(
+                        {
+                            "schema": 1,
+                            "architecture": arch,
+                            "mode": mode.value,
+                            "real_helper": real.name,
+                            "real_sha256": _sha256(real),
+                            "wrapper_sha256": wrapper_hash,
+                        }
+                    )
+                    _write_json_atomic(manifest_path, manifest)
+                    changed = True
                 patched.append(str(helper))
                 continue
-            if real.exists():
-                raise SteamError(f"real helper already exists without matching wrapper state: {real}")
-            os.replace(helper, real)
+            if real.exists() and current_hash != wrapper_hash:
+                previous = real.with_suffix(real.suffix + ".previous")
+                try:
+                    previous.unlink()
+                except FileNotFoundError:
+                    pass
+                os.replace(real, previous)
+                os.replace(helper, real)
+            elif not real.exists():
+                os.replace(helper, real)
             _atomic_copy(wrapper, helper)
             _write_json_atomic(
                 manifest_path,

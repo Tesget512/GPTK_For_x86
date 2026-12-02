@@ -57,6 +57,31 @@ class SteamCLIContractTests(unittest.TestCase):
             payload = json.loads(result.stdout)
             self.assertEqual([item["appid"] for item in payload["apps"]], ["100"])
 
+    def test_status_emits_json(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            prefix = pathlib.Path(td) / "Prefixes/Steam"
+            steam = prefix / "drive_c/Program Files (x86)/Steam"
+            steam.mkdir(parents=True)
+            (steam / "steam.exe").write_bytes(b"MZ")
+            result = subprocess.run(
+                [
+                    sys.executable,
+                    str(CLI),
+                    "steam",
+                    "status",
+                    "--prefix",
+                    str(prefix),
+                    "--json",
+                ],
+                text=True,
+                capture_output=True,
+                timeout=20,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            payload = json.loads(result.stdout)
+            self.assertTrue(payload["installed"])
+            self.assertEqual(payload["patched_helpers"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

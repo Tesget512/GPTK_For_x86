@@ -61,6 +61,45 @@ class SteamServiceTests(unittest.TestCase):
             self.assertTrue(result["changed"])
             self.assertEqual(steam_cfg.read_text(encoding="utf-8"), "Keep=Me\n")
 
+    def test_patch_repairs_after_steam_restores_vendor_helper(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            prefix, wrapper64, wrapper32, helper = self._fixture(td)
+            service = SteamService(
+                prefix=prefix,
+                wrapper64=wrapper64,
+                wrapper32=wrapper32,
+            )
+            service.patch_webhelper(CefMode.IN_PROCESS_GPU)
+            helper.write_bytes(b"MZ vendor helper v2")
+            helper.with_name("port86-helper.json").unlink()
+            result = service.patch_webhelper(CefMode.IN_PROCESS_GPU)
+            self.assertTrue(result["changed"])
+            self.assertEqual(helper.read_bytes(), b"MZ wrapper64")
+            self.assertEqual(
+                helper.with_name("steamwebhelper_real.exe").read_bytes(),
+                b"MZ vendor helper v2",
+            )
+            self.assertTrue(
+                helper.with_name("steamwebhelper_real.exe.previous").is_file()
+            )
+
+    def test_patch_updates_manifest_when_mode_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            prefix, wrapper64, wrapper32, helper = self._fixture(td)
+            service = SteamService(
+                prefix=prefix,
+                wrapper64=wrapper64,
+                wrapper32=wrapper32,
+            )
+            service.patch_webhelper(CefMode.IN_PROCESS_GPU)
+            result = service.patch_webhelper(CefMode.DISABLE_GPU_COMPOSITING)
+            self.assertTrue(result["changed"])
+            manifest = helper.with_name("port86-helper.json")
+            self.assertIn(
+                '"mode": "disable-gpu-compositing"',
+                manifest.read_text(encoding="utf-8"),
+            )
+
     def test_rejects_protected_prefix(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             protected = pathlib.Path(td) / "Prefixes/DailyApps"

@@ -12,6 +12,15 @@
 
 ## Log Entries
 
+### 2026-12-02 Port86 Steam Foundation, CEF Ladder and Three-Page Refactor
+- **Python core**：新增 `tools/gptk-x86/port86_core/`，包含受保护路径校验、VDF/ACF 扫描、持久化 Winetricks 缓存、六步标准容器流水线、Steam 生命周期、wrapper 策略、更新暂停状态与 Steam 库候选输出。原有 `doctor`、`cache`、CrossOver 补丁等命令契约保持不变。
+- **Steam wrapper**：新增 x86/x64 MinGW `steamwebhelper.exe` wrapper 与 32 位 WoW64 probe。wrapper 保留 argv/env/cwd/句柄/退出码，支持 Steam 更新后的 vendor helper 修复和 manifest 模式切换；build script 可重复构建三个 PE。
+- **SwiftUI**：新增 `Port86Kit` 与 Library/Containers/Settings 三页壳，CrossOver 补丁、缓存、诊断、引擎与转译层收进 Settings 分段；旧 Prefix 管理收入 Container Advanced sheet；Library 顶部新增 Steam 安装/启动/同步入口。`Wine.app` AppKit activator 已打包并 ad-hoc 签名。
+- **验证**：Python 38/38、Swift Testing 7/7、release app 构建和嵌套/外层 `codesign --verify --deep --strict` 均通过。隔离容器 6/6 步完成：`wineboot --init`、`PORT86_WOW64=1`、win10、LXGW RGB 字体、六个标准运行库与 VC++ 四个检测键；共享 Winetricks 缓存约 142MB。
+- **Steam 实测**：Steam 更新完成并生成 `cef.win64` helper；wrapper patch 实际进入运行进程。`--in-process-gpu`、`--disable-gpu --disable-gpu-compositing`、`--disable-gpu --single-process`、主进程 `-no-cef-sandbox -cef-single-process`、WineD3D 与 virtual desktop 均未取得可见非黑窗口。Windows `PrintWindow` 均可读出 700x440 `Sign in to Steam`，但像素全零且只有 1 种颜色；macOS screencapture 因无 Screen Recording 权限不可用。
+- **根因与停线**：证据汇总于 [STEAM_WEBHELPER_CROSS_PROCESS.md](docs/STEAM_WEBHELPER_CROSS_PROCESS.md)。Gcenx Wine 11.21 明示 `Cross-process child window Metal swapchains are not implemented`，CEF 进程拓扑无法绕过父 HWND 的跨进程归属。修复需要 Wine `winemac.drv` remote-child Metal layer 或等价运行时能力，超出本轮“不改 engine/mullion/src、不改 Wine 运行时”的边界。
+- **部署状态**：已完成 `build/dist/Port86.app` 构建和签名验证，但因 Steam 非黑屏验收未通过，没有覆盖 `/Applications/Port86.app`，也没有 push 到远端。`engine/mullion/src/` 未修改，`AIRCONV_VERSION` 保持 135。
+
 ### 2026-12-02 离线 REA 引擎审计与真实软件兼容矩阵
 - **REA 环境**：完成 `rea-agents 7.0.0` Codex MCP 注册核验，并补齐 Ghidra `12.2` 与 macOS x64 `decompile`。Ghidra provider 的安装、版本、headless、native decompiler 与 JDK 检查全部健康；注册环境记录 `GHIDRA_INSTALL_DIR`、`JAVA_HOME` 和 checkpoint 目录，当前 Harness 需重启一次才能让已运行的 MCP 进程继承这些值，无需重启 macOS。REA 证据保存在 `~/Library/Caches/rea-ghidra/` 与 REA retained-Evidence 缓存，未写入受保护应用。
 - **驱动白盒**：经只读 dyld shared cache 提取 `AMDRadeonX6000MTLDriver` 与 `Metal` 分析副本（驱动 SHA-256 `3ce85a36...e4aa`，12,973 个函数）。REA 证实 GFX10 同时暴露 `supportsMeshShaders == true` 和 compute-based mesh emulation 路径；`drawMeshThreadgroups` 可进入 `drawMeshShaderEmulationCommon`，后者使用 mesh intermediate buffer 与多个内部 compute dispatch。0-RTV、D16 fragment-key、discard 链接、archive-miss 重试、residency 注册和 compute barrier 分层均已记录为静态 `observed/inference/unknown`，未作运行时归因。
