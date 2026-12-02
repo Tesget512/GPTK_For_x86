@@ -3169,9 +3169,9 @@ def _discover_macos_cjk_fonts() -> list[dict[str, str]]:
 FONT_MODES = ("noto", "windows-native", "clean", "reset")
 FONT_SMOOTH_MODES = ("rgb", "gray", "none")
 FONT_MODE_LABELS = {
-    "noto": "Open-Source Noto Sans CJK SC + Smoothing",
+    "noto": "Open-Source TrueType CJK (LXGW Neo XiHei Plus) + Smoothing",
     "windows-native": "Windows Fonts Native (Zero Substitutions)",
-    "clean": "Open-Source Noto Sans CJK SC + Smoothing",
+    "clean": "Open-Source TrueType CJK (LXGW Neo XiHei Plus) + Smoothing",
     "reset": "Reset (Clear Forced Substitutions)",
 }
 CUSTOM_FONT_EXTENSIONS = (".ttf", ".otf", ".ttc")
@@ -3186,21 +3186,16 @@ LEGACY_MACOS_FONT_NAMES = (
     "Kaiti.ttc",
     "Fangsong.ttc",
 )
+LEGACY_OPEN_CJK_OTF_NAMES = (
+    "NotoSansCJKsc-Regular.otf",
+    "NotoSansCJKsc-Bold.otf",
+)
 OPEN_CJK_FONT_SPECS = (
     (
-        "NotoSansCJKsc-Regular.otf",
-        "Noto Sans CJK SC",
+        "LXGWNeoXiHeiPlus.ttf",
+        "LXGW Neo XiHei Plus",
         (
-            "https://github.com/notofonts/noto-cjk/raw/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf",
-            "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf",
-        ),
-    ),
-    (
-        "NotoSansCJKsc-Bold.otf",
-        "Noto Sans CJK SC",
-        (
-            "https://github.com/notofonts/noto-cjk/raw/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Bold.otf",
-            "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Bold.otf",
+            "https://github.com/lxgw/LxgwNeoXiHei/releases/download/v1.309/LXGWNeoXiHeiPlus.ttf",
         ),
     ),
 )
@@ -3322,7 +3317,7 @@ def _cleanup_legacy_macos_font_symlinks(fonts_dir: Path) -> list[str]:
     return removed
 
 
-def _is_valid_sfnt_file(path: Path) -> bool:
+def _is_valid_sfnt_file(path: Path, *, require_ttf: bool = False) -> bool:
     if not path.is_file():
         return False
     try:
@@ -3330,6 +3325,8 @@ def _is_valid_sfnt_file(path: Path) -> bool:
             return False
         with path.open("rb") as fh:
             magic = fh.read(4)
+        if require_ttf:
+            return magic == b"\x00\x01\x00\x00"
         return magic in (b"OTTO", b"\x00\x01\x00\x00", b"ttcf")
     except OSError:
         return False
@@ -3337,10 +3334,15 @@ def _is_valid_sfnt_file(path: Path) -> bool:
 
 def _ensure_open_cjk_fonts() -> list[dict[str, str]]:
     PORT86_FONTS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    for old_name in LEGACY_OPEN_CJK_OTF_NAMES:
+        try:
+            (PORT86_FONTS_CACHE_DIR / old_name).unlink(missing_ok=True)
+        except OSError:
+            pass
     result: list[dict[str, str]] = []
     for filename, default_family, urls in OPEN_CJK_FONT_SPECS:
         dst = PORT86_FONTS_CACHE_DIR / filename
-        if not _is_valid_sfnt_file(dst):
+        if not _is_valid_sfnt_file(dst, require_ttf=True):
             tmp_dst = PORT86_FONTS_CACHE_DIR / (filename + ".tmp")
             last_err = ""
             downloaded = False
@@ -3358,12 +3360,12 @@ def _ensure_open_cjk_fonts() -> list[dict[str, str]]:
                                 if not chunk:
                                     break
                                 out.write(chunk)
-                        if _is_valid_sfnt_file(tmp_dst):
+                        if _is_valid_sfnt_file(tmp_dst, require_ttf=True):
                             tmp_dst.chmod(0o644)
                             tmp_dst.replace(dst)
                             downloaded = True
                             break
-                        last_err = f"downloaded file '{tmp_dst}' failed SFNT header/size check"
+                        last_err = f"downloaded file '{tmp_dst}' failed TrueType header/size check"
                         tmp_dst.unlink(missing_ok=True)
                     except Exception as exc:
                         last_err = f"{url}{via}: {exc}"
@@ -3423,11 +3425,19 @@ def _apply_cjk_fonts_target(
     effective_smooth = smooth if smooth in FONT_SMOOTH_MODES else (meta_existing.get("font_smooth") if meta_existing.get("font_smooth") in FONT_SMOOTH_MODES else "rgb")
 
     removed_legacy = _cleanup_legacy_macos_font_symlinks(fonts_dir)
+    for old_name in LEGACY_OPEN_CJK_OTF_NAMES:
+        old_path = fonts_dir / old_name
+        if old_path.exists() or old_path.is_symlink():
+            try:
+                old_path.unlink(missing_ok=True)
+                removed_legacy.append(old_name)
+            except OSError:
+                pass
 
     installed_files: list[str] = []
     system_links: list[str] = []
     verified_families: list[str] = []
-    primary_family = "Noto Sans CJK SC"
+    primary_family = "LXGW Neo XiHei Plus"
 
     if effective_mode == "noto":
         open_fonts = _ensure_open_cjk_fonts()
@@ -3457,8 +3467,19 @@ def _apply_cjk_fonts_target(
         "",
         "[-HKEY_CURRENT_USER\\Software\\Wine\\Fonts\\Replacements]",
         "",
-        "[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes]",
+        "[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts]",
+        '"Noto Sans CJK SC (OpenType)"=-',
+        '"Noto Sans CJK SC Regular (OpenType)"=-',
+        '"Noto Sans CJK SC Bold (OpenType)"=-',
     ]
+    if effective_mode == "noto":
+        lines.append(f'"{primary_family} (TrueType)"="{open_fonts[0]["filename"]}"')
+    lines.extend(
+        [
+            "",
+            "[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes]",
+        ]
+    )
     for name in _ALL_MANAGED_SUBST_KEYS:
         target_fam = subst_map.get(name)
         if target_fam:
@@ -3534,7 +3555,7 @@ def _manage_prefix_fonts_target(
 ) -> dict[str, Any]:
     assert_not_protected_app(target_root)
     fonts_dir = target_root / "drive_c" / "windows" / "Fonts"
-    builtin_names = {spec[0] for spec in OPEN_CJK_FONT_SPECS}
+    builtin_names = {spec[0] for spec in OPEN_CJK_FONT_SPECS} | set(LEGACY_OPEN_CJK_OTF_NAMES)
     meta = _read_prefix_meta(target_root) if crossover_bottle is None else {}
     custom_tracked: list[str] = list(meta.get("custom_fonts") or []) if isinstance(meta.get("custom_fonts"), list) else []
 
@@ -4986,7 +5007,8 @@ def _inspect_single_prefix(p: Path) -> dict[str, Any]:
     cjk_present = bool(cjk_files)
     if not cjk_present and sys_reg.is_file():
         try:
-            cjk_present = "NotoSansCJK" in sys_reg.read_text(encoding="utf-8", errors="replace")
+            reg_txt = sys_reg.read_text(encoding="utf-8", errors="replace")
+            cjk_present = any(k in reg_txt for k in ("LXGW Neo XiHei", "LXGWNeoXiHei", "NotoSansCJK"))
         except OSError:
             pass
     dpi = meta.get("dpi")
@@ -5018,7 +5040,7 @@ def _inspect_single_prefix(p: Path) -> dict[str, Any]:
                     font_smooth = "gray"
             except OSError:
                 pass
-    builtin_names = {spec[0] for spec in OPEN_CJK_FONT_SPECS}
+    builtin_names = {spec[0] for spec in OPEN_CJK_FONT_SPECS} | set(LEGACY_OPEN_CJK_OTF_NAMES)
     custom_fonts: list[str] = []
     if fonts_dir.is_dir():
         custom_fonts = [
