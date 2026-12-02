@@ -29,7 +29,7 @@ import urllib.error
 import urllib.request
 
 TOOL_VERSION = "0.1.0-x86"
-AIRCONV_VERSION = 134
+AIRCONV_VERSION = 135
 SHADER_CACHE_DB = f"shaders_310.v{AIRCONV_VERSION}.db"
 PIPELINE_ARCHIVE_PREFIX = f"pipelines_310_v{AIRCONV_VERSION}_"
 
@@ -3169,9 +3169,9 @@ def _discover_macos_cjk_fonts() -> list[dict[str, str]]:
 FONT_MODES = ("noto", "windows-native", "clean", "reset")
 FONT_SMOOTH_MODES = ("rgb", "gray", "none")
 FONT_MODE_LABELS = {
-    "noto": "Open-Source TrueType CJK (LXGW Neo XiHei Plus) + Smoothing",
+    "noto": "Open-Source Chinese/Japanese TrueType (LXGW Neo XiHei Plus) + Smoothing",
     "windows-native": "Windows Fonts Native (Zero Substitutions)",
-    "clean": "Open-Source TrueType CJK (LXGW Neo XiHei Plus) + Smoothing",
+    "clean": "Open-Source Chinese/Japanese TrueType (LXGW Neo XiHei Plus) + Smoothing",
     "reset": "Reset (Clear Forced Substitutions)",
 }
 CUSTOM_FONT_EXTENSIONS = (".ttf", ".otf", ".ttc")
@@ -3350,7 +3350,7 @@ def _ensure_open_cjk_fonts() -> list[dict[str, str]]:
                 for proxy in _resolve_proxy_candidates():
                     try:
                         via = f" via {proxy}" if proxy else ""
-                        eprint(f"Downloading open-source CJK font {filename}{via}...")
+                        eprint(f"Downloading open-source Chinese/Japanese TrueType font {filename}{via}...")
                         handlers = [urllib.request.ProxyHandler({"https": proxy, "http": proxy})] if proxy else []
                         opener = urllib.request.build_opener(*handlers)
                         req = urllib.request.Request(url, headers={"User-Agent": "Port86-NotoCJK-Fetcher"})
@@ -5856,7 +5856,10 @@ def build_parser() -> argparse.ArgumentParser:
     ly_rm.add_argument("--json", action="store_true", help="Emit JSON output")
     ly_rm.set_defaults(func=cmd_layers)
 
-    p_pref = sub.add_parser("prefix", help="Manage Wine prefixes, CJK fonts, DPI, winetricks, folders, shortcuts, and installers")
+    p_pref = sub.add_parser(
+        "prefix",
+        help="Manage Wine prefixes, Chinese/Japanese font provisioning, DPI, winetricks, folders, shortcuts, and installers",
+    )
     px_sub = p_pref.add_subparsers(dest="prefix_cmd", required=True)
 
     px_list = px_sub.add_parser("list", help="List Port86 standalone Wine prefixes")
@@ -5864,11 +5867,18 @@ def build_parser() -> argparse.ArgumentParser:
     px_list.add_argument("--json", action="store_true", help="Emit JSON output")
     px_list.set_defaults(func=cmd_prefix)
 
-    px_init = px_sub.add_parser("init", help="Initialize a standalone Wine prefix with open-source Noto CJK fonts, font smoothing, DPI, and winetricks preset")
+    px_init = px_sub.add_parser(
+        "init",
+        help="Initialize a standalone Wine prefix with open-source Chinese/Japanese LXGW Neo XiHei fonts, font smoothing, DPI, and winetricks preset",
+    )
     px_init.add_argument("--prefix", required=True, help="Target Wine prefix directory")
     px_init.add_argument("--wine", default="auto", help="Standalone Wine root, .app bundle, or 'auto'")
     px_init.add_argument("--name", help="Display name stored in prefix metadata")
-    px_init.add_argument("--cjk-fonts", action="store_true", help="Provision open-source Noto Sans CJK SC fonts & minimal FontLink")
+    px_init.add_argument(
+        "--cjk-fonts",
+        action="store_true",
+        help="Provision open-source Chinese/Japanese LXGW Neo XiHei fonts & minimal FontLink (Korean: import a custom font or use winetricks cjkfonts)",
+    )
     px_init.add_argument("--font-mode", choices=FONT_MODES, default="noto", help="Font policy mode when injecting fonts (default: noto)")
     px_init.add_argument("--smooth", choices=FONT_SMOOTH_MODES, default="rgb", help="Wine FontSmoothing mode (default: rgb)")
     px_init.add_argument("--dpi", type=int, choices=(96, 120, 144, 192), help="Set Wine DPI (LogPixels)")
@@ -5877,7 +5887,10 @@ def build_parser() -> argparse.ArgumentParser:
     px_init.add_argument("--json", action="store_true", help="Emit JSON output")
     px_init.set_defaults(func=cmd_prefix)
 
-    px_cjk = px_sub.add_parser("cjk-fonts", help="Configure open-source Noto CJK fonts or Windows-native font mode + Wine FontSmoothing")
+    px_cjk = px_sub.add_parser(
+        "cjk-fonts",
+        help="Configure open-source Chinese/Japanese LXGW Neo XiHei fonts or Windows-native font mode + Wine FontSmoothing (Korean: import a custom font or use winetricks cjkfonts)",
+    )
     px_cjk.add_argument("--prefix", help="Standalone Wine prefix directory")
     px_cjk.add_argument("--wine", help="Standalone Wine root, .app bundle, or 'auto'")
     px_cjk.add_argument("--crossover", help="CrossOver bottle name or path")
@@ -6013,7 +6026,7 @@ def build_parser() -> argparse.ArgumentParser:
     px_inst.add_argument("--backend", choices=GRAPHICS_BACKENDS, default="d3dmetal", help="Graphics layer while running installer")
     px_inst.add_argument("--layer-dir", help="Custom translation layer directory for --backend dxvk/dxmt")
     px_inst.add_argument("--auto-init", action="store_true", help="Auto-initialize standalone prefix if not yet initialized")
-    px_inst.add_argument("--cjk-fonts", action="store_true", help="Inject CJK fonts during auto-init")
+    px_inst.add_argument("--cjk-fonts", action="store_true", help="Inject open-source Chinese/Japanese fonts during auto-init")
     px_inst.add_argument("--dpi", type=int, choices=(96, 120, 144, 192), help="DPI during auto-init")
     px_inst.add_argument("--preset", choices=("none", "app", "game"), default="none", help="Preset during auto-init")
     px_inst.add_argument("--locale", help="Locale env (e.g. zh_CN.UTF-8)")
