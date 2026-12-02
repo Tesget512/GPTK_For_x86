@@ -31,7 +31,12 @@ import urllib.request
 sys.dont_write_bytecode = True
 
 from port86_core.prefix import PrefixPipeline, PrefixStep
+from port86_core.prefix_registry import (
+    dll_override_registry_lines,
+    parse_dll_overrides,
+)
 from port86_core.process import run_command
+from port86_core.fonts import font_registry_lines
 from port86_core.steam import SteamService
 from port86_core.steam_policy import CefMode
 from port86_core.winetricks import STANDARD_VERBS, winetricks_environment
@@ -2591,7 +2596,7 @@ def _try_lock_cache_dir(d: Path) -> int | None:
     return None
 
 
-def _steam_wrapper_paths(wrapper_dir: str | None) -> tuple[Path, Path]:
+def _steam_tool_paths(wrapper_dir: str | None) -> tuple[Path, Path, Path, Path]:
     candidates: list[Path] = []
     if wrapper_dir:
         candidates.append(Path(wrapper_dir).expanduser().resolve())
@@ -2601,18 +2606,32 @@ def _steam_wrapper_paths(wrapper_dir: str | None) -> tuple[Path, Path]:
     for root in candidates:
         wrapper64 = root / "steamwebhelper-wrapper64.exe"
         wrapper32 = root / "steamwebhelper-wrapper32.exe"
-        if wrapper64.is_file() and wrapper32.is_file():
-            return wrapper64, wrapper32
+        proxy64 = root / "winmm-proxy64.dll"
+        proxy32 = root / "winmm-proxy32.dll"
+        if (
+            wrapper64.is_file()
+            and wrapper32.is_file()
+            and proxy64.is_file()
+            and proxy32.is_file()
+        ):
+            return wrapper64, wrapper32, proxy64, proxy32
     if candidates:
         root = candidates[0]
-        return root / "steamwebhelper-wrapper64.exe", root / "steamwebhelper-wrapper32.exe"
+        return (
+            root / "steamwebhelper-wrapper64.exe",
+            root / "steamwebhelper-wrapper32.exe",
+            root / "winmm-proxy64.dll",
+            root / "winmm-proxy32.dll",
+        )
     raise AssertionError("unreachable")
 
 
 def cmd_steam(args: argparse.Namespace) -> int:
     sub = args.steam_cmd
     prefix = Path(args.prefix).expanduser()
-    wrapper64, wrapper32 = _steam_wrapper_paths(getattr(args, "wrapper_dir", None))
+    wrapper64, wrapper32, proxy64, proxy32 = _steam_tool_paths(
+        getattr(args, "wrapper_dir", None)
+    )
     wine_root: Path | None = None
     base_env: dict[str, str] | None = None
     if sub in ("install", "launch"):
@@ -2626,6 +2645,8 @@ def cmd_steam(args: argparse.Namespace) -> int:
         wine=runner if sub in ("install", "launch") else None,
         wrapper64=wrapper64,
         wrapper32=wrapper32,
+        proxy64=proxy64,
+        proxy32=proxy32,
         base_env=base_env,
         proxy_url=_resolve_proxy_candidates()[0] if _resolve_proxy_candidates() else None,
     )
@@ -2640,6 +2661,8 @@ def cmd_steam(args: argparse.Namespace) -> int:
         else:
             payload = service.patch_webhelper(mode, pause_updates=True)
     elif sub == "launch":
+        if not args.dry_run:
+            service.prepare_launch()
         plan = service.launch_plan(appid=args.appid, mode=CefMode(args.mode))
         if args.dry_run:
             payload = {"ok": True, "dry_run": True, **plan.as_dict()}
@@ -3125,24 +3148,6 @@ def _wait_wineserver(wineserver: Path | None, env: dict[str, str], timeout: floa
         pass
 
 
-def _encode_reg_multi_sz(key_name: str, values: list[str]) -> str:
-    raw = ("\0".join(values) + "\0\0").encode("utf-16-le")
-    hex_bytes = [f"{b:02x}" for b in raw]
-    prefix = f'"{key_name}"=hex(7):'
-    lines: list[str] = []
-    cur = prefix
-    for idx, hb in enumerate(hex_bytes):
-        sep = "," if idx < len(hex_bytes) - 1 else ""
-        tok = hb + sep
-        if len(cur) + len(tok) > 76:
-            lines.append(cur + "\\")
-            cur = "  " + tok
-        else:
-            cur += tok
-    lines.append(cur)
-    return "\r\n".join(lines)
-
-
 def _import_reg_text(
     *,
     reg_text: str,
@@ -3300,64 +3305,6 @@ OPEN_CJK_FONT_SPECS = (
         ),
     ),
 )
-
-_FONT_DIALOG_KEYS = ("MS Shell Dlg", "MS Shell Dlg 2")
-_FONT_SYS_UI_KEYS = ("System", "Fixedsys")
-_FONT_SC_SANS_KEYS = (
-    "Microsoft YaHei",
-    "Microsoft YaHei UI",
-    "微软雅黑",
-    "Microsoft JhengHei",
-    "Microsoft JhengHei UI",
-    "SimHei",
-    "黑体",
-)
-_FONT_SC_SONGTI_KEYS = ("SimSun", "NSimSun", "宋体", "新宋体", "MingLiU", "PMingLiU")
-_FONT_SC_KAITI_KEYS = ("KaiTi", "楷体", "KaiTi_GB2312")
-_FONT_SC_FANGSONG_KEYS = ("FangSong", "仿宋", "FangSong_GB2312")
-_FONT_JP_SERIF_KEYS = ("MS Mincho", "MS PMincho", "Yu Mincho", "ＭＳ 明朝", "ＭＳ Ｐ明朝")
-_FONT_JP_GOTHIC_KEYS = (
-    "MS Gothic",
-    "MS PGothic",
-    "MS UI Gothic",
-    "Meiryo",
-    "Meiryo UI",
-    "Yu Gothic",
-    "Yu Gothic UI",
-    "ＭＳ ゴシック",
-    "ＭＳ Ｐゴシック",
-    "メイリオ",
-)
-_ALL_MANAGED_SUBST_KEYS = (
-    _FONT_DIALOG_KEYS
-    + _FONT_SYS_UI_KEYS
-    + _FONT_SC_SANS_KEYS
-    + _FONT_SC_SONGTI_KEYS
-    + _FONT_SC_KAITI_KEYS
-    + _FONT_SC_FANGSONG_KEYS
-    + _FONT_JP_SERIF_KEYS
-    + _FONT_JP_GOTHIC_KEYS
-)
-_FONT_LINK_TARGETS = (
-    "Tahoma",
-    "Segoe UI",
-    "Microsoft Sans Serif",
-    "Arial",
-    "Lucida Sans Unicode",
-    "MS Shell Dlg",
-    "MS Shell Dlg 2",
-    "System",
-    "Fixedsys",
-    "SimSun",
-    "Microsoft YaHei",
-    "SimHei",
-    "MS Gothic",
-    "MS PGothic",
-    "MS UI Gothic",
-    "Meiryo",
-    "Yu Gothic",
-)
-
 
 def _normalize_font_mode(mode: str | None) -> str:
     if mode in (None, "", "clean", "noto"):
@@ -3558,42 +3505,14 @@ def _apply_cjk_fonts_target(
         primary_family = open_fonts[0]["family"]
         system_links = [f"{open_fonts[0]['filename']},{primary_family}"]
 
-    subst_map: dict[str, str] = {}
-    if effective_mode == "noto":
-        for k in _FONT_DIALOG_KEYS:
-            subst_map[k] = primary_family
-
-    lines = [
-        "Windows Registry Editor Version 5.00",
-        "",
-        "[-HKEY_CURRENT_USER\\Software\\Wine\\Fonts\\Replacements]",
-        "",
-        "[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts]",
-        '"Noto Sans CJK SC (OpenType)"=-',
-        '"Noto Sans CJK SC Regular (OpenType)"=-',
-        '"Noto Sans CJK SC Bold (OpenType)"=-',
-    ]
-    if effective_mode == "noto":
-        lines.append(f'"{primary_family} (TrueType)"="{open_fonts[0]["filename"]}"')
-    lines.extend(
-        [
-            "",
-            "[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes]",
-        ]
+    lines = font_registry_lines(
+        mode=effective_mode,
+        primary_family=primary_family if effective_mode == "noto" else None,
+        font_file=installed_files[0]
+        if effective_mode == "noto" and installed_files
+        else None,
+        smooth=effective_smooth,
     )
-    for name in _ALL_MANAGED_SUBST_KEYS:
-        target_fam = subst_map.get(name)
-        if target_fam:
-            lines.append(f'"{name}"="{target_fam}"')
-        else:
-            lines.append(f'"{name}"=-')
-
-    if effective_mode == "noto" and system_links:
-        lines.extend(["", "[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\FontLink\\SystemLink]"])
-        for target_font in _FONT_LINK_TARGETS:
-            lines.append(_encode_reg_multi_sz(target_font, system_links))
-
-    lines.extend(_font_smoothing_reg_lines(effective_smooth, include_header=True))
     if dpi is not None:
         lines.extend(
             [
@@ -4472,11 +4391,6 @@ def _apply_winetricks_prefix(
     if preset and preset != "none":
         if preset not in WINETRICKS_PRESETS:
             fail(f"unknown preset '{preset}'")
-        meta_pre = _read_prefix_meta(prefix)
-        existing_mode = meta_pre.get("font_mode")
-        target_mode = "windows-native" if existing_mode == "windows-native" else "noto"
-        target_smooth = meta_pre.get("font_smooth") if meta_pre.get("font_smooth") in FONT_SMOOTH_MODES else "rgb"
-        cjk_result = _apply_cjk_fonts_target(target_root=prefix, wine_root=wine_root, mode=target_mode, smooth=target_smooth)
         wanted.extend(WINETRICKS_PRESETS[preset])
     for v in verbs or []:
         clean = v.strip()
@@ -4548,6 +4462,18 @@ def _apply_winetricks_prefix(
     if preset and preset not in ("none", "") and not failed_verbs and preset not in presets_applied:
         presets_applied.append(preset)
     _write_prefix_meta(prefix, {"winetricks_applied": already, "presets_applied": presets_applied})
+
+    if preset and preset not in ("none", "") and not failed_verbs:
+        meta_after = _read_prefix_meta(prefix)
+        if meta_after.get("font_mode") == "noto":
+            cjk_result = _apply_cjk_fonts_target(
+                target_root=prefix,
+                wine_root=wine_root,
+                mode="noto",
+                smooth=meta_after.get("font_smooth")
+                if meta_after.get("font_smooth") in FONT_SMOOTH_MODES
+                else "rgb",
+            )
 
     vc_reg_res: dict[str, Any] | None = None
     if ("vcrun2022" in applied_set or "vcrun2019" in applied_set) and (not meta.get("vc_runtime_reg_written") or "vcrun2022" in installed_now or "vcrun2019" in installed_now):
@@ -5263,7 +5189,7 @@ def _init_prefix_impl(
             _wait_wineserver(ws, boot_env, timeout=20.0)
 
         def install_fonts(self) -> None:
-            should_cjk = bool(cjk_fonts or effective_preset == "standard" or effective_preset in ("app", "game"))
+            should_cjk = bool(cjk_fonts)
             if should_cjk:
                 observations["cjk_fonts"] = _apply_cjk_fonts_target(
                     target_root=prefix,
@@ -5471,6 +5397,31 @@ def cmd_prefix(args: argparse.Namespace) -> int:
             print(json.dumps(res, indent=2, ensure_ascii=False))
         else:
             print(f"Set Wine RetinaMode={'Y' if args.mode == 'on' else 'N'} in '{root}'")
+        return 0
+
+    if sub == "dll-overrides":
+        prefix = Path(args.prefix).expanduser().resolve()
+        wine_root = _resolve_wine_root_arg(
+            args.wine or _read_prefix_meta(prefix).get("wine_root") or "auto"
+        )
+        overrides = parse_dll_overrides(args.set or [])
+        delete_names = args.delete or []
+        lines = dll_override_registry_lines(
+            overrides=overrides,
+            delete_names=delete_names,
+        )
+        _import_reg_text(
+            reg_text="\n".join(lines) + "\n",
+            prefix=prefix,
+            wine_root=wine_root,
+        )
+        payload = {
+            "ok": True,
+            "prefix": str(prefix),
+            "overrides": overrides,
+            "deleted": delete_names,
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False) if args.json else payload)
         return 0
 
     if sub == "vc-reg":
@@ -6102,6 +6053,27 @@ def build_parser() -> argparse.ArgumentParser:
     px_dpi.add_argument("--dpi", type=int, required=True, choices=(96, 120, 144, 192), help="DPI value")
     px_dpi.add_argument("--json", action="store_true", help="Emit JSON output")
     px_dpi.set_defaults(func=cmd_prefix)
+
+    px_dll_overrides = px_sub.add_parser(
+        "dll-overrides",
+        help="Set or remove container-scoped Wine DLL override values",
+    )
+    px_dll_overrides.add_argument("--prefix", required=True, help="Standalone Wine prefix directory")
+    px_dll_overrides.add_argument("--wine", help="Standalone Wine root, .app bundle, or 'auto'")
+    px_dll_overrides.add_argument(
+        "--set",
+        action="append",
+        default=[],
+        help="DLL override NAME=MODE (for example d3dcompiler_47=n,b)",
+    )
+    px_dll_overrides.add_argument(
+        "--delete",
+        action="append",
+        default=[],
+        help="DLL override name to remove",
+    )
+    px_dll_overrides.add_argument("--json", action="store_true", help="Emit JSON output")
+    px_dll_overrides.set_defaults(func=cmd_prefix)
 
     px_ret = px_sub.add_parser("retina", help="Enable or disable winemac.drv RetinaMode HiDPI scaling")
     px_ret.add_argument("--prefix", help="Standalone Wine prefix directory")

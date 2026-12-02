@@ -69,6 +69,19 @@ class PrefixPipelineTests(unittest.TestCase):
     def test_pipeline_requires_six_steps(self) -> None:
         self.assertEqual(len(tuple(PrefixStep)), 6)
 
+    def test_fonts_run_after_winetricks_corefonts(self) -> None:
+        self.assertEqual(
+            tuple(PrefixStep),
+            (
+                PrefixStep.WINEBOOT,
+                PrefixStep.WOW64_PROBE,
+                PrefixStep.WIN10,
+                PrefixStep.WINETRICKS,
+                PrefixStep.FONTS,
+                PrefixStep.VC_RUNTIME,
+            ),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

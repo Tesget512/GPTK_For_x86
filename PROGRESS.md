@@ -12,6 +12,13 @@
 
 ## Log Entries
 
+### 2026-12-03 Port86 First-Run Steam Proxy, UI Reduction and Font Policy Repair
+- **Steam first-run root fix**：新增容器级 32/64 位 `winmm.dll` 代理与 `winmm_orig.dll` 保存策略，AppDefaults 仅对 `steamwebhelper.exe` 设置 `winmm=native,builtin`。代理覆盖 Wine 11.21 全部 189 个导出（ordinal 2–190）；由于 Wine 缓存 `GetCommandLineW` 指针，最终实现改为进程加载期 IAT hook，而不是无效的 PEB 命令行改写。全新 prefix 的真实 `steam install → steam launch` 未调用 wrapper patch、未创建 `Steam.cfg`，Steam 自更新后官方 helper 直接进入无 GPU child、正常 renderer 的登录窗口。
+- **UI reduction**：删除 1,640 行 `EnginesAndPrefixesView.swift`、471 行 `BottlesView.swift` 与 105 行 `SteamHeroView.swift`。Library 改为搜索/筛选/单一 `+ 添加`菜单与普通卡片，Steam 作为普通应用卡；Containers 改为 Wine/CrossOver 分组左列表与右详情，高级配置默认折叠；Settings 仅保留 Wine 引擎、转译层、缓存与 Doctor。
+- **Font root fix**：`PrefixPipeline` 调整为 `winetricks → fonts → VC runtime`，`corefonts` 后再次应用字体策略；Noto 模式不再删除 CJK `FontSubstitutes`，而是把 YaHei/SimSun/SimHei/JhengHei/MS Gothic/Meiryo 等映射到 `LXGW Neo Xi Hei Plus`，并保留 UI FontLink。Reset/windows-native 模式会清理 LXGW 注册、FontLink 与 owned substitutes。
+- **验证**：Python 61/61、Swift 8/8；32/64 位代理导出契约、幂等部署、失败回滚、卸载恢复均通过。标准容器 6/6 运行库完成；实际注册表确认 CJK 映射集合，Win32 中文/繁中/日文/ASCII 对话框约 82% 非黑像素、2,825 色且肉眼无方块，韩文保持不宣称覆盖的边界。
+- **边界**：未修改 `engine/mullion/src/`，`AIRCONV_VERSION=135`；未运行 GravityMark DX12 或黑名单 L2，未触碰 CrossOver 本体、正式 Steam 瓶或 `DailyApps`。
+
 ### 2026-12-02 Port86 Steam Foundation, CEF Ladder and Three-Page Refactor
 - **Python core**：新增 `tools/gptk-x86/port86_core/`，包含受保护路径校验、VDF/ACF 扫描、持久化 Winetricks 缓存、六步标准容器流水线、Steam 生命周期、wrapper 策略、更新暂停状态与 Steam 库候选输出。原有 `doctor`、`cache`、CrossOver 补丁等命令契约保持不变。
 - **Steam wrapper**：新增 x86/x64 MinGW `steamwebhelper.exe` wrapper 与 32 位 WoW64 probe。wrapper 保留 argv/env/cwd/句柄/退出码，支持 Steam 更新后的 vendor helper 修复和 manifest 模式切换；build script 可重复构建三个 PE。

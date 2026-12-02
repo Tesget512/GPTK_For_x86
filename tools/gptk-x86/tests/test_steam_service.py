@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import pathlib
 import sys
 import tempfile
@@ -110,6 +111,64 @@ class SteamServiceTests(unittest.TestCase):
                     wrapper64=pathlib.Path("/tmp/w64"),
                     wrapper32=pathlib.Path("/tmp/w32"),
                 )
+
+    def test_existing_install_repairs_winmm_proxy_without_touching_steam_files(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            prefix, wrapper64, wrapper32, helper = self._fixture(td)
+            system32 = prefix / "drive_c/windows/system32"
+            syswow64 = prefix / "drive_c/windows/syswow64"
+            system32.mkdir(parents=True)
+            syswow64.mkdir(parents=True)
+            (system32 / "winmm.dll").write_bytes(b"wine-winmm-64")
+            (syswow64 / "winmm.dll").write_bytes(b"wine-winmm-32")
+            proxy64 = pathlib.Path(td) / "winmm-proxy64.dll"
+            proxy32 = pathlib.Path(td) / "winmm-proxy32.dll"
+            proxy64.write_bytes(b"port86-proxy-64")
+            proxy32.write_bytes(b"port86-proxy-32")
+            steam_root = helper.parents[3]
+            steam_cfg = steam_root / "Steam.cfg"
+            steam_cfg.write_text(
+                "Keep=Me\nBootStrapperInhibitAll=Enable\n",
+                encoding="utf-8",
+            )
+            original_steam = (steam_root / "steam.exe").read_bytes()
+            original_helper = helper.read_bytes()
+            commands: list[tuple[str, ...]] = []
+
+            def runner(argv, timeout):
+                commands.append(tuple(argv))
+                return 0, ""
+
+            wine = pathlib.Path(td) / "wine"
+            wine.write_text("#!/bin/sh\n", encoding="utf-8")
+            service = SteamService(
+                prefix=prefix,
+                wine=wine,
+                runner=runner,
+                wrapper64=wrapper64,
+                wrapper32=wrapper32,
+                proxy64=proxy64,
+                proxy32=proxy32,
+            )
+            result = service.install()
+            self.assertTrue(result["proxy_installed"])
+            self.assertEqual((steam_root / "steam.exe").read_bytes(), original_steam)
+            self.assertEqual(helper.read_bytes(), original_helper)
+            self.assertEqual(steam_cfg.read_text(encoding="utf-8"), "Keep=Me\n")
+            self.assertEqual(
+                (system32 / "winmm.dll").read_bytes(),
+                b"port86-proxy-64",
+            )
+            self.assertEqual(
+                (syswow64 / "winmm.dll").read_bytes(),
+                b"port86-proxy-32",
+            )
+            self.assertTrue(commands)
+            self.assertEqual(commands[-1][1:3], ("regedit", "/S"))
+            manifest = json.loads(
+                (prefix / "drive_c/Port86/steam-winmm-proxy.json").read_text()
+            )
+            self.assertEqual(manifest["architectures"], ["32", "64"])
 
     def test_launch_plan_uses_selected_mode_and_appid(self) -> None:
         with tempfile.TemporaryDirectory() as td:

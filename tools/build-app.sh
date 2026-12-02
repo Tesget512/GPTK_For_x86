@@ -158,6 +158,8 @@ find "$TOOLS_DIR/port86_core" -maxdepth 1 -type f -name '*.py' \
   -exec cp -p {} "$APP_BUNDLE/Contents/Resources/bin/port86_core/" \;
 cp -p "$REPO_ROOT/build/tools/steam/steamwebhelper-wrapper32.exe" "$APP_BUNDLE/Contents/Resources/bin/steam-wrapper/"
 cp -p "$REPO_ROOT/build/tools/steam/steamwebhelper-wrapper64.exe" "$APP_BUNDLE/Contents/Resources/bin/steam-wrapper/"
+cp -p "$REPO_ROOT/build/tools/steam/winmm-proxy32.dll" "$APP_BUNDLE/Contents/Resources/bin/steam-wrapper/"
+cp -p "$REPO_ROOT/build/tools/steam/winmm-proxy64.dll" "$APP_BUNDLE/Contents/Resources/bin/steam-wrapper/"
 cp -p "$REPO_ROOT/build/tools/steam/port86-wow64-probe32.exe" "$APP_BUNDLE/Contents/Resources/bin/steam-wrapper/"
 chmod 755 \
   "$APP_BUNDLE/Contents/Resources/bin/gptk-x86" \

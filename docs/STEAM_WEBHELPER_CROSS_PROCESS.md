@@ -1,76 +1,97 @@
-# Steam WebHelper Cross-Process Presentation Resolution
+# Steam WebHelper First-Run and Cross-Process Resolution
 
 Date: 2026-12-03
 
-## Scope
-
-This investigation validated Windows Steam in a disposable Port86-owned Wine
-prefix with Gcenx Wine 11.21 and local D3DMetal-x86 v135. It did not touch
-`/Applications/CrossOver.app`, a formal Steam bottle, `DailyApps`, or an
-external Steam library. GravityMark and the blacklisted L2 tests were not run.
-
 ## Root Cause
 
-Gcenx Wine 11.21's `winemac.so` contains:
+Gcenx Wine 11.21's `winemac.so` does not implement cross-process child-window
+Metal swapchains. Steam CEF renders in `steamwebhelper.exe`, while its parent
+HWND belongs to `steam.exe`.
+
+The original wrapper strategy fixed later launches but had a first-run hole:
+`SteamSetup.exe` does not extract `bin/cef` immediately, so a wrapper cannot be
+patched until after Steam's own bootstrap update. Freezing updates via
+`Steam.cfg` then became a lifecycle workaround.
+
+## Container-Scoped winmm Proxy
+
+Port86 now installs a native `winmm.dll` proxy into the managed Steam prefix:
 
 ```text
-Cross-process child window Metal swapchains are not implemented
+system32/winmm.dll      -> 64-bit Port86 proxy
+system32/winmm_orig.dll -> preserved Wine x86_64 winmm
+syswow64/winmm.dll      -> 32-bit Port86 proxy
+syswow64/winmm_orig.dll -> preserved Wine i386 winmm
 ```
 
-Steam CEF renders in `steamwebhelper_real.exe`, while its parent HWND belongs
-to `steam.exe`. A GPU child process combined with Metal presentation therefore
-crosses Wine's process-local window boundary.
-
-## Verified Resolution
-
-The working strategy keeps GPU handling in the CEF browser process and forces
-software compositing:
+The registry override is scoped only to Steam's WebHelper:
 
 ```text
-steam.exe:
-  -cef-disable-gpu
-  -cef-disable-gpu-compositing
-
-steamwebhelper browser process:
-  --in-process-gpu
-  --disable-gpu
-  --disable-gpu-compositing
+HKCU\Software\Wine\AppDefaults\steamwebhelper.exe\DllOverrides
+winmm = native,builtin
 ```
 
-These switches are applied together. The first prevents a separate browser GPU
-process from stalling in the known partial mode; the latter two avoid the
-cross-process Metal swapchain path.
+The proxy forwards all 189 Wine 11.21 winmm exports, including ordinals 2-190.
+The three ordinal-only exports use architecture-preserving jump thunks; the
+186 named exports use PE forwarders to `winmm_orig.dll`.
 
-## Live Evidence
+## Command-Line Injection
 
-The isolated validation produced:
+Wine's `GetCommandLineW` caches its command-line pointer. Changing only the PEB
+`ProcessParameters->CommandLine` therefore has no observable effect in CEF.
 
-- No `steamwebhelper_real.exe --type=gpu-process` process.
-- A live `--type=renderer` process.
-- Browser CPU fell from a short startup peak of about `27.9%` to about `1%`
-  rather than remaining pinned at 100%.
-- Zero matches for
-  `Cross-process child window Metal swapchains are not implemented` under
-  `WINEDEBUG=+macdrv`.
-- Steam created the expected `705x440` `Sign in to Steam` window.
-- `webhelper.txt` reported `WaitingForCredentials`, and `webhelper_js.txt`
-  reported a connected transport and completed login UI stores.
-- User-visible screenshot confirmation showed the complete Steam login screen,
-  including account/password fields, QR code, and help links.
+The proxy instead:
 
-The confirmed screenshot has `1,240,800` non-black pixels
-(`non_black_fraction=1.0`) and `1,108` unique colors.
+1. Loads only when the module path is
+   `...\Steam\bin\cef\cef.win*` and the executable is
+   `steamwebhelper.exe`.
+2. Skips child commands containing `--type=`.
+3. Builds a command line with `--in-process-gpu` appended.
+4. Patches `GetCommandLineW` and `GetCommandLineA` imports in every already
+   loaded module before CEF reads its arguments.
 
-## Capture Limitation
+The main `steam.exe` receives:
 
-Win32 `PrintWindow` returned a successful call but an all-zero surface for both
-flag 0 and `PW_RENDERFULLCONTENT` (`0x2`). macOS `screencapture` and
-`CGWindowListCreateImage` were blocked by the host's Screen Recording
-permission. The visual conclusion therefore uses the user-confirmed on-screen
-image, consistent with the independent process and `+macdrv` evidence.
+```text
+-cef-disable-gpu
+-cef-disable-gpu-compositing
+```
 
-## Result
+Steam propagates the corresponding `--disable-gpu` and
+`--disable-gpu-compositing` switches into the WebHelper browser process.
 
-The combined CEF mode is the default Port86 Steam rendering policy. The old
-single-switch modes remain explicit compatibility options. `Steam.cfg` update
-pausing and wrapper repair behavior remain part of the managed lifecycle.
+## Lifecycle
+
+`steam install` now:
+
+1. Creates and initializes the managed prefix.
+2. Preserves Wine's winmm DLLs and installs the proxies.
+3. Imports the scoped AppDefaults override.
+4. Runs the official Steam installer.
+
+`steam launch` idempotently repairs the same proxy state before starting.
+Neither operation patches Steam files, creates a helper wrapper, or freezes
+Steam updates. A future Steam self-update can replace its own CEF files and the
+existing AppDefaults override still loads the proxy on the next helper launch.
+
+Legacy `port86-helper.json` wrappers are restored automatically when found.
+
+## Verification
+
+The dedicated `winmm-proxy-probe64.exe` was copied as
+`Steam\bin\cef\cef.winprobe\steamwebhelper.exe`. Its own `GetCommandLineW`
+returned:
+
+```text
+"...\steamwebhelper.exe" C:\port86cap\winmm-probe-result-3.txt
+--probe-original --in-process-gpu
+```
+
+The clean first-run Steam log records the official helper being launched with
+the software-compositing flags and its command-line buffer tail contains the
+start of the proxy-appended `--in-p...` switch because Steam truncates that
+diagnostic line at its fixed buffer size.
+
+Windows `PrintWindow` can still return a false-negative all-zero bitmap for
+CEF GPU surfaces; it is not treated as the visual proof when process, registry,
+command-line, and user-visible window evidence agree.

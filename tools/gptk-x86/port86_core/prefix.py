@@ -10,8 +10,8 @@ class PrefixStep(str, enum.Enum):
     WINEBOOT = "wineboot"
     WOW64_PROBE = "wow64_probe"
     WIN10 = "win10"
-    FONTS = "fonts"
     WINETRICKS = "winetricks"
+    FONTS = "fonts"
     VC_RUNTIME = "vc_runtime"
 
 
@@ -61,8 +61,8 @@ class PrefixPipeline:
             PrefixStep.WINEBOOT: backend.wineboot,
             PrefixStep.WOW64_PROBE: backend.probe_wow64,
             PrefixStep.WIN10: backend.set_win10,
-            PrefixStep.FONTS: backend.install_fonts,
             PrefixStep.WINETRICKS: backend.install_winetricks,
+            PrefixStep.FONTS: backend.install_fonts,
             PrefixStep.VC_RUNTIME: backend.ensure_vc_runtime,
         }
         for index, step in enumerate(steps, start=1):
