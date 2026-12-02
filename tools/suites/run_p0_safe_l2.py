@@ -180,15 +180,15 @@ def run_case(
                 f"last_submission_class={submission_class(after, process.pid)}"
             )
         validate_post_health(baseline, after, name)
-        failure = process_failure(name, timed_out, process.returncode, timeout_s)
-        if failure:
-            raise RuntimeError(failure)
         if recovery_jump:
             raise RuntimeError(f"recoveryCount changed during {name}")
         if hot_abort:
             raise RuntimeError(
                 f"case-attributed GPU Activity stayed at or above 95% during {name}"
             )
+        failure = process_failure(name, timed_out, process.returncode, timeout_s)
+        if failure:
+            raise RuntimeError(failure)
         status = "PASS"
         result = {
             "name": name,

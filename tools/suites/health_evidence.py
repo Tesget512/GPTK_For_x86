@@ -220,6 +220,7 @@ class CaseEvidence:
         self.settle_samples: List[Health] = []
         self.events: List[Dict[str, object]] = []
         self._terminal = False
+        self._terminal_signature: Optional[Tuple[object, ...]] = None
         self.started_at = _sampled_at()
         self.health_path.parent.mkdir(parents=True, exist_ok=True)
         self.health_path.write_text("", encoding="utf-8")
@@ -317,20 +318,23 @@ class CaseEvidence:
             self.elapsed_s = elapsed_s
         if error is not None:
             self.error = error
-        terminal_event = {
-            "event": "finish_update" if self._terminal else "finish",
-            "case": self.case_id,
-            "recorded_at": _sampled_at(),
-            "status": self.status,
-            "rc": self.rc,
-            "elapsed_s": self.elapsed_s,
-            "error": self.error,
-        }
-        if output:
-            terminal_event["output_tail"] = output[-8192:]
-        _append_jsonl(self.health_path, terminal_event)
-        self.events.append(terminal_event)
-        self._terminal = True
+        signature = (self.status, self.rc, self.elapsed_s, self.error)
+        if signature != self._terminal_signature:
+            terminal_event = {
+                "event": "finish_update" if self._terminal else "finish",
+                "case": self.case_id,
+                "recorded_at": _sampled_at(),
+                "status": self.status,
+                "rc": self.rc,
+                "elapsed_s": self.elapsed_s,
+                "error": self.error,
+            }
+            if output:
+                terminal_event["output_tail"] = output[-8192:]
+            _append_jsonl(self.health_path, terminal_event)
+            self.events.append(terminal_event)
+            self._terminal = True
+            self._terminal_signature = signature
         self._write_case()
         if text_log_path is not None:
             lines = [
@@ -456,7 +460,11 @@ def self_test() -> None:
         assert len((root / "fixture.health.jsonl").read_text().splitlines()) == 4
         assert json.loads((root / "fixture.case.json").read_text())["status"] == "ABORT"
         assert "EVENT=" in (root / "fixture.log").read_text()
-        updated = evidence.finish("ABORT", error="simulated follow-up")
+        updated = evidence.finish("ABORT", error="simulated abort")
         assert updated["rc"] == 0
         assert updated["elapsed_s"] == 1.25
-        assert updated["error"] == "simulated follow-up"
+        assert updated["error"] == "simulated abort"
+        assert len((root / "fixture.health.jsonl").read_text().splitlines()) == 4
+        enriched = evidence.finish("ABORT", error="simulated follow-up")
+        assert enriched["error"] == "simulated follow-up"
+        assert len((root / "fixture.health.jsonl").read_text().splitlines()) == 5

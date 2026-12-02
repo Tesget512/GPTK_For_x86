@@ -319,14 +319,6 @@ def run_case(
                 f"last_submission_class={submission_class(health_after, process.pid)}"
             )
         validate_post_health(baseline, health_after, variant)
-        failure = process_failure(
-            variant,
-            timed_out,
-            process.returncode,
-            case_timeout_s,
-        )
-        if failure:
-            raise RuntimeError(failure)
         if recovery_jump:
             raise RuntimeError(
                 f"recoveryCount changed during {variant}; all GPU tests stopped"
@@ -336,6 +328,14 @@ def run_case(
                 f"case-attributed GPU Activity stayed at or above 90% during "
                 f"{variant}; all GPU tests stopped"
             )
+        failure = process_failure(
+            variant,
+            timed_out,
+            process.returncode,
+            case_timeout_s,
+        )
+        if failure:
+            raise RuntimeError(failure)
         status = "PASS"
         result = {
             "frontend": frontend,
