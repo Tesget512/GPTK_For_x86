@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -81,6 +82,28 @@ class SteamCLIContractTests(unittest.TestCase):
             payload = json.loads(result.stdout)
             self.assertTrue(payload["installed"])
             self.assertEqual(payload["patched_helpers"], 0)
+
+    def test_cli_import_does_not_write_bytecode_into_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bundle = pathlib.Path(td) / "bin"
+            bundle.mkdir()
+            shutil.copy2(CLI, bundle / "gptk-x86")
+            shutil.copytree(
+                CLI.parent / "port86_core",
+                bundle / "port86_core",
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+            )
+            result = subprocess.run(
+                [sys.executable, str(bundle / "gptk-x86"), "--help"],
+                text=True,
+                capture_output=True,
+                timeout=20,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(
+                list((bundle / "port86_core").rglob("__pycache__")),
+                [],
+            )
 
 
 if __name__ == "__main__":

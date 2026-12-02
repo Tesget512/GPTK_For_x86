@@ -153,7 +153,9 @@ cp -p "$TOOLS_DIR/gptk-x86" "$APP_BUNDLE/Contents/Resources/bin/gptk-x86"
 cp -p "$TOOLS_DIR/gameportingtoolkit-x86" "$APP_BUNDLE/Contents/Resources/bin/gameportingtoolkit-x86"
 cp -p "$TOOLS_DIR/bin/gptk-x86-doctor" "$APP_BUNDLE/Contents/Resources/bin/gptk-x86-doctor"
 rm -rf "$APP_BUNDLE/Contents/Resources/bin/port86_core"
-cp -R "$TOOLS_DIR/port86_core" "$APP_BUNDLE/Contents/Resources/bin/port86_core"
+mkdir -p "$APP_BUNDLE/Contents/Resources/bin/port86_core"
+find "$TOOLS_DIR/port86_core" -maxdepth 1 -type f -name '*.py' \
+  -exec cp -p {} "$APP_BUNDLE/Contents/Resources/bin/port86_core/" \;
 cp -p "$REPO_ROOT/build/tools/steam/steamwebhelper-wrapper32.exe" "$APP_BUNDLE/Contents/Resources/bin/steam-wrapper/"
 cp -p "$REPO_ROOT/build/tools/steam/steamwebhelper-wrapper64.exe" "$APP_BUNDLE/Contents/Resources/bin/steam-wrapper/"
 cp -p "$REPO_ROOT/build/tools/steam/port86-wow64-probe32.exe" "$APP_BUNDLE/Contents/Resources/bin/steam-wrapper/"

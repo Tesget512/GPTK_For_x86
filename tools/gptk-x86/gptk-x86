@@ -28,6 +28,8 @@ from typing import Any
 import urllib.error
 import urllib.request
 
+sys.dont_write_bytecode = True
+
 from port86_core.prefix import PrefixPipeline, PrefixStep
 from port86_core.process import run_command
 from port86_core.steam import SteamService
