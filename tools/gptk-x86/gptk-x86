@@ -68,6 +68,7 @@ PORT86_SUPPORT_DIR = Path.home() / "Library" / "Application Support" / "Port86"
 PORT86_PREFIXES_DIR = PORT86_SUPPORT_DIR / "Prefixes"
 PORT86_ENGINES_DIR = PORT86_SUPPORT_DIR / "Engines"
 PORT86_BIN_DIR = PORT86_SUPPORT_DIR / "bin"
+PORT86_FONTS_CACHE_DIR = PORT86_SUPPORT_DIR / "FontsCache"
 WINETRICKS_RAW_URL = "https://raw.githubusercontent.com/Winetricks/winetricks/master/src/winetricks"
 DEFAULT_CLASH_PROXY = "http://127.0.0.1:7890"
 
@@ -2519,14 +2520,44 @@ def _discover_macos_cjk_fonts() -> list[dict[str, str]]:
     return found
 
 
-FONT_MODES = ("clean", "sc-compat", "jp-native", "reset")
+FONT_MODES = ("noto", "windows-native", "clean", "reset")
+FONT_SMOOTH_MODES = ("rgb", "gray", "none")
 FONT_MODE_LABELS = {
-    "clean": "Clean (SC-first FontLink, no hijack)",
-    "sc-compat": "SC-Compat (CN/JP Gothic -> SC)",
-    "jp-native": "JP-Native (JP Gothic -> Hiragino)",
-    "reset": "Reset (Clear forced substitutions)",
+    "noto": "Open-Source Noto Sans CJK SC + Smoothing",
+    "windows-native": "Windows Fonts Native (Zero Substitutions)",
+    "clean": "Open-Source Noto Sans CJK SC + Smoothing",
+    "reset": "Reset (Clear Forced Substitutions)",
 }
 CUSTOM_FONT_EXTENSIONS = (".ttf", ".otf", ".ttc")
+LEGACY_MACOS_FONT_NAMES = (
+    "PingFang.ttc",
+    "Hiragino Sans GB.ttc",
+    "HiraginoSansW3.ttc",
+    "STHeiti Medium.ttc",
+    "STHeiti Light.ttc",
+    "Songti.ttc",
+    "Arial Unicode.ttf",
+    "Kaiti.ttc",
+    "Fangsong.ttc",
+)
+OPEN_CJK_FONT_SPECS = (
+    (
+        "NotoSansCJKsc-Regular.otf",
+        "Noto Sans CJK SC",
+        (
+            "https://github.com/notofonts/noto-cjk/raw/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf",
+            "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf",
+        ),
+    ),
+    (
+        "NotoSansCJKsc-Bold.otf",
+        "Noto Sans CJK SC",
+        (
+            "https://github.com/notofonts/noto-cjk/raw/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Bold.otf",
+            "https://raw.githubusercontent.com/notofonts/noto-cjk/main/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Bold.otf",
+        ),
+    ),
+)
 
 _FONT_DIALOG_KEYS = ("MS Shell Dlg", "MS Shell Dlg 2")
 _FONT_SYS_UI_KEYS = ("System", "Fixedsys")
@@ -2584,22 +2615,146 @@ _FONT_LINK_TARGETS = (
     "Meiryo",
     "Yu Gothic",
 )
-_SC_LINK_PRIORITY = (
-    "PingFang SC",
-    "Songti SC",
-    "Arial Unicode MS",
-    "Hiragino Sans GB W3",
-    "Heiti SC",
-    "Hiragino Sans W3",
-)
-_JP_LINK_PRIORITY = (
-    "Hiragino Sans W3",
-    "Arial Unicode MS",
-    "PingFang SC",
-    "Songti SC",
-    "Hiragino Sans GB W3",
-    "Heiti SC",
-)
+
+
+def _normalize_font_mode(mode: str | None) -> str:
+    if mode in (None, "", "clean", "noto"):
+        return "noto"
+    if mode in ("windows-native", "reset"):
+        return mode
+    if mode in ("sc-compat", "jp-native"):
+        return "noto"
+    fail(f"unsupported font mode '{mode}'; choose from {', '.join(FONT_MODES)}")
+    return "noto"
+
+
+def _font_smoothing_reg_lines(smooth: str, *, include_header: bool = True) -> list[str]:
+    if smooth not in FONT_SMOOTH_MODES:
+        fail(f"unsupported font smoothing mode '{smooth}'; choose from {', '.join(FONT_SMOOTH_MODES)}")
+    if smooth == "rgb":
+        val_enable, val_type = "2", 2
+    elif smooth == "gray":
+        val_enable, val_type = "2", 1
+    else:
+        val_enable, val_type = "0", 0
+    lines: list[str] = []
+    if include_header:
+        lines.extend(["", "[HKEY_CURRENT_USER\\Control Panel\\Desktop]"])
+    lines.extend(
+        [
+            f'"FontSmoothing"="{val_enable}"',
+            f'"FontSmoothingType"=dword:{val_type:08x}',
+            '"FontSmoothingOrientation"=dword:00000001',
+            '"FontSmoothingGamma"=dword:00000578',
+        ]
+    )
+    return lines
+
+
+def _cleanup_legacy_macos_font_symlinks(fonts_dir: Path) -> list[str]:
+    removed: list[str] = []
+    if not fonts_dir.is_dir():
+        return removed
+    legacy_names = set(LEGACY_MACOS_FONT_NAMES)
+    for entry in sorted(fonts_dir.iterdir(), key=lambda p: p.name.lower()):
+        if not entry.is_symlink():
+            continue
+        try:
+            raw_target = os.readlink(entry)
+        except OSError:
+            raw_target = ""
+        if (
+            entry.name in legacy_names
+            or raw_target.startswith("/System/Library/Fonts/")
+            or raw_target.startswith("/System/Library/AssetsV2/com_apple_MobileAsset_Font")
+        ):
+            try:
+                entry.unlink()
+                removed.append(entry.name)
+            except OSError:
+                pass
+    return removed
+
+
+def _is_valid_sfnt_file(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        if path.stat().st_size < 1_000_000:
+            return False
+        with path.open("rb") as fh:
+            magic = fh.read(4)
+        return magic in (b"OTTO", b"\x00\x01\x00\x00", b"ttcf")
+    except OSError:
+        return False
+
+
+def _ensure_open_cjk_fonts() -> list[dict[str, str]]:
+    PORT86_FONTS_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    result: list[dict[str, str]] = []
+    for filename, default_family, urls in OPEN_CJK_FONT_SPECS:
+        dst = PORT86_FONTS_CACHE_DIR / filename
+        if not _is_valid_sfnt_file(dst):
+            tmp_dst = PORT86_FONTS_CACHE_DIR / (filename + ".tmp")
+            last_err = ""
+            downloaded = False
+            for url in urls:
+                for proxy in (None, DEFAULT_CLASH_PROXY):
+                    try:
+                        via = f" via {proxy}" if proxy else ""
+                        eprint(f"Downloading open-source CJK font {filename}{via}...")
+                        handlers = [urllib.request.ProxyHandler({"https": proxy, "http": proxy})] if proxy else []
+                        opener = urllib.request.build_opener(*handlers)
+                        req = urllib.request.Request(url, headers={"User-Agent": "Port86-NotoCJK-Fetcher"})
+                        with opener.open(req, timeout=60) as resp, tmp_dst.open("wb") as out:
+                            while True:
+                                chunk = resp.read(262144)
+                                if not chunk:
+                                    break
+                                out.write(chunk)
+                        if _is_valid_sfnt_file(tmp_dst):
+                            tmp_dst.chmod(0o644)
+                            tmp_dst.replace(dst)
+                            downloaded = True
+                            break
+                        last_err = f"downloaded file '{tmp_dst}' failed SFNT header/size check"
+                        tmp_dst.unlink(missing_ok=True)
+                    except Exception as exc:
+                        last_err = f"{url}{via}: {exc}"
+                        tmp_dst.unlink(missing_ok=True)
+                if downloaded:
+                    break
+            if not downloaded:
+                fail(f"failed to download open-source font '{filename}' to '{PORT86_FONTS_CACHE_DIR}': {last_err}")
+        fams = _read_tt_win_families(dst)
+        chosen = default_family if (default_family in fams or not fams) else sorted(fams)[0]
+        result.append({"filename": filename, "family": chosen, "source": str(dst)})
+    return result
+
+
+def _apply_font_smooth_target(
+    *,
+    target_root: Path,
+    mode: str,
+    wine_root: Path | None = None,
+    crossover_bottle: Path | None = None,
+    crossover_app: Path | None = None,
+) -> dict[str, Any]:
+    if mode not in FONT_SMOOTH_MODES:
+        fail(f"unsupported font smoothing mode '{mode}'; choose from {', '.join(FONT_SMOOTH_MODES)}")
+    assert_not_protected_app(target_root)
+    lines = ["Windows Registry Editor Version 5.00"] + _font_smoothing_reg_lines(mode, include_header=True)
+    reg_text = "\n".join(lines) + "\n"
+    _import_reg_text(
+        reg_text=reg_text,
+        prefix=target_root,
+        wine_root=wine_root,
+        crossover_bottle=crossover_bottle,
+        crossover_app=crossover_app,
+    )
+    if crossover_bottle is None:
+        _write_prefix_meta(target_root, {"font_smooth": mode})
+    return {"ok": True, "target_root": str(target_root), "font_smooth": mode}
 
 
 def _apply_cjk_fonts_target(
@@ -2610,110 +2765,46 @@ def _apply_cjk_fonts_target(
     crossover_app: Path | None = None,
     dpi: int | None = None,
     copy_fonts: bool = False,
-    mode: str = "clean",
+    mode: str = "noto",
+    smooth: str | None = None,
 ) -> dict[str, Any]:
-    if mode not in FONT_MODES:
-        fail(f"unsupported font mode '{mode}'; choose from {', '.join(FONT_MODES)}")
+    effective_mode = _normalize_font_mode(mode)
     assert_not_protected_app(target_root)
     fonts_dir = target_root / "drive_c" / "windows" / "Fonts"
     fonts_dir.mkdir(parents=True, exist_ok=True)
 
-    discovered = _discover_macos_cjk_fonts()
-    if mode != "reset" and not discovered:
-        fail("no built-in macOS CJK fonts found under /System/Library/Fonts or MobileAsset")
+    meta_existing = _read_prefix_meta(target_root) if crossover_bottle is None else {}
+    effective_smooth = smooth if smooth in FONT_SMOOTH_MODES else (meta_existing.get("font_smooth") if meta_existing.get("font_smooth") in FONT_SMOOTH_MODES else "rgb")
 
-    linked_files: list[str] = []
-    pair_by_family: dict[str, str] = {}
-    families_present: set[str] = set()
+    removed_legacy = _cleanup_legacy_macos_font_symlinks(fonts_dir)
 
-    if mode != "reset":
-        for spec in discovered:
+    installed_files: list[str] = []
+    system_links: list[str] = []
+    verified_families: list[str] = []
+    primary_family = "Noto Sans CJK SC"
+
+    if effective_mode == "noto":
+        open_fonts = _ensure_open_cjk_fonts()
+        for spec in open_fonts:
             fname = spec["filename"]
             fam = spec["family"]
             src = Path(spec["source"])
             dst = fonts_dir / fname
-            if copy_fonts:
-                if dst.is_symlink():
-                    dst.unlink()
-                if not dst.exists() or dst.stat().st_size != src.stat().st_size:
-                    shutil.copyfile(src, dst)
-                    dst.chmod(0o644)
-            else:
-                if dst.is_symlink():
-                    try:
-                        if dst.resolve() != src.resolve():
-                            dst.unlink()
-                            os.symlink(src, dst)
-                    except OSError:
-                        dst.unlink()
-                        os.symlink(src, dst)
-                elif dst.exists():
-                    dst.unlink()
-                    os.symlink(src, dst)
-                else:
-                    os.symlink(src, dst)
-            linked_files.append(fname)
-            families_present.add(fam)
-            if fam not in pair_by_family:
-                pair_by_family[fam] = f"{fname},{fam}"
-
-    if "PingFang SC" in families_present:
-        sans = "PingFang SC"
-    elif "Hiragino Sans GB W3" in families_present:
-        sans = "Hiragino Sans GB W3"
-    elif "Heiti SC" in families_present:
-        sans = "Heiti SC"
-    elif "Arial Unicode MS" in families_present:
-        sans = "Arial Unicode MS"
-    elif discovered:
-        sans = discovered[0]["family"]
-    else:
-        sans = "PingFang SC"
-
-    songti = "Songti SC" if "Songti SC" in families_present else sans
-    kaiti = "Kaiti SC" if "Kaiti SC" in families_present else songti
-    fangsong = "Fangsong" if "Fangsong" in families_present else songti
-    if "Hiragino Sans W3" in families_present:
-        jp_gothic = "Hiragino Sans W3"
-    elif "Arial Unicode MS" in families_present:
-        jp_gothic = "Arial Unicode MS"
-    else:
-        jp_gothic = sans
+            if dst.is_symlink():
+                dst.unlink()
+            if not dst.exists() or dst.stat().st_size != src.stat().st_size:
+                shutil.copyfile(src, dst)
+                dst.chmod(0o644)
+            installed_files.append(fname)
+            if fam not in verified_families:
+                verified_families.append(fam)
+        primary_family = open_fonts[0]["family"]
+        system_links = [f"{open_fonts[0]['filename']},{primary_family}"]
 
     subst_map: dict[str, str] = {}
-    if mode == "clean":
+    if effective_mode == "noto":
         for k in _FONT_DIALOG_KEYS:
-            subst_map[k] = sans
-    elif mode == "sc-compat":
-        for k in _FONT_DIALOG_KEYS + _FONT_SYS_UI_KEYS + _FONT_SC_SANS_KEYS + _FONT_JP_GOTHIC_KEYS:
-            subst_map[k] = sans
-        for k in _FONT_SC_SONGTI_KEYS + _FONT_JP_SERIF_KEYS:
-            subst_map[k] = songti
-        for k in _FONT_SC_KAITI_KEYS:
-            subst_map[k] = kaiti
-        for k in _FONT_SC_FANGSONG_KEYS:
-            subst_map[k] = fangsong
-    elif mode == "jp-native":
-        for k in _FONT_JP_GOTHIC_KEYS + _FONT_DIALOG_KEYS + _FONT_SYS_UI_KEYS:
-            subst_map[k] = jp_gothic
-        for k in _FONT_JP_SERIF_KEYS + _FONT_SC_SONGTI_KEYS:
-            subst_map[k] = songti
-        for k in _FONT_SC_SANS_KEYS:
-            subst_map[k] = sans
-        for k in _FONT_SC_KAITI_KEYS:
-            subst_map[k] = kaiti
-        for k in _FONT_SC_FANGSONG_KEYS:
-            subst_map[k] = fangsong
-
-    priority = _JP_LINK_PRIORITY if mode == "jp-native" else _SC_LINK_PRIORITY
-    system_links: list[str] = []
-    if mode != "reset":
-        seen_links: set[str] = set()
-        for fam in priority:
-            pair = pair_by_family.get(fam)
-            if pair and pair not in seen_links:
-                seen_links.add(pair)
-                system_links.append(pair)
+            subst_map[k] = primary_family
 
     lines = [
         "Windows Registry Editor Version 5.00",
@@ -2729,20 +2820,21 @@ def _apply_cjk_fonts_target(
         else:
             lines.append(f'"{name}"=-')
 
-    if mode != "reset" and system_links:
+    if effective_mode == "noto" and system_links:
         lines.extend(["", "[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\FontLink\\SystemLink]"])
         for target_font in _FONT_LINK_TARGETS:
             lines.append(_encode_reg_multi_sz(target_font, system_links))
 
+    lines.extend(_font_smoothing_reg_lines(effective_smooth, include_header=True))
     if dpi is not None:
-        lines.extend([
-            "",
-            "[HKEY_CURRENT_USER\\Control Panel\\Desktop]",
-            f'"LogPixels"=dword:{dpi:08x}',
-            "",
-            "[HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Hardware Profiles\\Current\\Software\\Fonts]",
-            f'"LogPixels"=dword:{dpi:08x}',
-        ])
+        lines.extend(
+            [
+                f'"LogPixels"=dword:{dpi:08x}',
+                "",
+                "[HKEY_LOCAL_MACHINE\\System\\CurrentControlSet\\Hardware Profiles\\Current\\Software\\Fonts]",
+                f'"LogPixels"=dword:{dpi:08x}',
+            ]
+        )
 
     reg_text = "\n".join(lines) + "\n"
     _import_reg_text(
@@ -2753,39 +2845,30 @@ def _apply_cjk_fonts_target(
         crossover_app=crossover_app,
     )
 
-    verified_list = sorted(families_present)
     result: dict[str, Any] = {
         "ok": True,
-        "mode": mode,
+        "mode": effective_mode,
+        "font_smooth": effective_smooth,
         "target_root": str(target_root),
         "fonts_dir": str(fonts_dir),
-        "linked_files": linked_files,
-        "verified_families": verified_list,
-        "primary_sans": sans,
-        "primary_serif": songti,
-        "primary_kaiti": kaiti,
-        "primary_fangsong": fangsong,
-        "primary_jp_gothic": jp_gothic,
+        "fonts_cache_dir": str(PORT86_FONTS_CACHE_DIR),
+        "linked_files": installed_files,
+        "removed_legacy_symlinks": removed_legacy,
+        "verified_families": verified_families,
+        "primary_family": primary_family if effective_mode == "noto" else None,
         "system_links": system_links,
         "replacements_cleared": True,
         "dpi": dpi,
     }
     if crossover_bottle is None:
         updates: dict[str, Any] = {
-            "font_mode": mode,
-            "cjk_fonts": mode != "reset",
+            "font_mode": effective_mode,
+            "font_smooth": effective_smooth,
+            "cjk_fonts": effective_mode == "noto",
+            "cjk_fonts_files": installed_files,
         }
-        if mode != "reset":
-            updates.update(
-                {
-                    "cjk_fonts_files": linked_files,
-                    "cjk_primary_sans": sans,
-                    "cjk_primary_serif": songti,
-                    "cjk_primary_kaiti": kaiti,
-                    "cjk_primary_fangsong": fangsong,
-                    "cjk_primary_jp_gothic": jp_gothic,
-                }
-            )
+        if effective_mode == "noto":
+            updates["cjk_primary_sans"] = primary_family
         if dpi is not None:
             updates["dpi"] = dpi
         _write_prefix_meta(target_root, updates)
@@ -2795,15 +2878,68 @@ def _apply_cjk_fonts_target(
 def _manage_prefix_fonts_target(
     *,
     target_root: Path,
+    wine_root: Path | None = None,
     crossover_bottle: Path | None = None,
+    crossover_app: Path | None = None,
     add_paths: list[str] | None = None,
+    import_windows_dir: str | None = None,
     remove_names: list[str] | None = None,
+    smooth: str | None = None,
 ) -> dict[str, Any]:
     assert_not_protected_app(target_root)
     fonts_dir = target_root / "drive_c" / "windows" / "Fonts"
-    builtin_names = {spec[0] for spec in CJK_FONT_SPECS}
+    builtin_names = {spec[0] for spec in OPEN_CJK_FONT_SPECS}
     meta = _read_prefix_meta(target_root) if crossover_bottle is None else {}
     custom_tracked: list[str] = list(meta.get("custom_fonts") or []) if isinstance(meta.get("custom_fonts"), list) else []
+
+    removed_legacy: list[str] = []
+    if import_windows_dir or add_paths:
+        removed_legacy = _cleanup_legacy_macos_font_symlinks(fonts_dir)
+
+    imported_count = 0
+    if import_windows_dir:
+        src_dir = Path(import_windows_dir).expanduser().resolve()
+        if not src_dir.is_dir():
+            fail(f"Windows Fonts directory '{src_dir}' not found")
+        candidates = [
+            p for p in sorted(src_dir.iterdir(), key=lambda x: x.name.lower())
+            if p.is_file() and p.suffix.lower() in CUSTOM_FONT_EXTENSIONS
+        ]
+        if not candidates:
+            for subname in ("Fonts", "fonts"):
+                sub_dir = src_dir / subname
+                if sub_dir.is_dir():
+                    candidates = [
+                        p for p in sorted(sub_dir.iterdir(), key=lambda x: x.name.lower())
+                        if p.is_file() and p.suffix.lower() in CUSTOM_FONT_EXTENSIONS
+                    ]
+                    if candidates:
+                        break
+        if not candidates:
+            fail(f"no .ttf/.otf/.ttc font files found in '{src_dir}'")
+        fonts_dir.mkdir(parents=True, exist_ok=True)
+        for src in candidates:
+            dst = fonts_dir / src.name
+            if dst.is_symlink():
+                dst.unlink()
+            if not dst.exists() or dst.stat().st_size != src.stat().st_size:
+                shutil.copyfile(src, dst)
+                dst.chmod(0o644)
+            if src.name not in custom_tracked:
+                custom_tracked.append(src.name)
+            imported_count += 1
+        target_smooth = smooth if smooth in FONT_SMOOTH_MODES else (meta.get("font_smooth") if meta.get("font_smooth") in FONT_SMOOTH_MODES else "rgb")
+        if wine_root is not None or crossover_bottle is not None:
+            _apply_cjk_fonts_target(
+                target_root=target_root,
+                wine_root=wine_root,
+                crossover_bottle=crossover_bottle,
+                crossover_app=crossover_app,
+                mode="windows-native",
+                smooth=target_smooth,
+            )
+        elif crossover_bottle is None:
+            _write_prefix_meta(target_root, {"font_mode": "windows-native", "font_smooth": target_smooth, "cjk_fonts": True})
 
     added: list[dict[str, Any]] = []
     if add_paths:
@@ -2842,7 +2978,7 @@ def _manage_prefix_fonts_target(
                 removed.append(fname)
             custom_tracked = [n for n in custom_tracked if n != fname]
 
-    if (add_paths or remove_names) and crossover_bottle is None:
+    if (add_paths or remove_names or import_windows_dir) and crossover_bottle is None:
         _write_prefix_meta(target_root, {"custom_fonts": custom_tracked})
         meta = _read_prefix_meta(target_root)
 
@@ -2872,11 +3008,16 @@ def _manage_prefix_fonts_target(
                 }
             )
 
+    raw_mode = meta.get("font_mode")
+    font_mode = _normalize_font_mode(raw_mode) if raw_mode else "noto"
     return {
         "ok": True,
         "root": str(target_root),
         "fonts_dir": str(fonts_dir),
-        "font_mode": meta.get("font_mode") or "clean",
+        "font_mode": font_mode,
+        "font_smooth": meta.get("font_smooth") or "rgb",
+        "imported_count": imported_count,
+        "removed_legacy_symlinks": removed_legacy,
         "added": added,
         "removed": removed,
         "fonts": font_items,
@@ -2971,9 +3112,11 @@ def _apply_winetricks_prefix(
     if preset and preset != "none":
         if preset not in WINETRICKS_PRESETS:
             fail(f"unknown preset '{preset}'")
-        existing_mode = _read_prefix_meta(prefix).get("font_mode")
-        target_mode = existing_mode if existing_mode in ("clean", "sc-compat", "jp-native") else "clean"
-        cjk_result = _apply_cjk_fonts_target(target_root=prefix, wine_root=wine_root, mode=target_mode)
+        meta_pre = _read_prefix_meta(prefix)
+        existing_mode = meta_pre.get("font_mode")
+        target_mode = "windows-native" if existing_mode == "windows-native" else "noto"
+        target_smooth = meta_pre.get("font_smooth") if meta_pre.get("font_smooth") in FONT_SMOOTH_MODES else "rgb"
+        cjk_result = _apply_cjk_fonts_target(target_root=prefix, wine_root=wine_root, mode=target_mode, smooth=target_smooth)
         wanted.extend(WINETRICKS_PRESETS[preset])
     for v in verbs or []:
         clean = v.strip()
@@ -3562,13 +3705,13 @@ def _inspect_single_prefix(p: Path) -> dict[str, Any]:
     user_reg = p / "user.reg"
     fonts_dir = p / "drive_c" / "windows" / "Fonts"
     cjk_files = [
-        fn for fn in ("PingFang.ttc", "Hiragino Sans GB.ttc", "STHeiti Medium.ttc", "STHeiti Light.ttc", "Songti.ttc")
-        if (fonts_dir / fn).exists() or (fonts_dir / fn).is_symlink()
+        spec[0] for spec in OPEN_CJK_FONT_SPECS
+        if (fonts_dir / spec[0]).is_file() and not (fonts_dir / spec[0]).is_symlink()
     ]
     cjk_present = bool(cjk_files)
     if not cjk_present and sys_reg.is_file():
         try:
-            cjk_present = "FontLink\\\\SystemLink" in sys_reg.read_text(encoding="utf-8", errors="replace")
+            cjk_present = "NotoSansCJK" in sys_reg.read_text(encoding="utf-8", errors="replace")
         except OSError:
             pass
     dpi = meta.get("dpi")
@@ -3580,28 +3723,43 @@ def _inspect_single_prefix(p: Path) -> dict[str, Any]:
         except OSError:
             pass
     raw_mode = meta.get("font_mode")
-    if raw_mode in FONT_MODES:
+    if raw_mode in ("noto", "windows-native", "reset"):
         font_mode = raw_mode
+    elif raw_mode in ("clean", "sc-compat", "jp-native"):
+        font_mode = "noto" if meta.get("cjk_fonts") else "reset"
     elif meta.get("cjk_fonts"):
-        font_mode = "sc-compat"
+        font_mode = "noto"
     else:
-        font_mode = "clean"
-    builtin_names = {spec[0] for spec in CJK_FONT_SPECS}
+        font_mode = "reset"
+    font_smooth = meta.get("font_smooth")
+    if font_smooth not in FONT_SMOOTH_MODES:
+        font_smooth = "rgb"
+        if user_reg.is_file():
+            try:
+                ureg = user_reg.read_text(encoding="utf-8", errors="replace")
+                if '"FontSmoothing"="0"' in ureg:
+                    font_smooth = "none"
+                elif '"FontSmoothingType"=dword:00000001' in ureg:
+                    font_smooth = "gray"
+            except OSError:
+                pass
+    builtin_names = {spec[0] for spec in OPEN_CJK_FONT_SPECS}
     custom_fonts: list[str] = []
     if fonts_dir.is_dir():
         custom_fonts = [
             entry.name
             for entry in sorted(fonts_dir.iterdir(), key=lambda x: x.name.lower())
-            if entry.suffix.lower() in CUSTOM_FONT_EXTENSIONS and entry.name not in builtin_names
+            if entry.suffix.lower() in CUSTOM_FONT_EXTENSIONS and entry.name not in builtin_names and not entry.is_symlink()
         ]
     return {
         "name": meta.get("name") or p.name,
         "path": str(p),
         "exists": p.is_dir(),
         "initialized": sys_reg.is_file() and (p / "drive_c" / "windows" / "system32").is_dir(),
-        "cjk_fonts_present": cjk_present or bool(meta.get("cjk_fonts")),
-        "cjk_fonts_files": meta.get("cjk_fonts_files") or cjk_files,
+        "cjk_fonts_present": cjk_present or bool(custom_fonts),
+        "cjk_fonts_files": cjk_files or (meta.get("cjk_fonts_files") or []),
         "font_mode": font_mode,
+        "font_smooth": font_smooth,
         "custom_fonts": custom_fonts,
         "dpi": dpi or 96,
         "wine_root": meta.get("wine_root"),
@@ -3617,13 +3775,15 @@ def _init_prefix_impl(
     wine_root: Path,
     name: str | None = None,
     cjk_fonts: bool = False,
-    font_mode: str = "clean",
+    font_mode: str = "noto",
+    font_smooth: str = "rgb",
     dpi: int | None = None,
     preset: str = "none",
     no_winetricks: bool = False,
 ) -> dict[str, Any]:
-    if font_mode not in FONT_MODES:
-        fail(f"unsupported font mode '{font_mode}'; choose from {', '.join(FONT_MODES)}")
+    effective_mode = _normalize_font_mode(font_mode)
+    if font_smooth not in FONT_SMOOTH_MODES:
+        fail(f"unsupported font smoothing mode '{font_smooth}'; choose from {', '.join(FONT_SMOOTH_MODES)}")
     assert_not_protected_app(prefix)
     prefix.mkdir(parents=True, exist_ok=True)
     runner, ws, env = _prefix_base_env(wine_root, prefix)
@@ -3642,7 +3802,8 @@ def _init_prefix_impl(
             "wine_root": str(wine_root),
             "created_at": _read_prefix_meta(prefix).get("created_at") or datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "dpi": dpi if dpi is not None else (_read_prefix_meta(prefix).get("dpi") or 96),
-            "font_mode": font_mode,
+            "font_mode": effective_mode if (cjk_fonts or preset in ("app", "game")) else "reset",
+            "font_smooth": font_smooth,
         },
     )
 
@@ -3652,9 +3813,11 @@ def _init_prefix_impl(
 
     should_cjk = bool(cjk_fonts or preset in ("app", "game"))
     if should_cjk:
-        cjk_res = _apply_cjk_fonts_target(target_root=prefix, wine_root=wine_root, dpi=dpi, mode=font_mode)
-    elif dpi is not None:
-        dpi_res = _apply_dpi_target(target_root=prefix, dpi=dpi, wine_root=wine_root)
+        cjk_res = _apply_cjk_fonts_target(target_root=prefix, wine_root=wine_root, dpi=dpi, mode=effective_mode, smooth=font_smooth)
+    else:
+        _apply_font_smooth_target(target_root=prefix, mode=font_smooth, wine_root=wine_root)
+        if dpi is not None:
+            dpi_res = _apply_dpi_target(target_root=prefix, dpi=dpi, wine_root=wine_root)
 
     if preset in ("app", "game") and not no_winetricks:
         wt_res = _apply_winetricks_prefix(prefix=prefix, wine_root=wine_root, preset=preset)
@@ -3711,6 +3874,7 @@ def cmd_prefix(args: argparse.Namespace) -> int:
             name=args.name,
             cjk_fonts=args.cjk_fonts,
             font_mode=args.font_mode,
+            font_smooth=args.smooth,
             dpi=args.dpi,
             preset=args.preset,
             no_winetricks=args.no_winetricks,
@@ -3733,21 +3897,48 @@ def cmd_prefix(args: argparse.Namespace) -> int:
             dpi=args.dpi,
             copy_fonts=args.copy,
             mode=args.mode,
+            smooth=args.smooth,
         )
         if args.json:
             print(json.dumps(res, indent=2, ensure_ascii=False))
         else:
             files_desc = ", ".join(res["linked_files"]) if res["linked_files"] else "none"
-            print(f"Configured font policy '{res['mode']}' in '{root}' (fonts: {files_desc})")
+            print(f"Configured font policy '{res['mode']}' (smooth={res['font_smooth']}) in '{root}' (fonts: {files_desc})")
+        return 0
+
+    if sub == "font-smooth":
+        mode, root, wine_root, cx_bottle, cx_app = _resolve_prefix_or_crossover(args)
+        if mode == "wine" and wine_root is None:
+            wine_root = _resolve_wine_root_arg(_read_prefix_meta(root).get("wine_root"))
+        res = _apply_font_smooth_target(
+            target_root=root,
+            mode=args.mode,
+            wine_root=wine_root,
+            crossover_bottle=cx_bottle,
+            crossover_app=cx_app,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            print(f"Set Wine FontSmoothing={args.mode} in '{root}'")
         return 0
 
     if sub == "fonts":
-        _, root, _, cx_bottle, _ = _resolve_prefix_or_crossover(args)
+        mode, root, wine_root, cx_bottle, cx_app = _resolve_prefix_or_crossover(args)
+        if mode == "wine" and wine_root is None and (args.import_windows_dir or args.smooth):
+            try:
+                wine_root = _resolve_wine_root_arg(getattr(args, "wine", None) or _read_prefix_meta(root).get("wine_root"))
+            except SystemExit:
+                wine_root = None
         res = _manage_prefix_fonts_target(
             target_root=root,
+            wine_root=wine_root,
             crossover_bottle=cx_bottle,
+            crossover_app=cx_app,
             add_paths=args.add,
+            import_windows_dir=args.import_windows_dir,
             remove_names=args.remove,
+            smooth=args.smooth,
         )
         if args.json:
             print(json.dumps(res, indent=2, ensure_ascii=False))
@@ -4157,34 +4348,48 @@ def build_parser() -> argparse.ArgumentParser:
     px_list.add_argument("--json", action="store_true", help="Emit JSON output")
     px_list.set_defaults(func=cmd_prefix)
 
-    px_init = px_sub.add_parser("init", help="Initialize a standalone Wine prefix with optional CJK fonts, DPI, and winetricks preset")
+    px_init = px_sub.add_parser("init", help="Initialize a standalone Wine prefix with open-source Noto CJK fonts, font smoothing, DPI, and winetricks preset")
     px_init.add_argument("--prefix", required=True, help="Target Wine prefix directory")
     px_init.add_argument("--wine", default="auto", help="Standalone Wine root, .app bundle, or 'auto'")
     px_init.add_argument("--name", help="Display name stored in prefix metadata")
-    px_init.add_argument("--cjk-fonts", action="store_true", help="Inject macOS built-in CJK fonts & Wine font registry mappings")
-    px_init.add_argument("--font-mode", choices=FONT_MODES, default="clean", help="Font policy mode when injecting fonts (default: clean)")
+    px_init.add_argument("--cjk-fonts", action="store_true", help="Provision open-source Noto Sans CJK SC fonts & minimal FontLink")
+    px_init.add_argument("--font-mode", choices=FONT_MODES, default="noto", help="Font policy mode when injecting fonts (default: noto)")
+    px_init.add_argument("--smooth", choices=FONT_SMOOTH_MODES, default="rgb", help="Wine FontSmoothing mode (default: rgb)")
     px_init.add_argument("--dpi", type=int, choices=(96, 120, 144, 192), help="Set Wine DPI (LogPixels)")
     px_init.add_argument("--preset", choices=("none", "app", "game"), default="none", help="Winetricks & font preset")
     px_init.add_argument("--no-winetricks", action="store_true", help="Skip external winetricks verbs even if preset is app/game")
     px_init.add_argument("--json", action="store_true", help="Emit JSON output")
     px_init.set_defaults(func=cmd_prefix)
 
-    px_cjk = px_sub.add_parser("cjk-fonts", help="Offline macOS CJK font linking and policy-based Wine FontSubstitutes/SystemLink injection")
+    px_cjk = px_sub.add_parser("cjk-fonts", help="Configure open-source Noto CJK fonts or Windows-native font mode + Wine FontSmoothing")
     px_cjk.add_argument("--prefix", help="Standalone Wine prefix directory")
     px_cjk.add_argument("--wine", help="Standalone Wine root, .app bundle, or 'auto'")
     px_cjk.add_argument("--crossover", help="CrossOver bottle name or path")
     px_cjk.add_argument("--crossover-app", help="Path to CrossOver.app")
-    px_cjk.add_argument("--mode", choices=FONT_MODES, default="clean", help="Font policy mode (default: clean)")
+    px_cjk.add_argument("--mode", choices=FONT_MODES, default="noto", help="Font policy mode (default: noto)")
+    px_cjk.add_argument("--smooth", choices=FONT_SMOOTH_MODES, help="Wine FontSmoothing mode (rgb, gray, none)")
     px_cjk.add_argument("--dpi", type=int, choices=(96, 120, 144, 192), help="Also set DPI LogPixels")
-    px_cjk.add_argument("--copy", action="store_true", help="Copy fonts instead of symlinking")
+    px_cjk.add_argument("--copy", action="store_true", help="Copy fonts into Fonts/ (always true for open-source fonts)")
     px_cjk.add_argument("--json", action="store_true", help="Emit JSON output")
     px_cjk.set_defaults(func=cmd_prefix)
 
-    px_fonts = px_sub.add_parser("fonts", help="List, add, or remove custom .ttf/.otf/.ttc fonts in drive_c/windows/Fonts")
+    px_smooth = px_sub.add_parser("font-smooth", help="Configure Wine FontSmoothing (rgb / gray / none)")
+    px_smooth.add_argument("--prefix", help="Standalone Wine prefix directory")
+    px_smooth.add_argument("--wine", help="Standalone Wine root, .app bundle, or 'auto'")
+    px_smooth.add_argument("--crossover", help="CrossOver bottle name or path")
+    px_smooth.add_argument("--crossover-app", help="Path to CrossOver.app")
+    px_smooth.add_argument("--mode", required=True, choices=FONT_SMOOTH_MODES, help="FontSmoothing mode")
+    px_smooth.add_argument("--json", action="store_true", help="Emit JSON output")
+    px_smooth.set_defaults(func=cmd_prefix)
+
+    px_fonts = px_sub.add_parser("fonts", help="List, import Windows Fonts folder, add, or remove custom .ttf/.otf/.ttc fonts")
     px_fonts.add_argument("--prefix", help="Standalone Wine prefix directory")
+    px_fonts.add_argument("--wine", help="Standalone Wine root, .app bundle, or 'auto'")
     px_fonts.add_argument("--crossover", help="CrossOver bottle name or path")
     px_fonts.add_argument("--crossover-app", help="Path to CrossOver.app")
     px_fonts.add_argument("--list", action="store_true", help="List installed fonts in drive_c/windows/Fonts")
+    px_fonts.add_argument("--import-windows-dir", help="Copy all .ttf/.otf/.ttc from a Windows Fonts directory and clear FontSubstitutes/Replacements")
+    px_fonts.add_argument("--smooth", choices=FONT_SMOOTH_MODES, help="Optional FontSmoothing mode to apply alongside Windows Fonts import")
     px_fonts.add_argument("--add", nargs="+", metavar="FONT_FILE", help="Copy custom .ttf/.otf/.ttc files into Fonts/ without forced replacement")
     px_fonts.add_argument("--remove", nargs="+", metavar="FILENAME", help="Remove a font file from Fonts/")
     px_fonts.add_argument("--json", action="store_true", help="Emit JSON output")
