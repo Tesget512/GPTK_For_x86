@@ -583,11 +583,6 @@ def run_case(
     result = parse_probe_result(output)
     append_health_samples(case, samples)
 
-    if timed_out:
-        raise RuntimeError(f"{case.case_id}: {abort_reason}")
-    if abort_reason is not None:
-        raise RuntimeError(f"{case.case_id}: {abort_reason}")
-
     try:
         after = sample_health()
     except Exception as exc:
@@ -626,6 +621,11 @@ def run_case(
                 f"{case.case_id}: orphanedReusableVidMemoryBytes="
                 f"{settled.orphaned_vid_memory} while settling"
             )
+
+    if timed_out:
+        raise RuntimeError(f"{case.case_id}: {abort_reason}; after={after.as_dict()}")
+    if abort_reason is not None:
+        raise RuntimeError(f"{case.case_id}: {abort_reason}; after={after.as_dict()}")
 
     try:
         validate_probe_result(case.phase, process.returncode, result)

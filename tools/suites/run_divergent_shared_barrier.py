@@ -7,6 +7,7 @@ import argparse
 import dataclasses
 import datetime
 import json
+import math
 import os
 import pathlib
 import re
@@ -73,7 +74,7 @@ def parse_health(text: str) -> Health:
     )
 
 
-def sample_health() -> Health:
+def sample_health(timeout_s: float = 3.0) -> Health:
     env = os.environ.copy()
     env["PATH"] = SYS_PATH
     proc = subprocess.run(
@@ -81,7 +82,7 @@ def sample_health() -> Health:
         env=env,
         capture_output=True,
         text=True,
-        timeout=10,
+        timeout=timeout_s,
         check=True,
     )
     return parse_health(proc.stdout)
@@ -105,6 +106,12 @@ def residual_wine_processes() -> List[str]:
         if any(marker in line.lower() for marker in markers)
         and "run_divergent_shared_barrier.py" not in line
     ]
+
+
+def ensure_no_residual_wine(context: str) -> None:
+    residual = residual_wine_processes()
+    if residual:
+        raise RuntimeError(f"{context}: residual Wine processes: " + " | ".join(residual[:3]))
 
 
 def runner_env() -> Dict[str, str]:
@@ -182,7 +189,8 @@ def wait_healthy(timeout_s: float, max_gpu_activity: int) -> Health:
     deadline = time.monotonic() + timeout_s
     history: List[Health] = []
     while time.monotonic() < deadline:
-        health = sample_health()
+        remaining = max(0.25, min(3.0, deadline - time.monotonic()))
+        health = sample_health(remaining)
         history.append(health)
         if (
             health.recovery_count == 0
@@ -209,6 +217,29 @@ def terminate(process: subprocess.Popen[str]) -> None:
         process.wait(timeout=5)
     except subprocess.TimeoutExpired:
         pass
+
+
+def validate_numeric_options(
+    case_timeout_s: float, settle_s: float, wait_ms: int, max_gpu_activity: int
+) -> None:
+    if not math.isfinite(case_timeout_s) or not 0.1 <= case_timeout_s <= 60.0:
+        raise ValueError("case timeout must be finite and between 0.1 and 60 seconds")
+    if not math.isfinite(settle_s) or not 0.0 <= settle_s <= 60.0:
+        raise ValueError("settle time must be finite and between 0 and 60 seconds")
+    if wait_ms < 1 or wait_ms >= int(case_timeout_s * 1000):
+        raise ValueError("probe wait must be positive and shorter than the case deadline")
+    if not 0 <= max_gpu_activity <= 100:
+        raise ValueError("maximum GPU activity must be between 0 and 100")
+
+
+def validate_post_health(baseline: Health, after: Health, context: str) -> None:
+    if after.recovery_count != baseline.recovery_count:
+        raise RuntimeError(f"{context}: recoveryCount did not return to baseline")
+    if after.orphaned_vid_memory != baseline.orphaned_vid_memory:
+        raise RuntimeError(
+            f"{context}: orphaned VRAM did not return to baseline: "
+            f"{after.orphaned_vid_memory} != {baseline.orphaned_vid_memory}"
+        )
 
 
 def run_case(
@@ -252,7 +283,8 @@ def run_case(
             terminate(process)
             break
         try:
-            health = sample_health()
+            remaining = max(0.25, min(3.0, case_timeout_s - (time.monotonic() - started)))
+            health = sample_health(remaining)
             samples.append(health)
             if health.recovery_count != baseline.recovery_count:
                 recovery_jump = True
@@ -272,29 +304,51 @@ def run_case(
     except subprocess.TimeoutExpired:
         terminate(process)
         output, _ = process.communicate(timeout=5)
+    stop_runner_wineserver()
+    cleanup_error: Optional[str] = None
+    try:
+        ensure_no_residual_wine(f"after {variant}")
+    except RuntimeError as exc:
+        cleanup_error = str(exc)
     elapsed = round(time.monotonic() - started, 3)
+    try:
+        health_after = sample_health()
+    except Exception as exc:
+        log_path.write_text(
+            f"CMD: {' '.join(command)}\nRC: {process.returncode}\nTIMEOUT: {timed_out}\n"
+            f"RECOVERY_JUMP: {recovery_jump}\nHOT_ABORT: {hot_abort}\n"
+            f"CLEANUP_ERROR: {cleanup_error or 'none'}\n"
+            f"POST_HEALTH_ERROR: {exc}\nELAPSED_S: {elapsed}\n\n{output}",
+            encoding="utf-8",
+        )
+        raise
     log_path.write_text(
         f"CMD: {' '.join(command)}\nRC: {process.returncode}\nTIMEOUT: {timed_out}\n"
-        f"RECOVERY_JUMP: {recovery_jump}\nELAPSED_S: {elapsed}\n\n{output}",
+        f"RECOVERY_JUMP: {recovery_jump}\nHOT_ABORT: {hot_abort}\n"
+        f"CLEANUP_ERROR: {cleanup_error or 'none'}\n"
+        f"AFTER: {json.dumps(health_after.as_dict(), sort_keys=True)}\n"
+        f"ELAPSED_S: {elapsed}\n\n{output}",
         encoding="utf-8",
     )
-    if recovery_jump:
-        raise RuntimeError(f"recoveryCount changed during {variant}; all GPU tests stopped")
-    if hot_abort:
-        raise RuntimeError(f"GPU Activity stayed at or above 90% during {variant}; all GPU tests stopped")
-    health_after = sample_health()
+    validate_post_health(baseline, health_after, variant)
+    if cleanup_error:
+        raise RuntimeError(cleanup_error)
     settle_deadline = time.monotonic() + settle_s
     while time.monotonic() < settle_deadline:
         health_after = sample_health()
         if (
             health_after.recovery_count == baseline.recovery_count
             and health_after.gpu_activity <= max_gpu_activity
+            and health_after.orphaned_vid_memory == baseline.orphaned_vid_memory
         ):
             break
         time.sleep(1.0)
     else:
         raise RuntimeError(f"GPU did not return to idle after {variant}: {health_after.as_dict()}")
-    stop_runner_wineserver()
+    if recovery_jump:
+        raise RuntimeError(f"recoveryCount changed during {variant}; all GPU tests stopped")
+    if hot_abort:
+        raise RuntimeError(f"GPU Activity stayed at or above 90% during {variant}; all GPU tests stopped")
     return {
         "frontend": frontend,
         "variant": variant,
@@ -336,6 +390,35 @@ def self_test() -> int:
         pass
     else:
         raise AssertionError("missing IOAccelerator fields were accepted")
+    for invalid in (
+        (float("inf"), 8.0, 1500, 10),
+        (float("nan"), 8.0, 1500, 10),
+        (8.0, float("inf"), 1500, 10),
+        (8.0, 8.0, 8000, 10),
+    ):
+        try:
+            validate_numeric_options(*invalid)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"invalid numeric options were accepted: {invalid}")
+    validate_numeric_options(8.0, 8.0, 1500, 10)
+    baseline = dataclasses.replace(health, recovery_count=0, orphaned_vid_memory=0)
+    validate_post_health(baseline, baseline, "self-test")
+    for changed in (
+        dataclasses.replace(baseline, recovery_count=1),
+        dataclasses.replace(baseline, orphaned_vid_memory=4096),
+    ):
+        try:
+            validate_post_health(baseline, changed, "self-test")
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("unsafe post-case health was accepted")
+    probe_source = PROBE_SOURCE.read_text(encoding="utf-8")
+    assert "D3D12CreateDevice(nullptr" not in probe_source
+    for token in ("EnumAdapters1", "desc.DeviceId != 0x73df", "matches != 1", "AdapterLuid"):
+        assert token in probe_source, f"exact-adapter guard is missing: {token}"
     print("passed: parser combines duplicate accelerator records and rejects missing fields")
     return 0
 
@@ -353,8 +436,12 @@ def main() -> int:
     args = parser.parse_args()
     if args.self_test:
         return self_test()
-    if not (1 <= args.wait_ms < int(args.case_timeout * 1000)):
-        parser.error("--wait-ms must be positive and shorter than --case-timeout")
+    try:
+        validate_numeric_options(
+            args.case_timeout, args.settle_seconds, args.wait_ms, args.max_gpu_activity
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
 
     SUITE_DIR.mkdir(parents=True, exist_ok=True)
     compile_probe()

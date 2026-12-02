@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import pathlib
 import signal
@@ -17,10 +18,12 @@ from run_divergent_shared_barrier import (
     RUNNER,
     RUNNER_TESTS,
     Health,
+    ensure_no_residual_wine,
     residual_wine_processes,
     runner_env,
     sample_health,
     stop_runner_wineserver,
+    validate_post_health,
     wait_healthy,
 )
 
@@ -89,7 +92,8 @@ def run_case(
             timed_out = True
             terminate(process)
             break
-        health = sample_health()
+        remaining = max(0.25, min(3.0, timeout_s - (time.monotonic() - started)))
+        health = sample_health(remaining)
         samples.append(health.as_dict())
         if health.recovery_count != baseline.recovery_count:
             recovery_jump = True
@@ -106,28 +110,51 @@ def run_case(
     except subprocess.TimeoutExpired:
         terminate(process)
         output, _ = process.communicate(timeout=5)
+    stop_runner_wineserver()
+    cleanup_error = None
+    try:
+        ensure_no_residual_wine(f"after {name}")
+    except RuntimeError as exc:
+        cleanup_error = str(exc)
     elapsed = round(time.monotonic() - started, 3)
+    try:
+        after = sample_health()
+    except Exception as exc:
+        log_path.write_text(
+            f"CMD: {' '.join(command)}\nRC: {process.returncode}\nTIMEOUT: {timed_out}\n"
+            f"RECOVERY_JUMP: {recovery_jump}\nHOT_ABORT: {hot_abort}\n"
+            f"CLEANUP_ERROR: {cleanup_error or 'none'}\n"
+            f"POST_HEALTH_ERROR: {exc}\nELAPSED_S: {elapsed}\n\n{output}",
+            encoding="utf-8",
+        )
+        raise
     log_path.write_text(
         f"CMD: {' '.join(command)}\nRC: {process.returncode}\nTIMEOUT: {timed_out}\n"
         f"RECOVERY_JUMP: {recovery_jump}\nHOT_ABORT: {hot_abort}\n"
+        f"CLEANUP_ERROR: {cleanup_error or 'none'}\n"
+        f"AFTER: {json.dumps(after.as_dict(), sort_keys=True)}\n"
         f"ELAPSED_S: {elapsed}\n\n{output}",
         encoding="utf-8",
     )
-    if recovery_jump:
-        raise RuntimeError(f"recoveryCount changed during {name}")
-    if hot_abort:
-        raise RuntimeError(f"GPU Activity stayed at or above 95% during {name}")
-
-    after = sample_health()
+    validate_post_health(baseline, after, name)
+    if cleanup_error:
+        raise RuntimeError(cleanup_error)
     deadline = time.monotonic() + settle_s
     while time.monotonic() < deadline:
         after = sample_health()
-        if after.recovery_count == baseline.recovery_count and after.gpu_activity <= max_gpu_activity:
+        if (
+            after.recovery_count == baseline.recovery_count
+            and after.gpu_activity <= max_gpu_activity
+            and after.orphaned_vid_memory == baseline.orphaned_vid_memory
+        ):
             break
         time.sleep(1.0)
     else:
         raise RuntimeError(f"GPU did not return to idle after {name}: {after.as_dict()}")
-    stop_runner_wineserver()
+    if recovery_jump:
+        raise RuntimeError(f"recoveryCount changed during {name}")
+    if hot_abort:
+        raise RuntimeError(f"GPU Activity stayed at or above 95% during {name}")
     return {
         "name": name,
         "command": command,
@@ -148,6 +175,12 @@ def main() -> int:
     parser.add_argument("--settle-seconds", type=float, default=8.0)
     parser.add_argument("--max-gpu-activity", type=int, default=10)
     args = parser.parse_args()
+    if not math.isfinite(args.case_timeout) or not 0.1 <= args.case_timeout <= 60.0:
+        parser.error("--case-timeout must be finite and between 0.1 and 60 seconds")
+    if not math.isfinite(args.settle_seconds) or not 0.0 <= args.settle_seconds <= 60.0:
+        parser.error("--settle-seconds must be finite and between 0 and 60 seconds")
+    if not 0 <= args.max_gpu_activity <= 100:
+        parser.error("--max-gpu-activity must be between 0 and 100")
     SUITE_DIR.mkdir(parents=True, exist_ok=True)
     stop_runner_wineserver()
 

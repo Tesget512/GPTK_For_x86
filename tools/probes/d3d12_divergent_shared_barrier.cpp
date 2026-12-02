@@ -1,6 +1,44 @@
 // Minimal L2 probe for an implicit SIMD-group execution barrier placed in control flow reached by one thread.
 // Usage: d3d12_divergent_shared_barrier.exe <dxil|dxbc> <uniform|divergent> [wait-ms]
 #include "d3d12_test.hpp"
+#include <dxgi1_4.h>
+#include <cwchar>
+
+static HRESULT
+create_target_device(ComPtr<ID3D12Device> &device) {
+  ComPtr<IDXGIFactory1> factory;
+  HRESULT hr = CreateDXGIFactory1(IID_PPV_ARGS(&factory));
+  if (FAILED(hr))
+    return hr;
+  ComPtr<IDXGIAdapter1> target;
+  unsigned matches = 0;
+  for (UINT index = 0;; index++) {
+    ComPtr<IDXGIAdapter1> adapter;
+    hr = factory->EnumAdapters1(index, &adapter);
+    if (hr == DXGI_ERROR_NOT_FOUND)
+      break;
+    if (FAILED(hr))
+      return hr;
+    DXGI_ADAPTER_DESC1 desc{};
+    if (FAILED(adapter->GetDesc1(&desc)))
+      continue;
+    if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) || desc.VendorId != 0x1002 || desc.DeviceId != 0x73df ||
+        wcscmp(desc.Description, L"AMD Radeon RX 6750 GRE"))
+      continue;
+    target = adapter;
+    matches++;
+  }
+  if (matches != 1 || !target)
+    return E_FAIL;
+  DXGI_ADAPTER_DESC1 desc{};
+  if (FAILED(target->GetDesc1(&desc)))
+    return E_FAIL;
+  printf("adapter=%04x:%04x name=%ls luid=%08lx:%08lx\n",
+         desc.VendorId, desc.DeviceId, desc.Description,
+         static_cast<unsigned long>(desc.AdapterLuid.LowPart),
+         static_cast<unsigned long>(desc.AdapterLuid.HighPart));
+  return D3D12CreateDevice(target.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device));
+}
 
 static const char hlsl[] = R"hlsl(
 StructuredBuffer<uint> input : register(t0);
@@ -82,7 +120,12 @@ main(int argc, char **argv) {
     return 1;
 
   ComPtr<ID3D12Device> device;
-  CHECK(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)));
+  HRESULT adapter_hr = create_target_device(device);
+  if (FAILED(adapter_hr)) {
+    printf("SKIP_DEVICE: exact AMD Radeon RX 6750 GRE adapter unavailable (hr=%#lx)\n",
+           static_cast<unsigned long>(adapter_hr));
+    return 2;
+  }
   D3D12_COMMAND_QUEUE_DESC queue_desc{D3D12_COMMAND_LIST_TYPE_DIRECT};
   ComPtr<ID3D12CommandQueue> queue;
   CHECK(device->CreateCommandQueue(&queue_desc, IID_PPV_ARGS(&queue)));
