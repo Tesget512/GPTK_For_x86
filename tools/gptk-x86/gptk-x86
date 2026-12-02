@@ -457,10 +457,19 @@ def merge_winedlloverrides(existing: str, additions: dict[str, str]) -> str:
             rem = [d.strip() for d in dlls_part.split(",") if d.strip() and d.strip().lower() not in add_keys]
             if rem:
                 kept_rules.append(f"{','.join(rem)}={mode}")
-    ordered_names = [Path(n).stem for n in WINDOWS_DLLS if Path(n).stem in additions]
-    if ordered_names:
-        mode = additions[ordered_names[0]]
-        kept_rules.append(f"{','.join(ordered_names)}={mode}")
+
+    by_mode: dict[str, list[str]] = {}
+    core_order = [Path(n).stem for n in WINDOWS_DLLS]
+    for stem in core_order:
+        if stem in additions:
+            by_mode.setdefault(additions[stem], []).append(stem)
+    core_set = set(core_order)
+    for k in sorted(additions):
+        if k not in core_set:
+            by_mode.setdefault(additions[k], []).append(k)
+
+    for mode, names in by_mode.items():
+        kept_rules.append(f"{','.join(names)}={mode}")
     return ";".join(kept_rules)
 
 
@@ -1682,6 +1691,34 @@ def _parse_extra_env_pairs(pairs: list[str] | None) -> dict[str, str]:
     return out
 
 
+def _parse_dll_override_rules(rules: list[str] | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    valid_modes = {"n", "b", "n,b", "b,n", "native", "builtin", "native,builtin", "builtin,native", ""}
+    for item in rules or []:
+        if "=" not in item:
+            fail(f"--dll-override expects NAME=MODE (e.g. winmm=n,b), got '{item}'")
+        name, mode = item.split("=", 1)
+        clean_name = Path(name.strip()).stem if name.strip().lower().endswith(".dll") else name.strip()
+        clean_mode = mode.strip().lower().replace(" ", "")
+        if not clean_name:
+            fail(f"--dll-override expects non-empty DLL name (got '{item}')")
+        if clean_mode not in valid_modes:
+            fail(f"--dll-override unsupported mode '{mode}' (use n,b / b,n / n / b)")
+        out[clean_name] = clean_mode
+    return out
+
+
+def _validate_virtual_desktop(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    val = raw.strip().lower()
+    if not val:
+        return None
+    if not re.fullmatch(r"\d{3,5}x\d{3,5}", val):
+        fail(f"--virtual-desktop expects WxH (e.g. 1280x720), got '{raw}'")
+    return val
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     if bool(args.crossover) == bool(args.wine):
         fail("specify exactly one of --crossover <bottle> or --wine <wine-root> --prefix <dir>")
@@ -1697,13 +1734,19 @@ def cmd_run(args: argparse.Namespace) -> int:
     if is_msi and Path(exe_and_args[0]).name.lower() != "msiexec":
         exe_and_args = ["msiexec", "/i", exe_and_args[0], *exe_and_args[1:]]
 
+    virtual_desktop = _validate_virtual_desktop(getattr(args, "virtual_desktop", None))
+    if virtual_desktop and Path(exe_and_args[0]).name.lower() != "explorer":
+        exe_and_args = ["explorer", f"/desktop=Port86,{virtual_desktop}", *exe_and_args]
+
     env = dict(os.environ)
     _translate_apple_gptk_env(env)
     custom_env = _parse_extra_env_pairs(getattr(args, "env", None))
+    user_overrides = _parse_dll_override_rules(getattr(args, "dll_override", None))
     locale = (getattr(args, "locale", None) or "").strip()
     if locale:
         custom_env["LC_ALL"] = locale
         custom_env["LANG"] = locale
+        custom_env.setdefault("LANGUAGE", locale.split(".", 1)[0])
 
     opt_set, opt_del = build_option_env(
         hud=args.hud,
@@ -1775,6 +1818,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         }
         cx_env_overrides = dict(opt_set)
         cx_env_overrides.update(custom_env)
+        if user_overrides:
+            cx_env_overrides["WINEDLLOVERRIDES"] = merge_winedlloverrides(env.get("WINEDLLOVERRIDES", ""), user_overrides)
         if backend == "wine":
             cx_env_overrides["CX_GRAPHICS_BACKEND"] = "wined3d"
         for k in opt_del:
@@ -1815,6 +1860,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             if wineserver.is_file():
                 env["WINESERVER"] = str(wineserver)
             wine_lib_dir = effective_wine_root / "lib" / "wine"
+            if user_overrides:
+                env["WINEDLLOVERRIDES"] = merge_winedlloverrides(env.get("WINEDLLOVERRIDES", ""), user_overrides)
         else:
             rt_dir = discover_runtime_dir(args.runtime_dir)
             if args.dry_run:
@@ -1843,7 +1890,9 @@ def cmd_run(args: argparse.Namespace) -> int:
                     if item and item not in dll_paths:
                         dll_paths.append(item)
             env["WINEDLLPATH"] = ":".join(dll_paths)
-            env["WINEDLLOVERRIDES"] = merge_winedlloverrides(env.get("WINEDLLOVERRIDES", ""), WINE_D3DMETAL_OVERRIDES)
+            merged_ov = dict(WINE_D3DMETAL_OVERRIDES)
+            merged_ov.update(user_overrides)
+            env["WINEDLLOVERRIDES"] = merge_winedlloverrides(env.get("WINEDLLOVERRIDES", ""), merged_ov)
 
         dyld_paths: list[str] = []
         for cand_dyld in (wine_lib_dir / "x86_64-unix", effective_wine_root / "lib"):
@@ -2150,7 +2199,7 @@ def cmd_wines(args: argparse.Namespace) -> int:
 CJK_FONT_SPECS = (
     (
         "PingFang.ttc",
-        "PingFang SC",
+        ("PingFang SC", "PingFang TC"),
         (
             "/System/Library/Fonts/PingFang.ttc",
             "/System/Library/AssetsV2/com_apple_MobileAsset_Font*/*.asset/AssetData/PingFang.ttc",
@@ -2158,30 +2207,43 @@ CJK_FONT_SPECS = (
     ),
     (
         "Hiragino Sans GB.ttc",
-        "Hiragino Sans GB",
+        ("Hiragino Sans GB W3", "Hiragino Sans GB"),
         ("/System/Library/Fonts/Hiragino Sans GB.ttc",),
     ),
     (
+        "HiraginoSansW3.ttc",
+        ("Hiragino Sans W3", "Hiragino Kaku Gothic ProN W3", "Hiragino Sans"),
+        (
+            "/System/Library/Fonts/ヒラギノ角ゴシック W3.ttc",
+            "/System/Library/AssetsV2/com_apple_MobileAsset_Font*/*.asset/AssetData/*Hiragino*W3*.ttc",
+        ),
+    ),
+    (
         "STHeiti Medium.ttc",
-        "Heiti SC",
+        ("Heiti SC",),
         ("/System/Library/Fonts/STHeiti Medium.ttc",),
     ),
     (
         "STHeiti Light.ttc",
-        "Heiti SC",
+        ("Heiti SC",),
         ("/System/Library/Fonts/STHeiti Light.ttc",),
     ),
     (
         "Songti.ttc",
-        "Songti SC",
+        ("Songti SC", "STSong"),
         (
             "/System/Library/Fonts/Supplemental/Songti.ttc",
             "/System/Library/AssetsV2/com_apple_MobileAsset_Font*/*.asset/AssetData/Songti.ttc",
         ),
     ),
     (
+        "Arial Unicode.ttf",
+        ("Arial Unicode MS",),
+        ("/System/Library/Fonts/Supplemental/Arial Unicode.ttf",),
+    ),
+    (
         "Kaiti.ttc",
-        "Kaiti SC",
+        ("Kaiti SC", "STKaiti"),
         (
             "/System/Library/Fonts/Supplemental/Kaiti.ttc",
             "/System/Library/AssetsV2/com_apple_MobileAsset_Font*/*.asset/AssetData/Kaiti.ttc",
@@ -2189,7 +2251,7 @@ CJK_FONT_SPECS = (
     ),
     (
         "Fangsong.ttc",
-        "Fangsong",
+        ("Fangsong", "STFangsong"),
         (
             "/System/Library/Fonts/Supplemental/Fangsong.ttc",
             "/System/Library/AssetsV2/com_apple_MobileAsset_Font*/*.asset/AssetData/Fangsong.ttc",
@@ -2244,7 +2306,7 @@ NOISE_EXE_EXACT = {"7za.exe", "7z.exe", "updater.exe", "autoupdate.exe"}
 
 WINETRICKS_PRESETS = {
     "app": ["vcrun2022", "riched20", "gdiplus", "corefonts"],
-    "game": ["vcrun2022", "d3dcompiler_47"],
+    "game": ["vcrun2022", "d3dcompiler_47", "d3dcompiler_43"],
 }
 
 
@@ -2377,9 +2439,58 @@ def _import_reg_text(
             pass
 
 
+def _read_tt_win_families(path: Path) -> set[str]:
+    """Read Windows TrueType NameID=1/16 family names so registry entries match actual font faces."""
+    names: set[str] = set()
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return names
+    if len(data) < 12:
+        return names
+    offsets: list[int] = []
+    if data[:4] == b"ttcf":
+        num = struct.unpack_from(">I", data, 8)[0]
+        if 12 + num * 4 <= len(data):
+            offsets = list(struct.unpack_from(f">{num}I", data, 12))
+    else:
+        offsets = [0]
+    for off in offsets:
+        if off + 12 > len(data):
+            continue
+        ntables = struct.unpack_from(">H", data, off + 4)[0]
+        name_off: int | None = None
+        for i in range(ntables):
+            t_off = off + 12 + i * 16
+            if t_off + 16 > len(data):
+                break
+            if data[t_off : t_off + 4] == b"name":
+                name_off = struct.unpack_from(">I", data, t_off + 8)[0]
+                break
+        if name_off is None or name_off + 6 > len(data):
+            continue
+        count, str_off = struct.unpack_from(">HH", data, name_off + 2)
+        for i in range(count):
+            r_off = name_off + 6 + i * 12
+            if r_off + 12 > len(data):
+                break
+            pid, _, _, nid, length, soff = struct.unpack_from(">6H", data, r_off)
+            if pid == 3 and nid in (1, 16):
+                start = name_off + str_off + soff
+                end = start + length
+                if end <= len(data):
+                    try:
+                        val = data[start:end].decode("utf-16-be").strip("\x00 ").strip()
+                        if val:
+                            names.add(val)
+                    except Exception:
+                        pass
+    return names
+
+
 def _discover_macos_cjk_fonts() -> list[dict[str, str]]:
     found: list[dict[str, str]] = []
-    for filename, family, patterns in CJK_FONT_SPECS:
+    for filename, fam_candidates, patterns in CJK_FONT_SPECS:
         src_path: Path | None = None
         for pat in patterns:
             if "*" in pat:
@@ -2395,8 +2506,16 @@ def _discover_macos_cjk_fonts() -> list[dict[str, str]]:
                     src_path = mp
             if src_path is not None:
                 break
-        if src_path is not None:
-            found.append({"filename": filename, "family": family, "source": str(src_path)})
+        if src_path is None:
+            continue
+        actual_fams = _read_tt_win_families(src_path)
+        chosen = fam_candidates[0]
+        if actual_fams:
+            for cand in fam_candidates:
+                if cand in actual_fams:
+                    chosen = cand
+                    break
+        found.append({"filename": filename, "family": chosen, "source": str(src_path)})
     return found
 
 
@@ -2455,17 +2574,49 @@ def _apply_cjk_fonts_target(
 
     if "PingFang SC" in families_present:
         sans = "PingFang SC"
-    elif "Hiragino Sans GB" in families_present:
-        sans = "Hiragino Sans GB"
+    elif "Hiragino Sans GB W3" in families_present:
+        sans = "Hiragino Sans GB W3"
+    elif "Heiti SC" in families_present:
+        sans = "Heiti SC"
+    elif "Arial Unicode MS" in families_present:
+        sans = "Arial Unicode MS"
     else:
         sans = discovered[0]["family"]
 
     serif = "Songti SC" if "Songti SC" in families_present else sans
+    if "Hiragino Sans W3" in families_present:
+        jp_gothic = "Hiragino Sans W3"
+    elif "Arial Unicode MS" in families_present:
+        jp_gothic = "Arial Unicode MS"
+    else:
+        jp_gothic = sans
 
-    subst_serif = ("SimSun", "NSimSun", "宋体", "新宋体", "FangSong", "仿宋", "FangSong_GB2312", "KaiTi", "楷体", "KaiTi_GB2312")
-    subst_sans = ("Microsoft YaHei", "Microsoft YaHei UI", "微软雅黑", "SimHei", "黑体", "MS Shell Dlg", "MS Shell Dlg 2")
-    wine_repl_extra = ("Tahoma", "Segoe UI")
-    link_targets = ("Tahoma", "Segoe UI", "Microsoft Sans Serif", "Arial", "Lucida Sans Unicode", "MS Shell Dlg", "MS Shell Dlg 2", "SimSun", "Microsoft YaHei", "SimHei")
+    subst_serif = (
+        "SimSun", "NSimSun", "宋体", "新宋体",
+        "FangSong", "仿宋", "FangSong_GB2312",
+        "KaiTi", "楷体", "KaiTi_GB2312",
+        "MingLiU", "PMingLiU",
+        "MS Mincho", "MS PMincho", "Yu Mincho", "ＭＳ 明朝", "ＭＳ Ｐ明朝",
+    )
+    subst_sans = (
+        "Microsoft YaHei", "Microsoft YaHei UI", "微软雅黑",
+        "Microsoft JhengHei", "Microsoft JhengHei UI",
+        "SimHei", "黑体",
+        "MS Shell Dlg", "MS Shell Dlg 2", "System", "Fixedsys",
+    )
+    subst_jp = (
+        "MS Gothic", "MS PGothic", "MS UI Gothic",
+        "Meiryo", "Meiryo UI",
+        "Yu Gothic", "Yu Gothic UI",
+        "ＭＳ ゴシック", "ＭＳ Ｐゴシック", "メイリオ",
+    )
+    wine_repl_extra = ("Tahoma", "Segoe UI", "Microsoft Sans Serif", "Arial", "Lucida Sans Unicode")
+    link_targets = (
+        "Tahoma", "Segoe UI", "Microsoft Sans Serif", "Arial", "Lucida Sans Unicode",
+        "MS Shell Dlg", "MS Shell Dlg 2", "System", "Fixedsys",
+        "SimSun", "Microsoft YaHei", "SimHei",
+        "MS Gothic", "MS PGothic", "MS UI Gothic", "Meiryo", "Yu Gothic",
+    )
 
     lines = [
         "Windows Registry Editor Version 5.00",
@@ -2476,12 +2627,16 @@ def _apply_cjk_fonts_target(
         lines.append(f'"{name}"="{serif}"')
     for name in subst_sans:
         lines.append(f'"{name}"="{sans}"')
+    for name in subst_jp:
+        lines.append(f'"{name}"="{jp_gothic}"')
 
     lines.extend(["", "[HKEY_CURRENT_USER\\Software\\Wine\\Fonts\\Replacements]"])
     for name in subst_serif:
         lines.append(f'"{name}"="{serif}"')
     for name in subst_sans + wine_repl_extra:
         lines.append(f'"{name}"="{sans}"')
+    for name in subst_jp:
+        lines.append(f'"{name}"="{jp_gothic}"')
 
     lines.extend(["", "[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\FontLink\\SystemLink]"])
     for target_font in link_targets:
@@ -2506,13 +2661,16 @@ def _apply_cjk_fonts_target(
         crossover_app=crossover_app,
     )
 
+    verified_list = sorted(families_present)
     result: dict[str, Any] = {
         "ok": True,
         "target_root": str(target_root),
         "fonts_dir": str(fonts_dir),
         "linked_files": linked_files,
+        "verified_families": verified_list,
         "primary_sans": sans,
         "primary_serif": serif,
+        "primary_jp_gothic": jp_gothic,
         "system_links": system_links,
         "dpi": dpi,
     }
@@ -2522,6 +2680,7 @@ def _apply_cjk_fonts_target(
             "cjk_fonts_files": linked_files,
             "cjk_primary_sans": sans,
             "cjk_primary_serif": serif,
+            "cjk_primary_jp_gothic": jp_gothic,
         }
         if dpi is not None:
             updates["dpi"] = dpi
@@ -2638,18 +2797,23 @@ def _apply_winetricks_prefix(
     skipped_now: list[str] = []
     failed_verbs: list[dict[str, Any]] = []
 
-    for verb in wanted:
+    total_verbs = len(wanted)
+    for idx, verb in enumerate(wanted, start=1):
         if verb in applied_set and not force:
             skipped_now.append(verb)
+            eprint(f"[winetricks {idx}/{total_verbs}] skip already installed: {verb}")
             continue
+        eprint(f"[winetricks {idx}/{total_verbs}] installing {verb}...")
         proc = subprocess.run([str(wt_path), "-q", verb], env=env, capture_output=True, text=True, timeout=600)
         _wait_wineserver(ws, env, timeout=20.0)
         if proc.returncode == 0:
+            eprint(f"[winetricks {idx}/{total_verbs}] completed: {verb}")
             installed_now.append(verb)
             if verb not in already:
                 already.append(verb)
             applied_set.add(verb)
         else:
+            eprint(f"[winetricks {idx}/{total_verbs}] failed: {verb} (rc={proc.returncode})")
             failed_verbs.append({
                 "verb": verb,
                 "returncode": proc.returncode,
@@ -3614,6 +3778,10 @@ def cmd_prefix(args: argparse.Namespace) -> int:
             env["CX_BOTTLE"] = cx_bottle.name
             if cx_bottle.parent.resolve() != user_bottles_dir().resolve():
                 env["CX_BOTTLE_PATH"] = str(cx_bottle.parent)
+            if action == "reboot":
+                subprocess.run([str(cx_root / "bin" / "wine"), "--bottle", cx_bottle.name, "--no-gui", "--", "wineboot", "-r"], env=env, capture_output=True, text=True, timeout=60)
+                print(f"Rebooted CrossOver bottle '{cx_bottle.name}'")
+                return 0
             subprocess.Popen([str(cx_root / "bin" / "wine"), "--bottle", cx_bottle.name, "--no-gui", "--", action], env=env)
             print(f"Launched '{action}' in CrossOver bottle '{cx_bottle.name}'")
             return 0
@@ -3625,6 +3793,11 @@ def cmd_prefix(args: argparse.Namespace) -> int:
             if ws is not None and ws.is_file():
                 subprocess.run([str(ws), "-k"], env=env, capture_output=True, text=True, timeout=15)
             print(f"Killed wineserver for prefix '{root}'")
+            return 0
+        if action == "reboot":
+            subprocess.run([str(runner), "wineboot", "-r"], env=env, capture_output=True, text=True, timeout=60)
+            _wait_wineserver(ws, env, timeout=20.0)
+            print(f"Rebooted prefix '{root}'")
             return 0
         subprocess.Popen([str(runner), action], env=env)
         print(f"Launched '{action}' in prefix '{root}'")
@@ -3725,6 +3898,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--backend", choices=("d3dmetal", "wine"), default="d3dmetal", help="Graphics backend: d3dmetal (default) or native wine")
     p_run.add_argument("--cwd", help="Working directory (host path or Windows C:\\... path)")
     p_run.add_argument("--env", action="append", default=[], help="Extra environment variable KEY=VALUE (repeatable)")
+    p_run.add_argument("--dll-override", action="append", default=[], help="Per-launch DLL override NAME=MODE (e.g. winmm=n,b)")
+    p_run.add_argument("--virtual-desktop", help="Run inside a Wine virtual desktop of size WxH (e.g. 1280x720)")
     p_run.add_argument("--locale", help="Set LC_ALL and LANG (e.g. zh_CN.UTF-8)")
     p_run.add_argument("--msi", action="store_true", help="Launch target via msiexec /i")
     p_run.add_argument("--gui", action="store_true", help="Allow CrossOver GUI error dialogs (default suppresses with --no-gui)")
@@ -3835,7 +4010,7 @@ def build_parser() -> argparse.ArgumentParser:
     px_tool.add_argument("--wine", help="Standalone Wine root, .app bundle, or 'auto'")
     px_tool.add_argument("--crossover", help="CrossOver bottle name or path")
     px_tool.add_argument("--crossover-app", help="Path to CrossOver.app")
-    px_tool.add_argument("tool_name", choices=("winecfg", "regedit", "cmd", "kill"), help="Tool or action")
+    px_tool.add_argument("tool_name", choices=("winecfg", "regedit", "cmd", "taskmgr", "uninstaller", "reboot", "kill"), help="Tool or action")
     px_tool.set_defaults(func=cmd_prefix)
 
     px_icon = px_sub.add_parser("extract-icon", help="Extract highest-resolution PE icon from an .exe to PNG")
