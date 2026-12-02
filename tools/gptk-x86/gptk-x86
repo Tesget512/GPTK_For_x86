@@ -63,6 +63,7 @@ CX_BACKUP_NAME = "cxbottle.conf.before-gptk-x86"
 OVERLAY_MANIFEST_NAME = "gptk-x86-manifest.json"
 WINE_BACKUP_DIR_NAME = ".gptk-x86-backup"
 PREFIX_METADATA_NAME = ".port86-prefix.json"
+INSTALL_SNAPSHOT_NAME = ".port86-install-snapshot.json"
 
 PORT86_SUPPORT_DIR = Path.home() / "Library" / "Application Support" / "Port86"
 PORT86_PREFIXES_DIR = PORT86_SUPPORT_DIR / "Prefixes"
@@ -2366,6 +2367,20 @@ def _prefix_base_env(wine_root: Path, prefix: Path) -> tuple[Path, Path | None, 
             dyld_parts.append(item)
     if dyld_parts:
         env["DYLD_FALLBACK_LIBRARY_PATH"] = ":".join(dyld_parts)
+    path_parts: list[str] = []
+    for item in (
+        str(wine_root / "bin"),
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        *[p for p in env.get("PATH", "").split(":") if p],
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    ):
+        if item and item not in path_parts:
+            path_parts.append(item)
+    env["PATH"] = ":".join(path_parts)
     return runner, ws_path, env
 
 
@@ -3056,6 +3071,221 @@ def _apply_dpi_target(
     return {"ok": True, "target_root": str(target_root), "dpi": dpi}
 
 
+def _apply_retina_mode_target(
+    *,
+    target_root: Path,
+    enabled: bool,
+    wine_root: Path | None = None,
+    crossover_bottle: Path | None = None,
+    crossover_app: Path | None = None,
+) -> dict[str, Any]:
+    assert_not_protected_app(target_root)
+    val = "Y" if enabled else "N"
+    reg_text = "\n".join(
+        [
+            "Windows Registry Editor Version 5.00",
+            "",
+            "[HKEY_CURRENT_USER\\Software\\Wine\\Mac Driver]",
+            f'"RetinaMode"="{val}"',
+            "",
+        ]
+    )
+    _import_reg_text(
+        reg_text=reg_text,
+        prefix=target_root,
+        wine_root=wine_root,
+        crossover_bottle=crossover_bottle,
+        crossover_app=crossover_app,
+    )
+    if crossover_bottle is None:
+        _write_prefix_meta(target_root, {"retina_mode": bool(enabled)})
+    return {"ok": True, "target_root": str(target_root), "retina_mode": bool(enabled), "value": val}
+
+
+def _ensure_vc_runtime_registry(
+    *,
+    target_root: Path,
+    wine_root: Path | None = None,
+    crossover_bottle: Path | None = None,
+    crossover_app: Path | None = None,
+) -> dict[str, Any]:
+    assert_not_protected_app(target_root)
+    keys = (
+        "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64",
+        "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x86",
+        "HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x64",
+        "HKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\Microsoft\\VisualStudio\\14.0\\VC\\Runtimes\\x86",
+    )
+    lines = ["Windows Registry Editor Version 5.00"]
+    for key in keys:
+        lines.extend(
+            [
+                "",
+                f"[{key}]",
+                '"Installed"=dword:00000001',
+                '"Major"=dword:0000000e',
+                '"Minor"=dword:00000028',
+                '"Bld"=dword:00008412',
+                '"Rbld"=dword:00000000',
+                '"Version"="v14.40.33810.00"',
+            ]
+        )
+    reg_text = "\n".join(lines) + "\n"
+    _import_reg_text(
+        reg_text=reg_text,
+        prefix=target_root,
+        wine_root=wine_root,
+        crossover_bottle=crossover_bottle,
+        crossover_app=crossover_app,
+    )
+    if crossover_bottle is None:
+        _write_prefix_meta(target_root, {"vc_runtime_reg_written": True})
+    return {"ok": True, "target_root": str(target_root), "keys_written": list(keys), "version": "14.40.33810"}
+
+
+def _merged_homebrew_path(base_path: str | None = None) -> str:
+    items: list[str] = []
+    for p in (
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        *[x for x in (base_path if base_path is not None else os.environ.get("PATH", "")).split(":") if x],
+        "/usr/bin",
+        "/bin",
+        "/usr/sbin",
+        "/sbin",
+    ):
+        if p and p not in items:
+            items.append(p)
+    return ":".join(items)
+
+
+def _check_winetricks_deps(env: dict[str, str] | None = None) -> dict[str, Any]:
+    merged_path = _merged_homebrew_path(env.get("PATH") if env else None)
+    cab = shutil.which("cabextract", path=merged_path)
+    if cab is None:
+        for cand in (Path("/opt/homebrew/bin/cabextract"), Path("/usr/local/bin/cabextract")):
+            if cand.is_file() and os.access(cand, os.X_OK):
+                cab = str(cand)
+                break
+    return {
+        "cabextract_found": cab is not None,
+        "cabextract_path": cab,
+        "path": merged_path,
+    }
+
+
+def _discover_install_apps_since(
+    root: Path,
+    before_lnks: set[str],
+    before_pf: set[str],
+    *,
+    fallback_all: bool = False,
+) -> tuple[list[dict[str, Any]], int]:
+    drive_c = root / "drive_c"
+    after_lnks = _find_lnk_files(drive_c)
+    new_lnks = [p for p in after_lnks if str(p) not in before_lnks]
+    discovered = _scan_shortcuts_impl(drive_c, lnk_paths=new_lnks) if new_lnks else []
+    pf_dirs = [drive_c / "Program Files", drive_c / "Program Files (x86)"]
+    if not discovered:
+        new_dirs: list[Path] = []
+        for pfd in pf_dirs:
+            if pfd.is_dir():
+                for c in sorted(pfd.iterdir()):
+                    if c.is_dir() and str(c) not in before_pf:
+                        new_dirs.append(c)
+        for nd in new_dirs:
+            scan = scan_folder_executables(nd, prefix_root=root, max_depth=4)
+            if scan["recommended"]:
+                rec = scan["recommended"]
+                discovered.append(
+                    {
+                        "lnk_path": "",
+                        "title": nd.name,
+                        "name": nd.name,
+                        "target_win_path": rec.get("windows_path") or rec["path"],
+                        "target_host_path": rec["path"],
+                        "working_dir": rec.get("windows_workdir") or "",
+                        "arguments": "",
+                        "icon_location": "",
+                    }
+                )
+    if not discovered and fallback_all and after_lnks:
+        discovered = _scan_shortcuts_impl(drive_c, lnk_paths=after_lnks)
+    return discovered, len(new_lnks)
+
+
+def _kill_stuck_redistributables(
+    *,
+    target_root: Path,
+    wine_root: Path | None = None,
+    crossover_bottle: Path | None = None,
+) -> dict[str, Any]:
+    assert_not_protected_app(target_root)
+    killed_pids: list[int] = []
+    redist_re = re.compile(r"(vc_redist|vcredist|dxsetup|dxwebsetup|msiexec|ndp4|dotnetfx)", re.IGNORECASE)
+    marker = f"CX_BOTTLE={crossover_bottle.name}" if crossover_bottle is not None else f"WINEPREFIX={target_root}"
+    try:
+        ps = subprocess.run(["ps", "eww", "-axo", "pid=,command="], capture_output=True, text=True, timeout=5)
+        for line in ps.stdout.splitlines():
+            if marker not in line or not redist_re.search(line):
+                continue
+            parts = line.strip().split(None, 1)
+            if not parts:
+                continue
+            try:
+                pid = int(parts[0])
+            except ValueError:
+                continue
+            if pid == os.getpid():
+                continue
+            try:
+                os.kill(pid, 15)
+                killed_pids.append(pid)
+            except OSError:
+                pass
+        if killed_pids:
+            time.sleep(0.5)
+            for pid in killed_pids:
+                try:
+                    os.kill(pid, 9)
+                except OSError:
+                    pass
+    except Exception:
+        pass
+
+    taskkill_rc: int | None = None
+    if crossover_bottle is None and wine_root is not None:
+        runner, _, env = _prefix_base_env(wine_root, target_root)
+        try:
+            tk = subprocess.run(
+                [
+                    str(runner),
+                    "taskkill",
+                    "/F",
+                    "/IM", "vc_redist.x64.exe",
+                    "/IM", "vc_redist.x86.exe",
+                    "/IM", "vcredist_x64.exe",
+                    "/IM", "vcredist_x86.exe",
+                    "/IM", "DXSETUP.exe",
+                    "/IM", "msiexec.exe",
+                ],
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=8,
+            )
+            taskkill_rc = tk.returncode
+        except Exception:
+            taskkill_rc = None
+
+    return {
+        "ok": True,
+        "root": str(target_root),
+        "killed_pids": killed_pids,
+        "taskkill_rc": taskkill_rc,
+    }
+
+
 def _find_or_download_winetricks(download_if_missing: bool = True) -> tuple[Path | None, bool]:
     for cand in (
         PORT86_BIN_DIR / "winetricks",
@@ -3133,6 +3363,30 @@ def _apply_winetricks_prefix(
         # Keep existing env; winetricks respects http_proxy/https_proxy when configured.
         pass
 
+    verbs_to_run = [v for v in wanted if force or v not in applied_set]
+    deps = _check_winetricks_deps(env)
+    env["PATH"] = deps["path"]
+    if verbs_to_run and not deps["cabextract_found"]:
+        msg = "winetricks requires 'cabextract' (not found in PATH including /opt/homebrew/bin and /usr/local/bin). Run: brew install cabextract"
+        eprint(f"gptk-x86: {msg}")
+        return {
+            "ok": False,
+            "winetricks_path": str(wt_path),
+            "downloaded": downloaded,
+            "cjk_fonts_result": cjk_result,
+            "missing_dependency": "cabextract",
+            "install_hint": "brew install cabextract",
+            "cabextract_found": False,
+            "cabextract_path": None,
+            "path": env["PATH"],
+            "message": msg,
+            "installed": [],
+            "skipped": [v for v in wanted if v in applied_set and not force],
+            "failed": [{"verb": verbs_to_run[0], "returncode": 1, "output": msg}],
+            "winetricks_applied": already,
+            "presets_applied": presets_applied,
+        }
+
     installed_now: list[str] = []
     skipped_now: list[str] = []
     failed_verbs: list[dict[str, Any]] = []
@@ -3164,11 +3418,18 @@ def _apply_winetricks_prefix(
         presets_applied.append(preset)
     _write_prefix_meta(prefix, {"winetricks_applied": already, "presets_applied": presets_applied})
 
+    vc_reg_res: dict[str, Any] | None = None
+    if ("vcrun2022" in applied_set or "vcrun2019" in applied_set) and (not meta.get("vc_runtime_reg_written") or "vcrun2022" in installed_now or "vcrun2019" in installed_now):
+        vc_reg_res = _ensure_vc_runtime_registry(target_root=prefix, wine_root=wine_root)
+
     return {
         "ok": len(failed_verbs) == 0,
         "winetricks_path": str(wt_path),
         "downloaded": downloaded,
+        "cabextract_found": deps["cabextract_found"],
+        "cabextract_path": deps["cabextract_path"],
         "cjk_fonts_result": cjk_result,
+        "vc_runtime_reg": vc_reg_res,
         "installed": installed_now,
         "skipped": skipped_now,
         "failed": failed_verbs,
@@ -3751,6 +4012,16 @@ def _inspect_single_prefix(p: Path) -> dict[str, Any]:
             for entry in sorted(fonts_dir.iterdir(), key=lambda x: x.name.lower())
             if entry.suffix.lower() in CUSTOM_FONT_EXTENSIONS and entry.name not in builtin_names and not entry.is_symlink()
         ]
+    retina_mode = meta.get("retina_mode")
+    if retina_mode is None:
+        retina_mode = False
+        if user_reg.is_file():
+            try:
+                ureg = user_reg.read_text(encoding="utf-8", errors="replace")
+                if '"RetinaMode"="Y"' in ureg:
+                    retina_mode = True
+            except OSError:
+                pass
     return {
         "name": meta.get("name") or p.name,
         "path": str(p),
@@ -3760,6 +4031,7 @@ def _inspect_single_prefix(p: Path) -> dict[str, Any]:
         "cjk_fonts_files": cjk_files or (meta.get("cjk_fonts_files") or []),
         "font_mode": font_mode,
         "font_smooth": font_smooth,
+        "retina_mode": bool(retina_mode),
         "custom_fonts": custom_fonts,
         "dpi": dpi or 96,
         "wine_root": meta.get("wine_root"),
@@ -3967,10 +4239,44 @@ def cmd_prefix(args: argparse.Namespace) -> int:
             print(f"Set DPI={args.dpi} in '{root}'")
         return 0
 
+    if sub == "retina":
+        mode, root, wine_root, cx_bottle, cx_app = _resolve_prefix_or_crossover(args)
+        if mode == "wine" and wine_root is None:
+            wine_root = _resolve_wine_root_arg(_read_prefix_meta(root).get("wine_root"))
+        res = _apply_retina_mode_target(
+            target_root=root,
+            enabled=(args.mode == "on"),
+            wine_root=wine_root,
+            crossover_bottle=cx_bottle,
+            crossover_app=cx_app,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            print(f"Set Wine RetinaMode={'Y' if args.mode == 'on' else 'N'} in '{root}'")
+        return 0
+
+    if sub == "vc-reg":
+        mode, root, wine_root, cx_bottle, cx_app = _resolve_prefix_or_crossover(args)
+        if mode == "wine" and wine_root is None:
+            wine_root = _resolve_wine_root_arg(_read_prefix_meta(root).get("wine_root"))
+        res = _ensure_vc_runtime_registry(
+            target_root=root,
+            wine_root=wine_root,
+            crossover_bottle=cx_bottle,
+            crossover_app=cx_app,
+        )
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            print(f"Wrote VC++ 2015-2022 registry keys in '{root}'")
+        return 0
+
     if sub == "winetricks":
         if args.ensure_only:
             wt_path, downloaded = _find_or_download_winetricks(download_if_missing=True)
-            res = {"ok": True, "winetricks_path": str(wt_path), "downloaded": downloaded}
+            deps = _check_winetricks_deps()
+            res = {"ok": True, "winetricks_path": str(wt_path), "downloaded": downloaded, **deps}
             print(json.dumps(res, indent=2, ensure_ascii=False) if args.json else str(wt_path))
             return 0
         if not args.prefix:
@@ -4081,7 +4387,9 @@ def cmd_prefix(args: argparse.Namespace) -> int:
         if mode == "wine":
             if wine_root is None:
                 wine_root = _resolve_wine_root_arg(_read_prefix_meta(root).get("wine_root"))
-            if not (root / "system.reg").is_file() and args.auto_init:
+            meta_now = _read_prefix_meta(root)
+            already_initialized = (root / "system.reg").is_file() and (root / "drive_c" / "windows" / "system32").is_dir()
+            if not already_initialized and args.auto_init:
                 init_res = _init_prefix_impl(
                     prefix=root,
                     wine_root=wine_root,
@@ -4090,6 +4398,11 @@ def cmd_prefix(args: argparse.Namespace) -> int:
                     preset=args.preset,
                     no_winetricks=(args.preset == "none"),
                 )
+            elif already_initialized:
+                eprint(f"[install-app] prefix '{root.name}' already initialized; skipping init & winetricks repeat.")
+                applied_wt = set(meta_now.get("winetricks_applied") or [])
+                if ("vcrun2022" in applied_wt or "vcrun2019" in applied_wt) and not meta_now.get("vc_runtime_reg_written"):
+                    _ensure_vc_runtime_registry(target_root=root, wine_root=wine_root)
         drive_c = root / "drive_c"
         before_lnks = {str(p) for p in _find_lnk_files(drive_c)}
         pf_dirs = [drive_c / "Program Files", drive_c / "Program Files (x86)"]
@@ -4097,6 +4410,15 @@ def cmd_prefix(args: argparse.Namespace) -> int:
         for pfd in pf_dirs:
             if pfd.is_dir():
                 before_pf.update(str(c) for c in pfd.iterdir() if c.is_dir())
+
+        snapshot_path = root / INSTALL_SNAPSHOT_NAME
+        try:
+            snapshot_path.write_text(
+                json.dumps({"before_lnks": sorted(before_lnks), "before_pf": sorted(before_pf)}, indent=2) + "\n",
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
 
         run_ns = argparse.Namespace(
             crossover=str(cx_bottle) if cx_bottle else None,
@@ -4142,50 +4464,77 @@ def cmd_prefix(args: argparse.Namespace) -> int:
             profile=False,
             program=[str(installer)],
         )
-        rc = cmd_run(run_ns)
+        if args.json:
+            saved_out = os.dup(1)
+            try:
+                sys.stdout.flush()
+                os.dup2(2, 1)
+                rc = cmd_run(run_ns)
+            finally:
+                os.dup2(saved_out, 1)
+                os.close(saved_out)
+        else:
+            rc = cmd_run(run_ns)
         if mode == "wine" and wine_root is not None:
             _, ws, base_env = _prefix_base_env(wine_root, root)
             _wait_wineserver(ws, base_env, timeout=15.0)
 
-        after_lnks = _find_lnk_files(drive_c)
-        new_lnks = [p for p in after_lnks if str(p) not in before_lnks]
-        discovered = _scan_shortcuts_impl(drive_c, lnk_paths=new_lnks) if new_lnks else []
-
-        if not discovered:
-            new_dirs: list[Path] = []
-            for pfd in pf_dirs:
-                if pfd.is_dir():
-                    for c in sorted(pfd.iterdir()):
-                        if c.is_dir() and str(c) not in before_pf:
-                            new_dirs.append(c)
-            for nd in new_dirs:
-                scan = scan_folder_executables(nd, prefix_root=root, max_depth=4)
-                if scan["recommended"]:
-                    rec = scan["recommended"]
-                    discovered.append({
-                        "lnk_path": "",
-                        "title": nd.name,
-                        "name": nd.name,
-                        "target_win_path": rec.get("windows_path") or rec["path"],
-                        "target_host_path": rec["path"],
-                        "working_dir": rec.get("windows_workdir") or "",
-                        "arguments": "",
-                        "icon_location": "",
-                    })
+        discovered, new_lnk_count = _discover_install_apps_since(root, before_lnks, before_pf, fallback_all=False)
+        try:
+            snapshot_path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
         payload = {
             "ok": rc == 0,
             "installer_exit_code": rc,
             "root": str(root),
-            "new_lnk_count": len(new_lnks),
+            "new_lnk_count": new_lnk_count,
             "init_result": init_res,
             "discovered_apps": discovered,
         }
         if args.json:
             print(json.dumps(payload, indent=2, ensure_ascii=False))
         else:
-            print("PORT86_INSTALL_RESULT_JSON:" + json.dumps(payload, ensure_ascii=False))
+            print("\nPORT86_INSTALL_RESULT_JSON:" + json.dumps(payload, ensure_ascii=False))
         return 0 if rc == 0 else rc
+
+    if sub == "scan-install":
+        _, root, _, _, _ = _resolve_prefix_or_crossover(args)
+        snapshot_path = root / INSTALL_SNAPSHOT_NAME
+        before_lnks: set[str] = set()
+        before_pf: set[str] = set()
+        if snapshot_path.is_file():
+            try:
+                snap = json.loads(snapshot_path.read_text(encoding="utf-8"))
+                before_lnks = set(snap.get("before_lnks") or [])
+                before_pf = set(snap.get("before_pf") or [])
+            except Exception:
+                pass
+        discovered, new_lnk_count = _discover_install_apps_since(root, before_lnks, before_pf, fallback_all=True)
+        payload = {
+            "ok": True,
+            "installer_exit_code": 0,
+            "root": str(root),
+            "new_lnk_count": new_lnk_count,
+            "discovered_apps": discovered,
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return 0
+
+    if sub == "kill-redist":
+        mode, root, wine_root, cx_bottle, _ = _resolve_prefix_or_crossover(args)
+        if mode == "wine" and wine_root is None:
+            try:
+                wine_root = _resolve_wine_root_arg(_read_prefix_meta(root).get("wine_root"))
+            except SystemExit:
+                wine_root = None
+        res = _kill_stuck_redistributables(target_root=root, wine_root=wine_root, crossover_bottle=cx_bottle)
+        if args.json:
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+        else:
+            print(f"Killed stuck redistributables in '{root}': pids={res['killed_pids']} taskkill_rc={res['taskkill_rc']}")
+        return 0
 
     if sub == "tool":
         mode, root, wine_root, cx_bottle, cx_app = _resolve_prefix_or_crossover(args)
@@ -4404,6 +4753,23 @@ def build_parser() -> argparse.ArgumentParser:
     px_dpi.add_argument("--json", action="store_true", help="Emit JSON output")
     px_dpi.set_defaults(func=cmd_prefix)
 
+    px_ret = px_sub.add_parser("retina", help="Enable or disable winemac.drv RetinaMode HiDPI scaling")
+    px_ret.add_argument("--prefix", help="Standalone Wine prefix directory")
+    px_ret.add_argument("--wine", help="Standalone Wine root, .app bundle, or 'auto'")
+    px_ret.add_argument("--crossover", help="CrossOver bottle name or path")
+    px_ret.add_argument("--crossover-app", help="Path to CrossOver.app")
+    px_ret.add_argument("--mode", required=True, choices=("on", "off"), help="RetinaMode setting ('on' or 'off')")
+    px_ret.add_argument("--json", action="store_true", help="Emit JSON output")
+    px_ret.set_defaults(func=cmd_prefix)
+
+    px_vcreg = px_sub.add_parser("vc-reg", help="Write VC++ 2015-2022 registry detection keys to avoid repeat redistributable installs")
+    px_vcreg.add_argument("--prefix", help="Standalone Wine prefix directory")
+    px_vcreg.add_argument("--wine", help="Standalone Wine root, .app bundle, or 'auto'")
+    px_vcreg.add_argument("--crossover", help="CrossOver bottle name or path")
+    px_vcreg.add_argument("--crossover-app", help="Path to CrossOver.app")
+    px_vcreg.add_argument("--json", action="store_true", help="Emit JSON output")
+    px_vcreg.set_defaults(func=cmd_prefix)
+
     px_wt = px_sub.add_parser("winetricks", help="Provision winetricks and silently apply presets or verbs")
     px_wt.add_argument("--prefix", help="Standalone Wine prefix directory")
     px_wt.add_argument("--wine", help="Standalone Wine root, .app bundle, or 'auto'")
@@ -4460,6 +4826,21 @@ def build_parser() -> argparse.ArgumentParser:
     px_inst.add_argument("--runtime-dir", help="Override D3DMetal-x86 runtime directory")
     px_inst.add_argument("--json", action="store_true", help="Emit JSON output")
     px_inst.set_defaults(func=cmd_prefix)
+
+    px_scaninst = px_sub.add_parser("scan-install", help="Scan newly installed apps/shortcuts from saved install snapshot immediately")
+    px_scaninst.add_argument("--prefix", help="Standalone Wine prefix directory")
+    px_scaninst.add_argument("--crossover", help="CrossOver bottle name or path")
+    px_scaninst.add_argument("--crossover-app", help="Path to CrossOver.app")
+    px_scaninst.add_argument("--json", action="store_true", help="Emit JSON output")
+    px_scaninst.set_defaults(func=cmd_prefix)
+
+    px_killred = px_sub.add_parser("kill-redist", help="Terminate stuck vc_redist / dxsetup / msiexec processes for a prefix")
+    px_killred.add_argument("--prefix", help="Standalone Wine prefix directory")
+    px_killred.add_argument("--wine", help="Standalone Wine root, .app bundle, or 'auto'")
+    px_killred.add_argument("--crossover", help="CrossOver bottle name or path")
+    px_killred.add_argument("--crossover-app", help="Path to CrossOver.app")
+    px_killred.add_argument("--json", action="store_true", help="Emit JSON output")
+    px_killred.set_defaults(func=cmd_prefix)
 
     px_tool = px_sub.add_parser("tool", help="Launch winecfg/regedit/cmd or kill wineserver for a prefix or bottle")
     px_tool.add_argument("--prefix", help="Standalone Wine prefix directory")
