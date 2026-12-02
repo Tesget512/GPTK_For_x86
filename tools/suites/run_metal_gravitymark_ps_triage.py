@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
-import datetime
 import hashlib
 import json
 import os
@@ -22,7 +21,18 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
+
+from health_evidence import (
+    CaseEvidence,
+    Health,
+    health_payload,
+    parse_health,
+    sample_health,
+    self_test as health_evidence_self_test,
+    submission_class,
+    write_json_atomic,
+)
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -33,10 +43,8 @@ EVIDENCE_DIR = REPO_ROOT / "build" / "suites" / "gravitymark" / "r2-metal-triage
 LOG_DIR = EVIDENCE_DIR / "logs"
 PROBE_SOURCE = REPO_ROOT / "tools" / "probes" / "metal_gravitymark_ps_triage.m"
 PROBE_BINARY = EVIDENCE_DIR / "metal_gravitymark_ps_triage"
-HEALTH_LOG = EVIDENCE_DIR / "health.jsonl"
 SUMMARY_PATH = EVIDENCE_DIR / "summary.json"
 BUILD_LOG = EVIDENCE_DIR / "build.log"
-IOREG = pathlib.Path("/usr/sbin/ioreg")
 PS = pathlib.Path("/bin/ps")
 SYS_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 COMMANDLINE_TOOLS = pathlib.Path("/Library/Developer/CommandLineTools")
@@ -116,26 +124,6 @@ EXPECTED_RESULT_BY_PHASE = {
 }
 
 
-@dataclasses.dataclass
-class Health:
-    recovery_count: int
-    gpu_activity: int
-    total_power: int
-    in_use_vid_memory: int
-    orphaned_vid_memory: int
-    sampled_at: str
-
-    def as_dict(self) -> Dict[str, object]:
-        return {
-            "recovery_count": self.recovery_count,
-            "gpu_activity": self.gpu_activity,
-            "total_power": self.total_power,
-            "in_use_vid_memory": self.in_use_vid_memory,
-            "orphaned_vid_memory": self.orphaned_vid_memory,
-            "sampled_at": self.sampled_at,
-        }
-
-
 @dataclasses.dataclass(frozen=True)
 class CaseSpec:
     size: int
@@ -148,52 +136,23 @@ class CaseSpec:
         return f"{self.size:02d}x{self.size:02d}_{short}_{self.phase}"
 
 
-def parse_health(text: str) -> Health:
-    wanted = {
-        "recoveryCount",
-        "GPU Activity(%)",
-        "Total Power(W)",
-        "inUseVidMemoryBytes",
-        "orphanedReusableVidMemoryBytes",
-    }
-    values: Dict[str, List[int]] = {key: [] for key in wanted}
-    for key, value in re.findall(r'"([^"]+)"\s*=\s*([0-9]+)', text):
-        if key in values:
-            values[key].append(int(value))
-    missing = [key for key, found in values.items() if not found]
-    if missing:
-        raise RuntimeError("missing IOAccelerator values: " + ", ".join(sorted(missing)))
-    return Health(
-        recovery_count=max(values["recoveryCount"]),
-        gpu_activity=max(values["GPU Activity(%)"]),
-        total_power=max(values["Total Power(W)"]),
-        in_use_vid_memory=max(values["inUseVidMemoryBytes"]),
-        orphaned_vid_memory=max(values["orphanedReusableVidMemoryBytes"]),
-        sampled_at=datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
-    )
-
-
-def sample_health(timeout_s: float = 3.0) -> Health:
-    proc = subprocess.run(
-        [str(IOREG), "-r", "-c", "IOAccelerator", "-k", "IOPCIMatch"],
-        env={"PATH": SYS_PATH},
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-        check=True,
-    )
-    return parse_health(proc.stdout)
-
-
 def health_problems(
     health: Health,
     max_gpu_activity: int,
     max_baseline_orphaned_vid_memory: int = MAX_BASELINE_ORPHANED_VRAM,
+    case_pid: Optional[int] = None,
+    allow_external_activity: bool = False,
 ) -> List[str]:
     problems: List[str] = []
     if health.recovery_count != 0:
         problems.append(f"recoveryCount={health.recovery_count}")
-    if health.gpu_activity > max_gpu_activity:
+    if (
+        health.gpu_activity > max_gpu_activity
+        and not (
+            allow_external_activity
+            and submission_class(health, case_pid) == "external"
+        )
+    ):
         problems.append(
             f"GPU Activity={health.gpu_activity}% > {max_gpu_activity}%"
         )
@@ -226,6 +185,7 @@ def require_clean_preconditions(
     sample_count: int,
     sample_interval_s: float,
     max_gpu_activity: int,
+    on_sample: Optional[Callable[[Health], None]] = None,
 ) -> List[Health]:
     history: List[Health] = []
     for index in range(sample_count):
@@ -238,6 +198,8 @@ def require_clean_preconditions(
                 + "\n".join(residual)
             )
         health = sample_health()
+        if on_sample is not None:
+            on_sample(health)
         problems = health_problems(health, max_gpu_activity)
         if problems:
             raise RuntimeError("GPU preflight failed: " + ", ".join(problems))
@@ -428,23 +390,6 @@ def validate_probe_result(phase: str, returncode: int, result: str) -> None:
         )
 
 
-def append_health_samples(
-    case: CaseSpec, samples: Sequence[Health]
-) -> None:
-    with HEALTH_LOG.open("a", encoding="utf-8") as stream:
-        for sample in samples:
-            payload = {
-                "case": case.case_id,
-                "recovery_count": sample.recovery_count,
-                "gpu_activity": sample.gpu_activity,
-                "total_power": sample.total_power,
-                "in_use_vid_memory": sample.in_use_vid_memory,
-                "orphaned_vid_memory": sample.orphaned_vid_memory,
-                "sampled_at": sample.sampled_at,
-            }
-            stream.write(json.dumps(payload, sort_keys=True) + "\n")
-
-
 def run_case(
     probe: pathlib.Path,
     case: CaseSpec,
@@ -453,6 +398,7 @@ def run_case(
     max_gpu_activity: int,
     hot_gpu_activity: int,
     hot_sample_count: int,
+    evidence: CaseEvidence,
 ) -> Dict[str, object]:
     residual = residual_wine_processes()
     if residual:
@@ -474,12 +420,15 @@ def run_case(
         str(case.size),
         case.phase,
     ]
+    evidence.command = command
+    evidence.record("baseline", before)
     started = time.monotonic()
     events: "queue.Queue[Tuple[str, object]]" = queue.Queue()
     samples: List[Health] = []
     abort_reason: Optional[str] = None
     timed_out = False
     hot_samples = 0
+    external_hot_samples = 0
 
     with log_path.open("w", encoding="utf-8") as log:
         log.write("CMD: " + " ".join(command) + "\n")
@@ -494,6 +443,7 @@ def run_case(
             text=True,
             start_new_session=True,
         )
+        evidence.case_pid = process.pid
 
     monitor = HealthMonitor(1.0, 3.0, events)
     monitor.start()
@@ -519,6 +469,7 @@ def run_case(
                 health = payload
                 assert isinstance(health, Health)
                 samples.append(health)
+                evidence.record("sample", health)
                 if health.recovery_count != 0:
                     abort_reason = (
                         f"recoveryCount changed to {health.recovery_count}"
@@ -526,14 +477,19 @@ def run_case(
                     terminate_process(process)
                     break
                 if health.gpu_activity >= hot_gpu_activity:
-                    hot_samples += 1
-                    if hot_samples >= hot_sample_count:
-                        abort_reason = (
-                            f"GPU Activity stayed at or above {hot_gpu_activity}% "
-                            f"for {hot_samples} samples"
-                        )
-                        terminate_process(process)
-                        break
+                    if submission_class(health, process.pid) == "external":
+                        external_hot_samples += 1
+                        evidence.record("external_hot", health)
+                        hot_samples = 0
+                    else:
+                        hot_samples += 1
+                        if hot_samples >= hot_sample_count:
+                            abort_reason = (
+                                f"case-attributed GPU Activity stayed at or above "
+                                f"{hot_gpu_activity}% for {hot_samples} samples"
+                            )
+                            terminate_process(process)
+                            break
                 else:
                     hot_samples = 0
             if abort_reason is not None:
@@ -558,30 +514,35 @@ def run_case(
             abort_reason = f"health sampling failed: {payload}"
         elif isinstance(payload, Health):
             samples.append(payload)
+            evidence.record("sample", payload)
             if payload.recovery_count != 0 and abort_reason is None:
                 abort_reason = (
                     f"recoveryCount changed to {payload.recovery_count}"
                 )
             if payload.gpu_activity >= hot_gpu_activity:
-                hot_samples += 1
-                if hot_samples >= hot_sample_count and abort_reason is None:
-                    abort_reason = (
-                        f"GPU Activity stayed at or above {hot_gpu_activity}% "
-                        f"for {hot_samples} samples"
-                    )
+                if submission_class(payload, process.pid) == "external":
+                    external_hot_samples += 1
+                    evidence.record("external_hot", payload)
+                    hot_samples = 0
+                else:
+                    hot_samples += 1
+                    if hot_samples >= hot_sample_count and abort_reason is None:
+                        abort_reason = (
+                            f"case-attributed GPU Activity stayed at or above "
+                            f"{hot_gpu_activity}% for {hot_samples} samples"
+                        )
             else:
                 hot_samples = 0
 
     elapsed_s = round(time.monotonic() - started, 3)
     output = log_path.read_text(errors="replace")
     result = parse_probe_result(output)
-    append_health_samples(case, samples)
 
     try:
         after = sample_health()
     except Exception as exc:
         raise RuntimeError(f"{case.case_id}: post-run health sample failed: {exc}")
-    append_health_samples(case, (after,))
+    evidence.record("after", after)
     if after.recovery_count != 0:
         raise RuntimeError(
             f"{case.case_id}: recoveryCount={after.recovery_count} after completion"
@@ -589,12 +550,19 @@ def run_case(
     settle_deadline = time.monotonic() + settle_s
     settled = after
     while True:
-        settled_problems = health_problems(settled, max_gpu_activity)
+        settled_problems = health_problems(
+            settled,
+            max_gpu_activity,
+            case_pid=process.pid,
+            allow_external_activity=True,
+        )
         if settled.orphaned_vid_memory > before.orphaned_vid_memory + MAX_ORPHANED_VRAM_GROWTH:
             settled_problems.append(
                 "orphanedReusableVidMemoryBytes="
                 f"{settled.orphaned_vid_memory}, above baseline "
-                f"{before.orphaned_vid_memory} + {MAX_ORPHANED_VRAM_GROWTH}"
+                f"{before.orphaned_vid_memory} + {MAX_ORPHANED_VRAM_GROWTH}; "
+                f"last_submission_class={submission_class(settled, process.pid)}, "
+                f"processes={list(settled.last_submission_processes)}"
             )
         if not settled_problems:
             break
@@ -605,7 +573,7 @@ def run_case(
             )
         time.sleep(1.0)
         settled = sample_health()
-        append_health_samples(case, (settled,))
+        evidence.record("settle", settled)
         if settled.recovery_count != 0:
             raise RuntimeError(
                 f"{case.case_id}: recoveryCount={settled.recovery_count} while settling"
@@ -635,20 +603,22 @@ def run_case(
         "before": before.as_dict(),
         "after": after.as_dict(),
         "sample_count": len(samples),
+        "external_hot_samples": external_hot_samples,
+        "evidence": evidence.finish(
+            "PASS",
+            rc=process.returncode,
+            elapsed_s=elapsed_s,
+            output=output,
+        ),
     }
 
 
 def write_json(path: pathlib.Path, payload: object) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(
-        json.dumps(payload, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
-    temporary.replace(path)
+    write_json_atomic(path, payload)
 
 
 def self_test() -> int:
+    health_evidence_self_test()
     fixture = "\n".join(
         [
             '"recoveryCount"=0',
@@ -686,6 +656,19 @@ def self_test() -> int:
     ) == [
         "orphanedReusableVidMemoryBytes="
         f"{MAX_BASELINE_ORPHANED_VRAM + 1}"
+    ]
+    external_hot = dataclasses.replace(
+        post_reboot,
+        gpu_activity=95,
+        last_submission_pids=(5648,),
+        last_submission_processes=("Microsoft Edge Helper",),
+    )
+    assert health_problems(external_hot, 10) == [
+        "GPU Activity=95% > 10%"
+    ]
+    assert health_problems(external_hot, 10, allow_external_activity=True) == []
+    assert health_problems(external_hot, 10, case_pid=5648) == [
+        "GPU Activity=95% > 10%"
     ]
 
     try:
@@ -814,7 +797,7 @@ def self_test() -> int:
     assert EVIDENCE_DIR == (
         REPO_ROOT / "build" / "suites" / "gravitymark" / "r2-metal-triage"
     )
-    print("passed: health gates, result policy, case ordering, and probe API guards")
+    print("passed: attributed health gates, crash-safe evidence, case ordering, and probe API guards")
     return 0
 
 
@@ -849,7 +832,6 @@ def main() -> int:
 
     EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
     LOG_DIR.mkdir(parents=True, exist_ok=True)
-    HEALTH_LOG.write_text("", encoding="utf-8")
     artifacts: List[Dict[str, object]] = []
     preflight: List[Health] = []
     results: List[Dict[str, object]] = []
@@ -857,6 +839,7 @@ def main() -> int:
     error: Optional[str] = None
     probe: Optional[pathlib.Path] = None
     current_case: Optional[CaseSpec] = None
+    current_evidence: Optional[CaseEvidence] = None
 
     try:
         artifacts = verify_targets()
@@ -870,11 +853,12 @@ def main() -> int:
             args.preflight_samples,
             args.preflight_interval,
             args.max_gpu_activity,
+            on_sample=preflight.append,
         )
         write_json(
             EVIDENCE_DIR / "preflight.json",
             {
-                "samples": [sample.as_dict() for sample in preflight],
+                "samples": [health_payload(sample) for sample in preflight],
                 "residual_wine": [],
             },
         )
@@ -882,6 +866,12 @@ def main() -> int:
         plan = build_case_plan()
         for index, case in enumerate(plan, start=1):
             current_case = case
+            current_evidence = CaseEvidence(
+                case.case_id,
+                (),
+                LOG_DIR / f"{case.case_id}.health.jsonl",
+                LOG_DIR / f"{case.case_id}.case.json",
+            )
             print(
                 f"[{index}/{len(plan)}] size={case.size} "
                 f"shader={case.shader.name} phase={case.phase}",
@@ -895,9 +885,11 @@ def main() -> int:
                 max_gpu_activity=args.max_gpu_activity,
                 hot_gpu_activity=args.hot_gpu_activity,
                 hot_sample_count=args.hot_samples,
+                evidence=current_evidence,
             )
             results.append(result)
             current_case = None
+            current_evidence = None
             print(
                 f"[{result['status']}] {case.case_id}: "
                 f"rc={result['rc']} result={result['result']} "
@@ -908,18 +900,30 @@ def main() -> int:
     except Exception as exc:
         error = str(exc)
         if current_case is not None:
-            results.append(
-                {
-                    "case": current_case.case_id,
-                    "shader": current_case.shader.name,
-                    "size": current_case.size,
-                    "phase": current_case.phase,
-                    "status": "ABORT",
-                    "error": error,
-                }
-            )
+            abort_result: Dict[str, object] = {
+                "case": current_case.case_id,
+                "shader": current_case.shader.name,
+                "size": current_case.size,
+                "phase": current_case.phase,
+                "status": "ABORT",
+                "error": error,
+            }
+            if current_evidence is not None:
+                current_evidence.finish(
+                    "ABORT",
+                    error=error,
+                )
+                abort_result["evidence"] = current_evidence.snapshot()
+            results.append(abort_result)
         print(f"ABORT: {error}", file=sys.stderr)
     finally:
+        write_json(
+            EVIDENCE_DIR / "preflight.json",
+            {
+                "samples": [health_payload(sample) for sample in preflight],
+                "residual_wine": [],
+            },
+        )
         write_json(
             SUMMARY_PATH,
             {
@@ -953,7 +957,7 @@ def main() -> int:
                     for shader in SHADERS
                 ],
                 "artifacts": artifacts,
-                "preflight": [sample.as_dict() for sample in preflight],
+                "preflight": [health_payload(sample) for sample in preflight],
                 "results": results,
             },
         )

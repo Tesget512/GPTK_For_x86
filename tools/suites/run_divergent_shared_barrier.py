@@ -5,17 +5,24 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
-import datetime
 import json
 import math
 import os
 import pathlib
-import re
 import signal
 import subprocess
 import sys
 import time
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
+
+from health_evidence import (
+    CaseEvidence,
+    Health,
+    parse_health,
+    sample_health,
+    self_test as health_evidence_self_test,
+    submission_class,
+)
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -26,68 +33,9 @@ PROBE_SOURCE = REPO_ROOT / "tools" / "probes" / "d3d12_divergent_shared_barrier.
 PROBE_EXE = RUNNER_TESTS / "d3d12_divergent_shared_barrier.exe"
 TOOLCHAIN = REPO_ROOT / "toolchains" / "llvm-mingw-20260908-ucrt-macos-universal" / "bin"
 CXX = TOOLCHAIN / "x86_64-w64-mingw32-g++"
-IOREG = pathlib.Path("/usr/sbin/ioreg")
 SYS_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 MAX_BASELINE_ORPHANED_VRAM = 3 << 30
 MAX_ORPHANED_VRAM_GROWTH = 64 << 20
-
-
-@dataclasses.dataclass
-class Health:
-    recovery_count: int
-    gpu_activity: int
-    total_power: int
-    in_use_vid_memory: int
-    orphaned_vid_memory: int
-    sampled_at: str
-
-    def as_dict(self) -> Dict[str, int]:
-        return {
-            "recovery_count": self.recovery_count,
-            "gpu_activity": self.gpu_activity,
-            "total_power": self.total_power,
-            "in_use_vid_memory": self.in_use_vid_memory,
-            "orphaned_vid_memory": self.orphaned_vid_memory,
-        }
-
-
-def parse_health(text: str) -> Health:
-    wanted = {
-        "recoveryCount",
-        "GPU Activity(%)",
-        "Total Power(W)",
-        "inUseVidMemoryBytes",
-        "orphanedReusableVidMemoryBytes",
-    }
-    values: Dict[str, List[int]] = {key: [] for key in wanted}
-    for key, value in re.findall(r'"([^"]+)"=([0-9]+)', text):
-        if key in values:
-            values[key].append(int(value))
-    missing = [key for key, found in values.items() if not found]
-    if missing:
-        raise RuntimeError("missing IOAccelerator values: " + ", ".join(missing))
-    return Health(
-        recovery_count=max(values["recoveryCount"]),
-        gpu_activity=max(values["GPU Activity(%)"]),
-        total_power=max(values["Total Power(W)"]),
-        in_use_vid_memory=max(values["inUseVidMemoryBytes"]),
-        orphaned_vid_memory=max(values["orphanedReusableVidMemoryBytes"]),
-        sampled_at=datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
-    )
-
-
-def sample_health(timeout_s: float = 3.0) -> Health:
-    env = os.environ.copy()
-    env["PATH"] = SYS_PATH
-    proc = subprocess.run(
-        [str(IOREG), "-r", "-c", "IOAccelerator", "-k", "IOPCIMatch"],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=timeout_s,
-        check=True,
-    )
-    return parse_health(proc.stdout)
 
 
 def residual_wine_processes() -> List[str]:
@@ -187,13 +135,19 @@ def compile_probe() -> None:
     subprocess.run(command, env=env, check=True, timeout=120)
 
 
-def wait_healthy(timeout_s: float, max_gpu_activity: int) -> Health:
+def wait_healthy(
+    timeout_s: float,
+    max_gpu_activity: int,
+    on_sample: Optional[Callable[[Health], None]] = None,
+) -> Health:
     deadline = time.monotonic() + timeout_s
     history: List[Health] = []
     while time.monotonic() < deadline:
         remaining = max(0.25, min(3.0, deadline - time.monotonic()))
         health = sample_health(remaining)
         history.append(health)
+        if on_sample is not None:
+            on_sample(health)
         if (
             health.recovery_count == 0
             and health.gpu_activity <= max_gpu_activity
@@ -240,7 +194,9 @@ def validate_post_health(baseline: Health, after: Health, context: str) -> None:
     if after.orphaned_vid_memory > baseline.orphaned_vid_memory + MAX_ORPHANED_VRAM_GROWTH:
         raise RuntimeError(
             f"{context}: orphaned VRAM grew beyond tolerance: "
-            f"{after.orphaned_vid_memory} > {baseline.orphaned_vid_memory} + {MAX_ORPHANED_VRAM_GROWTH}"
+            f"{after.orphaned_vid_memory} > {baseline.orphaned_vid_memory} + {MAX_ORPHANED_VRAM_GROWTH}; "
+            f"last_submission_class={submission_class(after)}, "
+            f"processes={list(after.last_submission_processes)}"
         )
 
 
@@ -251,10 +207,8 @@ def run_case(
     wait_ms: int,
     max_gpu_activity: int,
     settle_s: float,
+    evidence: CaseEvidence,
 ) -> Dict[str, object]:
-    baseline = wait_healthy(10.0, max_gpu_activity)
-    if residual_wine_processes():
-        raise RuntimeError("refusing to run with residual Wine processes")
     log_path = SUITE_DIR / f"{variant}.log"
     command = [
         str(RUNNER / "wine" / "bin" / "wineloader"),
@@ -263,111 +217,145 @@ def run_case(
         variant,
         str(wait_ms),
     ]
-    started = time.monotonic()
-    process = subprocess.Popen(
-        command,
-        cwd=str(RUNNER_TESTS),
-        env=runner_env(),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        errors="replace",
-        start_new_session=True,
-    )
+    evidence.command = command
+    started = 0.0
+    process: Optional[subprocess.Popen[str]] = None
+    output = ""
     timed_out = False
     recovery_jump = False
     hot_abort = False
     hot_samples = 0
-    samples: List[Health] = []
-    while process.poll() is None:
-        if time.monotonic() - started > case_timeout_s:
-            timed_out = True
-            terminate(process)
-            break
-        try:
+    external_hot_samples = 0
+    elapsed = 0.0
+    error: Optional[str] = None
+    status = "ABORT"
+    try:
+        baseline = wait_healthy(
+            10.0,
+            max_gpu_activity,
+            on_sample=lambda health: evidence.record("preflight", health),
+        )
+        evidence.record("baseline", baseline)
+        if residual_wine_processes():
+            raise RuntimeError("refusing to run with residual Wine processes")
+        started = time.monotonic()
+        process = subprocess.Popen(
+            command,
+            cwd=str(RUNNER_TESTS),
+            env=runner_env(),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            start_new_session=True,
+        )
+        evidence.case_pid = process.pid
+        while process.poll() is None:
+            if time.monotonic() - started > case_timeout_s:
+                timed_out = True
+                terminate(process)
+                break
             remaining = max(0.25, min(3.0, case_timeout_s - (time.monotonic() - started)))
             health = sample_health(remaining)
-            samples.append(health)
+            evidence.record("sample", health)
             if health.recovery_count != baseline.recovery_count:
                 recovery_jump = True
                 terminate(process)
                 break
-            hot_samples = hot_samples + 1 if health.gpu_activity >= 90 else 0
-            if hot_samples >= 3:
-                hot_abort = True
-                terminate(process)
-                break
-        except Exception:
+            if health.gpu_activity >= 90:
+                if submission_class(health, process.pid) == "external":
+                    external_hot_samples += 1
+                    evidence.record("external_hot", health)
+                    hot_samples = 0
+                else:
+                    hot_samples += 1
+                    if hot_samples >= 3:
+                        hot_abort = True
+                        terminate(process)
+                        break
+            else:
+                hot_samples = 0
+            time.sleep(0.5)
+        try:
+            output, _ = process.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
             terminate(process)
-            raise
-        time.sleep(0.5)
-    try:
-        output, _ = process.communicate(timeout=10)
-    except subprocess.TimeoutExpired:
-        terminate(process)
-        output, _ = process.communicate(timeout=5)
-    stop_runner_wineserver()
-    cleanup_error: Optional[str] = None
-    try:
+            output, _ = process.communicate(timeout=5)
+        stop_runner_wineserver()
         ensure_no_residual_wine(f"after {variant}")
-    except RuntimeError as exc:
-        cleanup_error = str(exc)
-    elapsed = round(time.monotonic() - started, 3)
-    try:
+        elapsed = round(time.monotonic() - started, 3)
+
         health_after = sample_health()
+        evidence.record("after", health_after)
+        if health_after.recovery_count != baseline.recovery_count:
+            raise RuntimeError(f"{variant}: recoveryCount did not return to baseline")
+
+        settle_deadline = time.monotonic() + settle_s
+        while time.monotonic() < settle_deadline:
+            after_class = submission_class(health_after, process.pid)
+            activity_ok = (
+                health_after.gpu_activity <= max_gpu_activity
+                or after_class == "external"
+            )
+            if (
+                health_after.recovery_count == baseline.recovery_count
+                and activity_ok
+                and health_after.orphaned_vid_memory
+                <= baseline.orphaned_vid_memory + MAX_ORPHANED_VRAM_GROWTH
+            ):
+                break
+            time.sleep(1.0)
+            health_after = sample_health()
+            evidence.record("settle", health_after)
+        else:
+            raise RuntimeError(
+                f"GPU did not return to the attributed idle gate after {variant}: "
+                f"{health_after.as_dict()}; "
+                f"last_submission_class={submission_class(health_after, process.pid)}"
+            )
+        validate_post_health(baseline, health_after, variant)
+        if recovery_jump:
+            raise RuntimeError(
+                f"recoveryCount changed during {variant}; all GPU tests stopped"
+            )
+        if hot_abort:
+            raise RuntimeError(
+                f"case-attributed GPU Activity stayed at or above 90% during "
+                f"{variant}; all GPU tests stopped"
+            )
+        status = "PASS"
+        result = {
+            "frontend": frontend,
+            "variant": variant,
+            "rc": 124 if timed_out else process.returncode,
+            "timed_out": timed_out,
+            "elapsed_s": elapsed,
+            "output": output,
+            "log": str(log_path),
+            "external_hot_samples": external_hot_samples,
+            "evidence": evidence.snapshot(),
+        }
+        return result
     except Exception as exc:
-        log_path.write_text(
-            f"CMD: {' '.join(command)}\nRC: {process.returncode}\nTIMEOUT: {timed_out}\n"
-            f"RECOVERY_JUMP: {recovery_jump}\nHOT_ABORT: {hot_abort}\n"
-            f"CLEANUP_ERROR: {cleanup_error or 'none'}\n"
-            f"POST_HEALTH_ERROR: {exc}\nELAPSED_S: {elapsed}\n\n{output}",
-            encoding="utf-8",
-        )
+        error = str(exc)
+        if process is not None:
+            terminate(process)
         raise
-    log_path.write_text(
-        f"CMD: {' '.join(command)}\nRC: {process.returncode}\nTIMEOUT: {timed_out}\n"
-        f"RECOVERY_JUMP: {recovery_jump}\nHOT_ABORT: {hot_abort}\n"
-        f"CLEANUP_ERROR: {cleanup_error or 'none'}\n"
-        f"AFTER: {json.dumps(health_after.as_dict(), sort_keys=True)}\n"
-        f"ELAPSED_S: {elapsed}\n\n{output}",
-        encoding="utf-8",
-    )
-    if health_after.recovery_count != baseline.recovery_count:
-        raise RuntimeError(f"{variant}: recoveryCount did not return to baseline")
-    if cleanup_error:
-        raise RuntimeError(cleanup_error)
-    settle_deadline = time.monotonic() + settle_s
-    while time.monotonic() < settle_deadline:
-        health_after = sample_health()
-        if (
-            health_after.recovery_count == baseline.recovery_count
-            and health_after.gpu_activity <= max_gpu_activity
-            and health_after.orphaned_vid_memory <= baseline.orphaned_vid_memory + MAX_ORPHANED_VRAM_GROWTH
-        ):
-            break
-        time.sleep(1.0)
-    else:
-        raise RuntimeError(f"GPU did not return to idle after {variant}: {health_after.as_dict()}")
-    validate_post_health(baseline, health_after, variant)
-    if recovery_jump:
-        raise RuntimeError(f"recoveryCount changed during {variant}; all GPU tests stopped")
-    if hot_abort:
-        raise RuntimeError(f"GPU Activity stayed at or above 90% during {variant}; all GPU tests stopped")
-    return {
-        "frontend": frontend,
-        "variant": variant,
-        "rc": 124 if timed_out else process.returncode,
-        "timed_out": timed_out,
-        "elapsed_s": elapsed,
-        "output": output,
-        "log": str(log_path),
-        "baseline": baseline.as_dict(),
-        "after": health_after.as_dict(),
-        "samples": [sample.as_dict() for sample in samples],
-    }
+    finally:
+        if not elapsed and started:
+            elapsed = round(time.monotonic() - started, 3)
+        evidence.finish(
+            status,
+            rc=124 if timed_out else (process.returncode if process else None),
+            elapsed_s=elapsed,
+            error=error,
+            output=output,
+            text_log_path=log_path,
+        )
 
 
 def self_test() -> int:
+    health_evidence_self_test()
     fixture = "\n".join(
         [
             '"recoveryCount"=0',
@@ -451,7 +439,7 @@ def self_test() -> int:
         "AdapterLuid",
     ):
         assert token in probe_source, f"exact-adapter guard is missing: {token}"
-    print("passed: parser combines duplicate accelerator records and rejects missing fields")
+    print("passed: parser, submission attribution, and crash-safe evidence")
     return 0
 
 
@@ -484,8 +472,15 @@ def main() -> int:
     stop_runner_wineserver()
     variants = ("uniform", "divergent") if args.variants == "both" else (args.variants,)
     results: List[Dict[str, object]] = []
+    current_evidence: Optional[CaseEvidence] = None
     try:
         for variant in variants:
+            current_evidence = CaseEvidence(
+                variant,
+                (),
+                SUITE_DIR / f"{variant}.health.jsonl",
+                SUITE_DIR / f"{variant}.case.json",
+            )
             result = run_case(
                 args.frontend,
                 variant,
@@ -493,14 +488,21 @@ def main() -> int:
                 args.wait_ms,
                 args.max_gpu_activity,
                 args.settle_seconds,
+                current_evidence,
             )
+            result["evidence"] = current_evidence.snapshot()
             results.append(result)
+            current_evidence = None
             status = "TIMEOUT" if result["timed_out"] else ("PASS" if result["rc"] == 0 else "FAIL")
             print(f"[{status}] {variant}: rc={result['rc']} elapsed={result['elapsed_s']}s")
             if result["timed_out"]:
                 break
     except Exception as exc:
-        results.append({"aborted": str(exc)})
+        aborted: Dict[str, object] = {"aborted": str(exc)}
+        if current_evidence is not None:
+            current_evidence.finish("ABORT", error=str(exc))
+            aborted["evidence"] = current_evidence.snapshot()
+        results.append(aborted)
         print(f"ABORT: {exc}", file=sys.stderr)
         return 78
     finally:
