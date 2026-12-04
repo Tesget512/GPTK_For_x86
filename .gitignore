@@ -4,6 +4,7 @@
 build/
 engine/
 refs/
+/.references/
 toolchains/
 apps/GPTK-x86-Patcher/.build/
 tools/gptk-x86/bin/
