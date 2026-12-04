@@ -1,13 +1,18 @@
 #include <windows.h>
-#include <winternl.h>
+#include <string.h>
 
 #define PORT86_CEF_GPU_SWITCH L" --in-process-gpu"
+#define PORT86_HOOK_LOG L"C:\\Port86\\steam-winmm-hook.log"
 
 FARPROC port86_ordinal_2_target;
 FARPROC port86_ordinal_3_target;
 FARPROC port86_ordinal_4_target;
 static wchar_t *port86_command_line_w;
 static char *port86_command_line_a;
+static ULONG_PTR port86_hook_target_w;
+static ULONG_PTR port86_hook_target_a;
+static ULONG_PTR port86_hook_detour_w;
+static ULONG_PTR port86_hook_detour_a;
 
 static void resolve_ordinal_targets(void) {
   HMODULE original = GetModuleHandleW(L"winmm_orig.dll");
@@ -149,92 +154,129 @@ static LPSTR WINAPI proxy_get_command_line_a(void) {
   return port86_command_line_a != NULL ? port86_command_line_a : (LPSTR)"";
 }
 
-static BOOL ascii_equal(const char *left, const char *right) {
-  while (*left != '\0' && *right != '\0') {
-    char a = *left++;
-    char b = *right++;
-    if (a >= 'A' && a <= 'Z') {
-      a = (char)(a - 'A' + 'a');
-    }
-    if (b >= 'A' && b <= 'Z') {
-      b = (char)(b - 'A' + 'a');
-    }
-    if (a != b) {
+static void append_log_text(HANDLE log, const wchar_t *text) {
+  if (log == INVALID_HANDLE_VALUE || text == NULL) {
+    return;
+  }
+  DWORD length = (DWORD)(wide_length(text) * sizeof(wchar_t));
+  DWORD written = 0;
+  WriteFile(log, text, length, &written, NULL);
+}
+
+static HANDLE open_hook_log(void) {
+  return CreateFileW(PORT86_HOOK_LOG, FILE_APPEND_DATA,
+                     FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
+                     FILE_ATTRIBUTE_NORMAL, NULL);
+}
+
+static void append_log_value(HANDLE log, const wchar_t *label,
+                             ULONG_PTR value) {
+  static const wchar_t digits[] = L"0123456789ABCDEF";
+  wchar_t buffer[2 * sizeof(ULONG_PTR) + 1];
+  for (size_t index = 0; index < sizeof(ULONG_PTR) * 2; ++index) {
+    size_t shift = (sizeof(ULONG_PTR) * 2 - index - 1) * 4;
+    buffer[index] = digits[(value >> shift) & 0xF];
+  }
+  buffer[sizeof(ULONG_PTR) * 2] = L'\0';
+  append_log_text(log, label);
+  append_log_text(log, L"0x");
+  append_log_text(log, buffer);
+  append_log_text(log, L"\r\n");
+}
+
+static BOOL install_inline_hook(HMODULE kernelbase, const char *name,
+                                const void *detour, BOOL wide,
+                                const wchar_t **failure) {
+  *failure = L"target-missing";
+  FARPROC target = GetProcAddress(kernelbase, name);
+  if (target == NULL || detour == NULL) {
+    return FALSE;
+  }
+  if (wide) {
+    port86_hook_target_w = (ULONG_PTR)target;
+    port86_hook_detour_w = (ULONG_PTR)detour;
+  } else {
+    port86_hook_target_a = (ULONG_PTR)target;
+    port86_hook_detour_a = (ULONG_PTR)detour;
+  }
+
+#if defined(_WIN64)
+  const BYTE expected_prefix[] = {0x48, 0x8B, 0x05};
+  const SIZE_T patch_size = 14;
+  const SIZE_T inspect_size = 14;
+  BYTE patch[14] = {0xFF, 0x25, 0x00, 0x00, 0x00, 0x00};
+  memcpy(patch + 6, &detour, sizeof(detour));
+#else
+  const BYTE expected_prefix[] = {0x66, 0x90, 0x55, 0x89, 0xE5, 0xA1};
+  const SIZE_T patch_size = 5;
+  const SIZE_T inspect_size = 12;
+  INT64 relative = (INT64)(ULONG_PTR)detour -
+                   (INT64)((ULONG_PTR)target + patch_size);
+  if (relative < -2147483648LL || relative > 2147483647LL) {
+    *failure = L"relative-range";
+    return FALSE;
+  }
+  INT32 relative32 = (INT32)relative;
+  BYTE patch[5] = {0xE9, 0x00, 0x00, 0x00, 0x00};
+  memcpy(patch + 1, &relative32, sizeof(relative32));
+#endif
+
+  BYTE current[14] = {0};
+  memcpy(current, target, inspect_size);
+  if (memcmp(current, expected_prefix, sizeof(expected_prefix)) != 0) {
+    *failure = L"prefix-mismatch";
+    return FALSE;
+  }
+#if defined(_WIN64)
+  if (current[7] != 0xC3) {
+    *failure = L"return-mismatch";
+    return FALSE;
+  }
+  for (SIZE_T index = 8; index < patch_size; ++index) {
+    if (current[index] != 0xCC) {
+      *failure = L"padding-mismatch";
       return FALSE;
     }
   }
-  return *left == '\0' && *right == '\0';
+#else
+  if (current[10] != 0x5D || current[11] != 0xC3) {
+    *failure = L"return-mismatch";
+    return FALSE;
+  }
+#endif
+
+  DWORD old_protect = 0;
+  if (!VirtualProtect(target, patch_size, PAGE_EXECUTE_READWRITE,
+                      &old_protect)) {
+    *failure = L"protect-mismatch";
+    return FALSE;
+  }
+  memcpy(target, patch, patch_size);
+  FlushInstructionCache(GetCurrentProcess(), target, patch_size);
+  DWORD ignored = 0;
+  VirtualProtect(target, patch_size, old_protect, &ignored);
+  *failure = L"none";
+  return TRUE;
 }
 
-static void patch_module_command_line_imports(HMODULE module) {
-  if (module == NULL) {
-    return;
+static BOOL install_kernelbase_hooks(BOOL *hook_w, BOOL *hook_a,
+                                     const wchar_t **failure_w,
+                                     const wchar_t **failure_a) {
+  HMODULE kernelbase = GetModuleHandleW(L"kernelbase.dll");
+  if (kernelbase == NULL) {
+    *hook_w = FALSE;
+    *hook_a = FALSE;
+    *failure_w = L"kernelbase-missing";
+    *failure_a = L"kernelbase-missing";
+    return FALSE;
   }
-  BYTE *base = (BYTE *)module;
-  IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)base;
-  if (dos->e_magic != IMAGE_DOS_SIGNATURE) {
-    return;
-  }
-  IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
-  if (nt->Signature != IMAGE_NT_SIGNATURE) {
-    return;
-  }
-  IMAGE_DATA_DIRECTORY directory =
-      nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-  if (directory.VirtualAddress == 0 || directory.Size == 0) {
-    return;
-  }
-
-  IMAGE_IMPORT_DESCRIPTOR *descriptor =
-      (IMAGE_IMPORT_DESCRIPTOR *)(base + directory.VirtualAddress);
-  for (; descriptor->Name != 0; ++descriptor) {
-    IMAGE_THUNK_DATA *name_thunk =
-        (IMAGE_THUNK_DATA *)(base + (descriptor->OriginalFirstThunk != 0
-                                         ? descriptor->OriginalFirstThunk
-                                         : descriptor->FirstThunk));
-    IMAGE_THUNK_DATA *address_thunk =
-        (IMAGE_THUNK_DATA *)(base + descriptor->FirstThunk);
-    for (; name_thunk->u1.AddressOfData != 0;
-         ++name_thunk, ++address_thunk) {
-      if (IMAGE_SNAP_BY_ORDINAL(name_thunk->u1.Ordinal)) {
-        continue;
-      }
-      IMAGE_IMPORT_BY_NAME *import_name =
-          (IMAGE_IMPORT_BY_NAME *)(base + name_thunk->u1.AddressOfData);
-      void *replacement = NULL;
-      if (ascii_equal((const char *)import_name->Name, "GetCommandLineW")) {
-        replacement = (void *)proxy_get_command_line_w;
-      } else if (ascii_equal((const char *)import_name->Name,
-                             "GetCommandLineA")) {
-        replacement = (void *)proxy_get_command_line_a;
-      }
-      if (replacement == NULL) {
-        continue;
-      }
-      DWORD old_protect = 0;
-      if (VirtualProtect(&address_thunk->u1.Function,
-                         sizeof(address_thunk->u1.Function),
-                         PAGE_EXECUTE_READWRITE, &old_protect)) {
-        address_thunk->u1.Function = (ULONG_PTR)replacement;
-        VirtualProtect(&address_thunk->u1.Function,
-                       sizeof(address_thunk->u1.Function), old_protect,
-                       &old_protect);
-      }
-    }
-  }
-}
-
-static void patch_loaded_modules(void) {
-  PEB *peb = (PEB *)NtCurrentTeb()->ProcessEnvironmentBlock;
-  if (peb == NULL || peb->Ldr == NULL) {
-    return;
-  }
-  LIST_ENTRY *head = &peb->Ldr->InMemoryOrderModuleList;
-  for (LIST_ENTRY *entry = head->Flink; entry != head; entry = entry->Flink) {
-    LDR_DATA_TABLE_ENTRY *module =
-        CONTAINING_RECORD(entry, LDR_DATA_TABLE_ENTRY, InMemoryOrderLinks);
-    patch_module_command_line_imports((HMODULE)module->DllBase);
-  }
+  *hook_w = install_inline_hook(kernelbase, "GetCommandLineW",
+                                (const void *)proxy_get_command_line_w,
+                                TRUE, failure_w);
+  *hook_a = install_inline_hook(kernelbase, "GetCommandLineA",
+                                (const void *)proxy_get_command_line_a,
+                                FALSE, failure_a);
+  return *hook_w && *hook_a;
 }
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
@@ -245,7 +287,40 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
     if (is_steam_webhelper()) {
       build_expanded_command_lines();
       if (port86_command_line_w != NULL) {
-        patch_loaded_modules();
+        BOOL hook_w = FALSE;
+        BOOL hook_a = FALSE;
+        const wchar_t *failure_w = L"not-attempted";
+        const wchar_t *failure_a = L"not-attempted";
+        BOOL installed = install_kernelbase_hooks(
+            &hook_w, &hook_a, &failure_w, &failure_a);
+        HANDLE log = open_hook_log();
+#if defined(_WIN64)
+        append_log_text(log, L"arch=64\r\n");
+#else
+        append_log_text(log, L"arch=32\r\n");
+#endif
+        append_log_text(log, installed ? L"hooks=installed\r\n"
+                                      : L"hooks=failed\r\n");
+        append_log_text(log, hook_w ? L"hook_w=installed\r\n"
+                                    : L"hook_w=failed\r\n");
+        append_log_text(log, L"hook_w_failure=");
+        append_log_text(log, failure_w);
+        append_log_text(log, L"\r\n");
+        append_log_value(log, L"hook_w_target=", port86_hook_target_w);
+        append_log_value(log, L"hook_w_detour=", port86_hook_detour_w);
+        append_log_text(log, hook_a ? L"hook_a=installed\r\n"
+                                    : L"hook_a=failed\r\n");
+        append_log_text(log, L"hook_a_failure=");
+        append_log_text(log, failure_a);
+        append_log_text(log, L"\r\n");
+        append_log_value(log, L"hook_a_target=", port86_hook_target_a);
+        append_log_value(log, L"hook_a_detour=", port86_hook_detour_a);
+        append_log_text(log, L"command_line=");
+        append_log_text(log, port86_command_line_w);
+        append_log_text(log, L"\r\n");
+        if (log != INVALID_HANDLE_VALUE) {
+          CloseHandle(log);
+        }
       }
     }
   }
