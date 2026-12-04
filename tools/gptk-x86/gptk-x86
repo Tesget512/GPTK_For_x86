@@ -2683,28 +2683,38 @@ def cmd_steam(args: argparse.Namespace) -> int:
         if args.dry_run:
             payload = {"ok": True, "dry_run": True, **plan.as_dict()}
         else:
-            run_parser = build_parser()
-            run_args = run_parser.parse_args(
-                [
-                    "run",
-                    "--wine", str(wine_root),
-                    "--prefix", str(prefix),
-                    "--backend", "d3dmetal",
-                    "--cwd", plan.cwd,
-                    "--timeout", str(args.timeout),
-                    "--no-gui",
-                    "--env", f"PORT86_CEF_MODE={CefMode(args.mode).value}",
-                    "--",
-                    *plan.argv[1:],
-                ]
-            )
-            run_args._spatial_on = False
-            run_args._spatial_factor = None
-            rc = cmd_run(run_args)
-            eprint("PORT86_PROGRESS:100/100:Steam 进程已退出")
+            run_argv = [
+                "run",
+                "--wine", str(wine_root),
+                "--prefix", str(prefix),
+                "--backend", "d3dmetal",
+                "--cwd", plan.cwd,
+                "--timeout", str(args.timeout),
+                "--no-gui",
+                "--env", f"PORT86_CEF_MODE={CefMode(args.mode).value}",
+                "--",
+                *plan.argv[1:],
+            ]
+            log_path = prefix / "drive_c/Port86/steam-launch.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            with log_path.open("ab") as log_stream:
+                child = subprocess.Popen(
+                    [sys.executable, str(Path(__file__).resolve()), *run_argv],
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_stream,
+                    stderr=subprocess.STDOUT,
+                    env=os.environ.copy(),
+                    start_new_session=True,
+                )
+            time.sleep(0.75)
+            early_rc = child.poll()
+            if early_rc not in (None, 0):
+                raise SteamError(f"Steam launcher exited early rc={early_rc}; see {log_path}")
+            eprint("PORT86_PROGRESS:100/100:Steam 已转入后台运行")
             payload = {
-                "ok": rc == 0,
-                "returncode": rc,
+                "ok": True,
+                "launcher_pid": child.pid,
+                "log_path": str(log_path),
                 "argv": list(plan.argv),
             }
     elif sub == "scan-games":

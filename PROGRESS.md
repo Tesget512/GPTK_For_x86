@@ -12,6 +12,16 @@
 
 ## Log Entries
 
+### 2026-12-04 Port86 Stage 2/3：可信开箱、Steam 生命周期与 CUA 发布验收
+- **统一任务与状态**：新增 `OperationCenter` 的容器初始化、克隆、Steam 安装/启动/同步、运行库与转译层任务事件，界面持续展示阶段、百分比、详情、取消与失败恢复；`ResourceState` 和 `OnboardingState` 消除首屏“0 项/无引擎”闪烁，干净数据根可完成导入 Wine → 一键标准容器 → 空游戏库。
+- **对象模型与减负**：`ProductID`/`ContainerID`/`ContainerRecord` 与兼容的 `LibraryItem` 映射落地；Steam 作为普通库卡片，三页壳保持 Library/Containers/Settings，高级 Win 版本、DPI、字体、盘符、DLL/Winetricks 收进容器折叠区。
+- **克隆与日志**：标准容器建立后通过 `/bin/cp -cRP` APFS CoW 克隆，最终 CUA 测得 `273 ms` 并自动聚焦新容器；展示日志按 `65,536` 字符上限保留尾部，nested `tasket/cpuset`、curl/wget 进度噪声被过滤，可操作错误仍保留。
+- **Steam 根因/生命周期**：`winmm` inline hook 将组合策略注入真实动态加载的 CEF；`steam launch` 改为独立进程会话并写入 `drive_c/Port86/steam-launch.log`，父 CLI 在确认 launcher 单元启动后立即返回，不再等待 `start.exe` 或后代 Pipe EOF。最终 CUA 显示“Steam 已转入后台运行”后卡片立即恢复可操作。
+- **字体与底座**：标准容器一次性完成 `wineboot`、WoW64、`win10`、LXGW CJK 字体/注册表映射与 RGB 平滑、四个已应用运行库、VC++ 检测键；`Microsoft YaHei`、`SimSun`、`SimHei`、`Microsoft JhengHei`、`MS Gothic`、`Meiryo` 等映射到 `LXGW Neo XiHei Plus`，韩文明确由自定义字体或 `winetricks cjkfonts` 覆盖。缓存复用最终初始化耗时 `283.36 s`，首次冷缓存为 `502.11 s`。
+- **测试**：`./script/test.sh` 的 XCTest 38/38 通过（0.024 s）；`python3 -m unittest discover -s tools/gptk-x86/tests -v` 66/66 通过（61.54 s）。release app 使用 `DEVELOPER_DIR=/Library/Developer/CommandLineTools` 构建，ad-hoc `codesign --verify --deep --strict` 通过，bundle 无 `.pyc`/`__pycache__`。
+- **真实 CUA**：从全新 `PORT86_DATA_DIR` 导入 Wine、创建/克隆容器、安装 Steam、同步隔离 `appmanifest_570.acf`、启动 Steam，并检查三页与高级区。最终 Steam 主窗口 `2560x1600`：mean luma `121.195`、black<8 `1.2185%`、near-black<20 `2.6207%`、bright>60 `59.0239%`、唯一 RGB `213642`；进程证据 `renderer=3`、`gpu-process=0`，`+macdrv` 无 `Cross-process child window Metal swapchains are not implemented`。证据位于 `build/suites/port86-stage23-e2e/`。
+- **发布状态**：最终 `/Applications/Port86.app` 与 dist 主二进制 SHA-256 均为 `7cdb7e0ca7df7f9a9ac8b23ff6d309cf962e3c50eea3187917c47a3a9a51e51f`；`doctor --json` rc=0、1.37 s，确认 AIRCONV v135、Metal 3、Mac2、Apple7=false、AMD RX 6750 GRE、runtime OK。临时数据目录已清理，`RESIDUAL_PROCESSES=NONE`，4 个 IOAccelerator 实例的 `recoveryCount` 均为 0。未修改 `engine/mullion/src/`。
+
 ### 2026-12-04 Port86 Stage 0/1：工作流升级与真实 Steam GUI 闭环
 - **阶段 0**：在 `.references/` 建立 Whisky、Highball、highball-db、Bottles、Sikarugir、Heroic 六个 depth-1 只读参考克隆，并以 `/.references/` 排除提交。安装并启用 `swiftui-expert-skill` 与 `swiftui-skills`，后者已从 Xcode 26.6 提取 20 份 Apple 文档。CUA 桌面访问、现有 REA MCP 与三个只读子 Agent 均完成核验，子 Agent 未改写代码。
 - **Steam 根因修复**：REA 确认 Gcenx Wine 11.21 的 64 位 `kernelbase!GetCommandLineW/A` 为 8 字节叶子函数、32 位为 12 字节叶子函数，`kernel32` 仅为 `jmp [IAT]` 转发。`winmm` 代理改为经序言校验后直接 inline hook `kernelbase` 两个入口，不再只修补已加载模块 IAT；后加载、直接导入 `kernelbase` 的 DLL 现在也能取得 `--in-process-gpu`。

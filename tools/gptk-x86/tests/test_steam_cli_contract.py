@@ -125,6 +125,13 @@ class SteamCLIContractTests(unittest.TestCase):
                 [],
             )
 
+    def test_steam_launch_detaches_from_lifetime_of_steam_children(self) -> None:
+        source = CLI.read_text(encoding="utf-8")
+        self.assertIn("start_new_session=True", source)
+        self.assertIn("steam-launch.log", source)
+        self.assertIn('"launcher_pid": child.pid', source)
+        self.assertNotIn("rc = cmd_run(run_args)", source)
+
 
 if __name__ == "__main__":
     unittest.main()
