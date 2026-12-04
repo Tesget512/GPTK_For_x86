@@ -392,6 +392,7 @@ class SteamService:
         *,
         appid: Optional[str] = None,
         mode: CefMode = CefMode.IN_PROCESS_DISABLE_GPU,
+        language: Optional[str] = None,
         base_env: Optional[MutableMapping[str, str]] = None,
     ) -> LaunchPlan:
         root = self._require_steam_root()
@@ -402,6 +403,8 @@ class SteamService:
             str(root / "steam.exe"),
             *main_process_arguments(mode),
         ]
+        if language:
+            args.extend(["-language", language])
         if appid:
             args.extend(["-silent", "-applaunch", str(appid)])
         env = dict(base_env or os.environ)

@@ -2668,7 +2668,11 @@ def cmd_steam(args: argparse.Namespace) -> int:
     elif sub == "launch":
         if not args.dry_run:
             service.prepare_launch()
-        plan = service.launch_plan(appid=args.appid, mode=CefMode(args.mode))
+        plan = service.launch_plan(
+            appid=args.appid,
+            mode=CefMode(args.mode),
+            language=args.language,
+        )
         if args.dry_run:
             payload = {"ok": True, "dry_run": True, **plan.as_dict()}
         else:
@@ -6236,6 +6240,11 @@ def build_parser() -> argparse.ArgumentParser:
     st_launch.add_argument("--wine", default="auto", help="Standalone Wine root, .app bundle, or auto")
     st_launch.add_argument("--appid", help="Optional Steam AppID")
     st_launch.add_argument("--mode", choices=tuple(mode.value for mode in CefMode), default=CefMode.IN_PROCESS_DISABLE_GPU.value)
+    st_launch.add_argument(
+        "--language",
+        choices=("schinese", "tchinese", "japanese", "english"),
+        help="Steam UI language",
+    )
     st_launch.add_argument("--timeout", type=float, default=120.0)
     st_launch.add_argument("--dry-run", action="store_true")
     st_launch.add_argument("--wrapper-dir", help="Directory containing steamwebhelper wrapper binaries")

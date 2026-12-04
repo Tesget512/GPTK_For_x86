@@ -181,8 +181,16 @@ class SteamServiceTests(unittest.TestCase):
                 wrapper64=wrapper64,
                 wrapper32=wrapper32,
             )
-            plan = service.launch_plan(appid="100", mode=CefMode.DISABLE_GPU_COMPOSITING)
+            plan = service.launch_plan(
+                appid="100",
+                mode=CefMode.DISABLE_GPU_COMPOSITING,
+                language="schinese",
+            )
             self.assertEqual(plan.argv[-3:], ("-silent", "-applaunch", "100"))
+            self.assertEqual(
+                plan.argv[plan.argv.index("-language") + 1],
+                "schinese",
+            )
             self.assertEqual(plan.env["PORT86_CEF_MODE"], "disable-gpu-compositing")
             self.assertEqual(plan.env["WINEPREFIX"], str(prefix.resolve()))
 
@@ -200,16 +208,16 @@ class SteamServiceTests(unittest.TestCase):
             plan = service.launch_plan(
                 appid="100",
                 mode=CefMode.IN_PROCESS_DISABLE_GPU,
+                language="schinese",
             )
             self.assertEqual(
-                plan.argv[2:6],
+                plan.argv[2:4],
                 (
                     "-cef-disable-gpu",
                     "-cef-disable-gpu-compositing",
-                    "-silent",
-                    "-applaunch",
                 ),
             )
+            self.assertEqual(plan.argv[4:8], ("-language", "schinese", "-silent", "-applaunch"))
             self.assertEqual(plan.argv[-1], "100")
             self.assertEqual(
                 plan.env["PORT86_CEF_MODE"],
