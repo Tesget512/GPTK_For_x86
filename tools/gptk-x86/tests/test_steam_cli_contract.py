@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import shutil
 import subprocess
@@ -13,6 +14,25 @@ CLI = ROOT / "tools/gptk-x86/gptk-x86"
 
 
 class SteamCLIContractTests(unittest.TestCase):
+    def test_port86_data_dir_overrides_managed_root(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            custom = pathlib.Path(td) / "isolated-data"
+            env = dict(os.environ)
+            env["PORT86_DATA_DIR"] = str(custom)
+            result = subprocess.run(
+                [sys.executable, str(CLI), "prefix", "list", "--json"],
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=20,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            payload = json.loads(result.stdout)
+            self.assertEqual(
+                payload["prefixes_dir"],
+                str(custom / "Prefixes"),
+            )
+
     def test_help_exposes_steam_command(self) -> None:
         result = subprocess.run(
             [sys.executable, str(CLI), "--help"],

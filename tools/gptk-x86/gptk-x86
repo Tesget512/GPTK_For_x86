@@ -79,7 +79,12 @@ WINE_BACKUP_DIR_NAME = ".gptk-x86-backup"
 PREFIX_METADATA_NAME = ".port86-prefix.json"
 INSTALL_SNAPSHOT_NAME = ".port86-install-snapshot.json"
 
-PORT86_SUPPORT_DIR = Path.home() / "Library" / "Application Support" / "Port86"
+PORT86_SUPPORT_DIR = Path(
+    os.environ.get(
+        "PORT86_DATA_DIR",
+        str(Path.home() / "Library" / "Application Support" / "Port86"),
+    )
+).expanduser()
 PORT86_PREFIXES_DIR = PORT86_SUPPORT_DIR / "Prefixes"
 PORT86_ENGINES_DIR = PORT86_SUPPORT_DIR / "Engines"
 PORT86_BIN_DIR = PORT86_SUPPORT_DIR / "bin"
