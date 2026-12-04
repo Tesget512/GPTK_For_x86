@@ -134,6 +134,7 @@ class SteamServiceTests(unittest.TestCase):
             original_steam = (steam_root / "steam.exe").read_bytes()
             original_helper = helper.read_bytes()
             commands: list[tuple[str, ...]] = []
+            progress_events: list[tuple[str, float]] = []
 
             def runner(argv, timeout):
                 commands.append(tuple(argv))
@@ -149,9 +150,12 @@ class SteamServiceTests(unittest.TestCase):
                 wrapper32=wrapper32,
                 proxy64=proxy64,
                 proxy32=proxy32,
+                progress=lambda phase, value: progress_events.append((phase, value)),
             )
             result = service.install()
             self.assertTrue(result["proxy_installed"])
+            self.assertEqual(progress_events[-1][1], 1.0)
+            self.assertIn("校验现有 Steam 容器", [event[0] for event in progress_events])
             self.assertEqual((steam_root / "steam.exe").read_bytes(), original_steam)
             self.assertEqual(helper.read_bytes(), original_helper)
             self.assertEqual(steam_cfg.read_text(encoding="utf-8"), "Keep=Me\n")

@@ -2654,6 +2654,11 @@ def cmd_steam(args: argparse.Namespace) -> int:
         proxy32=proxy32,
         base_env=base_env,
         proxy_url=_resolve_proxy_candidates()[0] if _resolve_proxy_candidates() else None,
+        progress=lambda phase, value: print(
+            f"PORT86_PROGRESS:{int(round(value * 100))}/100:{phase}",
+            file=sys.stderr,
+            flush=True,
+        ),
     )
 
     if sub == "install":
@@ -2667,7 +2672,9 @@ def cmd_steam(args: argparse.Namespace) -> int:
             payload = service.patch_webhelper(mode, pause_updates=True)
     elif sub == "launch":
         if not args.dry_run:
+            eprint("PORT86_PROGRESS:20/100:校验 Steam 兼容代理")
             service.prepare_launch()
+            eprint("PORT86_PROGRESS:60/100:启动 Steam")
         plan = service.launch_plan(
             appid=args.appid,
             mode=CefMode(args.mode),
@@ -2694,6 +2701,7 @@ def cmd_steam(args: argparse.Namespace) -> int:
             run_args._spatial_on = False
             run_args._spatial_factor = None
             rc = cmd_run(run_args)
+            eprint("PORT86_PROGRESS:100/100:Steam 进程已退出")
             payload = {
                 "ok": rc == 0,
                 "returncode": rc,
@@ -4064,6 +4072,7 @@ def _clone_prefix_impl(
     if dest.exists() or dest.is_symlink():
         fail(f"destination already exists: '{dest}'")
 
+    started = time.perf_counter()
     cow_used = True
     proc = subprocess.run(["/bin/cp", "-cRP", str(src), str(dest)], capture_output=True, text=True, timeout=300)
     if proc.returncode != 0:
@@ -4076,6 +4085,7 @@ def _clone_prefix_impl(
                 safe_remove_tree(dest)
             detail = fallback.stderr.strip() or proc.stderr.strip() or f"cp exited {fallback.returncode}"
             fail(f"failed to clone prefix: {detail}")
+    elapsed_ms = int(round((time.perf_counter() - started) * 1000))
 
     _write_prefix_meta(
         dest,
@@ -4088,6 +4098,7 @@ def _clone_prefix_impl(
     return {
         "ok": True,
         "cow_used": cow_used,
+        "elapsed_ms": elapsed_ms,
         "source": str(src),
         "dest": str(dest),
         "prefix": _inspect_single_prefix(dest),

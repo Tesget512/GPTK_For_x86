@@ -103,6 +103,7 @@ class SteamService:
         downloader: Optional[Callable[[str, pathlib.Path, Optional[str]], pathlib.Path]] = None,
         proxy_url: Optional[str] = None,
         base_env: Optional[MutableMapping[str, str]] = None,
+        progress: Optional[Callable[[str, float], None]] = None,
     ) -> None:
         prefix_path = pathlib.Path(prefix).expanduser()
         self.prefix = resolve_managed_path(prefix_path, prefix_path.parent)
@@ -123,6 +124,10 @@ class SteamService:
         self.downloader = downloader or self._download
         self.proxy_url = proxy_url
         self.base_env = dict(base_env or {})
+        self.progress = progress or (lambda _phase, _value: None)
+
+    def _report(self, phase: str, value: float) -> None:
+        self.progress(phase, min(1.0, max(0.0, value)))
 
     def _run_process(self, argv: Sequence[str], *, timeout: float) -> tuple[int, str]:
         if self.runner is not None:
@@ -248,7 +253,9 @@ class SteamService:
     ) -> Dict[str, object]:
         existing = self.steam_root()
         if existing is not None:
+            self._report("校验现有 Steam 容器", 0.15)
             proxy = self.install_winmm_proxy()
+            self._report("Steam 容器已就绪", 1.0)
             return {
                 "ok": True,
                 "installed": True,
@@ -258,6 +265,7 @@ class SteamService:
             }
         if self.wine is None:
             raise SteamError("Wine executable is required for Steam installation")
+        self._report("准备官方 Steam 安装器", 0.05)
         source = (
             pathlib.Path(installer).expanduser().resolve()
             if installer is not None
@@ -269,8 +277,11 @@ class SteamService:
         )
         if not pathlib.Path(source).is_file():
             raise SteamError(f"Steam installer not found: {source}")
+        self._report("初始化隔离容器", 0.15)
         self._ensure_prefix_layout()
+        self._report("部署 CEF 兼容代理", 0.3)
         proxy = self.install_winmm_proxy()
+        self._report("安装 Steam 客户端", 0.45)
         rc, output = self._run_process(
             [str(self.wine), str(source), "/S"],
             timeout=timeout,
@@ -278,7 +289,9 @@ class SteamService:
         root = self.steam_root()
         if rc != 0 or root is None:
             raise SteamError(f"Steam installer failed rc={rc}: {str(output)[-2000:]}")
+        self._report("校验首次启动兼容层", 0.9)
         proxy = self.install_winmm_proxy()
+        self._report("Steam 安装完成", 1.0)
         return {
             "ok": True,
             "installed": True,
