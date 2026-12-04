@@ -24,7 +24,7 @@ import sys
 import tarfile
 import tempfile
 import time
-from typing import Any
+from typing import Any, Callable
 import urllib.error
 import urllib.request
 
@@ -36,6 +36,8 @@ from port86_core.prefix_registry import (
     parse_dll_overrides,
 )
 from port86_core.process import run_command
+from port86_core.process import spawn_detached_wine
+from port86_core.process import run_wine_with_file_stdio
 from port86_core.fonts import font_registry_lines
 from port86_core.steam import SteamService
 from port86_core.steam_policy import CefMode
@@ -2400,12 +2402,14 @@ def cmd_run(args: argparse.Namespace) -> int:
     env.update(custom_env)
 
     resolved_cwd: Path | None = None
+    run_log_dir: Path | None = None
     if args.crossover:
         cx_app = find_crossover_app(args.crossover_app)
         if cx_app is None:
             fail("CrossOver.app not found; pass --crossover-app <path>")
         cx_root = crossover_shared_root(cx_app)
         bottle = resolve_bottle(args.crossover)
+        run_log_dir = PORT86_SUPPORT_DIR / "Logs"
         resolved_cwd = _resolve_windows_cwd(getattr(args, "cwd", None), bottle / "drive_c")
 
         if bottle.parent.resolve() != user_bottles_dir().resolve():
@@ -2461,6 +2465,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             fail("CrossOver bundle detected; use --crossover <bottle> instead of --wine")
 
         prefix = Path(args.prefix).expanduser().resolve()
+        run_log_dir = prefix / "drive_c" / "Port86" / "logs"
         resolved_cwd = _resolve_windows_cwd(getattr(args, "cwd", None), prefix / "drive_c")
         env["WINEPREFIX"] = str(prefix)
         if not prefix.exists():
@@ -2577,12 +2582,33 @@ def cmd_run(args: argparse.Namespace) -> int:
         print("Env     :", json.dumps(shown, indent=2, ensure_ascii=False))
         return 0
 
-    try:
-        proc = subprocess.run(cmd, env=env, cwd=str(resolved_cwd) if resolved_cwd else None, timeout=args.timeout)
-        return proc.returncode
-    except subprocess.TimeoutExpired:
+    explicit_log = env.get("PORT86_RUN_LOG_PATH", "").strip()
+    if explicit_log:
+        run_log_path = Path(explicit_log).expanduser()
+    else:
+        assert run_log_dir is not None
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        run_log_path = run_log_dir / f"run-{stamp}-{os.getpid()}.log"
+    if args.interactive:
+        try:
+            return int(subprocess.call(
+                cmd,
+                env=env,
+                cwd=str(resolved_cwd) if resolved_cwd else None,
+            ))
+        except KeyboardInterrupt:
+            return 130
+
+    result = run_wine_with_file_stdio(
+        cmd,
+        env=env,
+        cwd=str(resolved_cwd) if resolved_cwd else None,
+        log_path=run_log_path,
+        timeout=args.timeout,
+    )
+    if result.timed_out:
         fail(f"command timed out after {args.timeout}s", code=124)
-        raise AssertionError("unreachable")
+    return result.returncode
 
 
 def _try_lock_cache_dir(d: Path) -> int | None:
@@ -4411,6 +4437,7 @@ def _apply_winetricks_prefix(
     preset: str | None = None,
     verbs: list[str] | None = None,
     force: bool = False,
+    progress_emitter: Callable[[int, int, str], None] | None = None,
 ) -> dict[str, Any]:
     assert_not_protected_app(prefix)
     wt_path, downloaded = _find_or_download_winetricks(download_if_missing=True)
@@ -4465,18 +4492,19 @@ def _apply_winetricks_prefix(
     installed_now: list[str] = []
     skipped_now: list[str] = []
     failed_verbs: list[dict[str, Any]] = []
+    emit_progress = progress_emitter or _emit_progress
 
     total_verbs = len(wanted)
     for idx, verb in enumerate(wanted, start=1):
         if verb in applied_set and not force:
             skipped_now.append(verb)
-            _emit_progress(idx, total_verbs, f"skip already installed: {verb}")
+            emit_progress(idx, total_verbs, f"skip already installed: {verb}")
             continue
-        _emit_progress(idx, total_verbs, f"winetricks: installing {verb}...")
+        emit_progress(idx, total_verbs, f"winetricks: installing {verb}...")
         rc, tail_out = _run_streaming_to_stderr([str(wt_path), "-q", verb], env=env, timeout=600)
         _wait_wineserver(ws, env, timeout=20.0)
         if rc == 0:
-            _emit_progress(idx, total_verbs, f"winetricks: completed {verb}")
+            emit_progress(idx, total_verbs, f"winetricks: completed {verb}")
             installed_now.append(verb)
             if verb not in already:
                 already.append(verb)
@@ -5241,6 +5269,7 @@ def _init_prefix_impl(
                 prefix=prefix,
                 wine_root=wine_root,
                 preset=effective_preset,
+                progress_emitter=lambda _idx, _total, msg: _emit_progress(4, 6, msg),
             )
             if not observations["winetricks"].get("ok", False):
                 fail("winetricks standard runtime installation failed")
@@ -5792,7 +5821,10 @@ def cmd_prefix(args: argparse.Namespace) -> int:
                 subprocess.run([str(cx_root / "bin" / "wine"), "--bottle", cx_bottle.name, "--no-gui", "--", "wineboot", "-r"], env=env, capture_output=True, text=True, timeout=60)
                 print(f"Rebooted CrossOver bottle '{cx_bottle.name}'")
                 return 0
-            subprocess.Popen([str(cx_root / "bin" / "wine"), "--bottle", cx_bottle.name, "--no-gui", "--", action], env=env)
+            spawn_detached_wine(
+                [str(cx_root / "bin" / "wine"), "--bottle", cx_bottle.name, "--no-gui", "--", action],
+                env=env,
+            )
             print(f"Launched '{action}' in CrossOver bottle '{cx_bottle.name}'")
             return 0
 
@@ -5809,7 +5841,7 @@ def cmd_prefix(args: argparse.Namespace) -> int:
             _wait_wineserver(ws, env, timeout=20.0)
             print(f"Rebooted prefix '{root}'")
             return 0
-        subprocess.Popen([str(runner), action], env=env)
+        spawn_detached_wine([str(runner), action], env=env)
         print(f"Launched '{action}' in prefix '{root}'")
         return 0
 
@@ -5976,6 +6008,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--no-gui", action="store_true", help="Pass --no-gui to CrossOver wine (default)")
     p_run.add_argument("--timeout", type=float, help="Subprocess timeout in seconds")
     p_run.add_argument("--dry-run", action="store_true", help="Print resolved command and environment without launching")
+    p_run.add_argument(
+        "--interactive",
+        action="store_true",
+        help="Attach the child to the current terminal instead of file-backed stdio",
+    )
     add_runtime_option_flags(p_run, include_run_only=True)
     p_run.add_argument("program", nargs=argparse.REMAINDER, help="Windows executable and arguments")
     p_run.set_defaults(func=cmd_run)

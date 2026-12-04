@@ -677,3 +677,13 @@
   - `d3d11_varyings.exe`：5/5 全部通过（`0 wrong results`，加载 `D3DMetal-x86` `d3d11.dll` FL `11_0`）。
   - 窗口化冒烟 `hello_triangle.exe --frames 30`：通过（`WINDOW client_screen_rect=4,62,1280,720`，`165.2 fps`），验证 `winemetal.so` 导出的 `___wine_unix_call_funcs`、`@rpath/ntdll.so`（`_NtClose`/`_NtDuplicateObject`/`_NtSetEvent`）及缺失 `macdrv_functions` 时 `_CreateMetalViewFromHWND` 的 `WineWindow` + `MullionMetalHost` 回退链在 `Wine-Staging 11.21` 一次跑通。
 - **发版版本号逻辑收口**：修正 `tools/package-release.sh` 与 `tools/build-app.sh`，支持 `RELEASE_VERSION` 显式覆写，默认使用 `git describe --tags --match 'v*' --dirty` 过滤 `archive/*` 内部标签（非精确 tag 时回退为 `v0.1.0-preview-<shortsha>`），并完成 `RELEASE_VERSION=v0.1.0-preview` 全量打包与 SHA-256 校验。
+
+## 2026-12-04 Port86 P0 进程/终端修复与 P1 基础体验重构
+
+- **P0 文件型 stdio**：`gptk-x86 run` 默认改为让 Wine 子进程直接使用普通日志文件，`stdin=DEVNULL`、stdout/stderr 合并到文件并由父进程增量转发，避免 Electron/libuv 在匿名 Unix pipe 上触发 `EBADF`。超时通过独立 `timed_out` 标志与自然退出码 124 区分，超时后杀整个进程组；GUI 工具改为三路 `DEVNULL` 的 detached spawn。
+- **P0 真实终端**：Port86 不再把 `cmd.exe` 放入无 TTY 的只读文本框，而是生成临时 `.command` 并打开 `Terminal.app`，通过 `gptk-x86 run --interactive -- cmd` 复用完整的 Wine overlay/runtime 环境。已在正常数据目录的 `P0Test` 容器中实测得到可交互 `C:\>` 提示符。
+- **P0 OperationCenter**：新增 operation-owned 日志、终态保护、单调进度和命令归因；CLI 长任务统一生成记录，Winetricks 嵌套流复用外层 operation handle，取消与日志不再依赖旧 `prefixTask*`/`consoleLog` 状态。日志过滤补齐裸 `taskset/cpuset`、curl/wget 分段进度、MoltenVK 扩展清单和普通 fixme 详情噪声。
+- **P1 前端收敛**：Library 卡片移除正文内部 `C:\...` 路径和纯图标动作，改为启动主按钮与文字化 `更多` 菜单；编辑程序配置拆为“通用 / 运行器与图形 / 高级”三分页，开发者调试项默认折叠；容器页显示关联应用、真实字体状态、常用运行库清单，并移除常驻黑框；Settings/Doctor 去除重复引擎与转译层卡片，原生 x86_64 文案纠正，驱动细节默认折叠。
+- **验证**：Swift XCTest `54/54`、Python unittest `80/80` 全绿。真实正常数据目录中以 `DailyApps` 为只读源做 APFS CoW 克隆得到 `P0Test`，耗时 `1,319 ms`。CUA 验证了容器页、字体状态、三分页配置、真实 `Terminal.app`、现有 Electron 应用导入及启动；进程树存在 browser/renderer/GPU/utility/audio 子进程，日志中无 `EBADF`。应用窗口本身仍为白屏且日志出现 `winemetal: no window to present`，该现象与 P0 stdio 故障已分离，作为待继续定位的渲染边界保留。
+- **交付状态**：最终 Release 使用 `DEVELOPER_DIR=/Library/Developer/CommandLineTools` 构建，ad-hoc 签名并覆盖 `/Applications/Port86.app`；bundle 内 `.pyc/__pycache__` 为 0。`engine/mullion/src/` 未修改，保持 `AIRCONV_VERSION=135`；未触碰 `/Applications/CrossOver.app`、正式 Steam 瓶或 `DailyApps` 内容。
+- **证据目录**：`build/suites/port86-existing-cua/screens/`；临时 `build/suites/port86-p0p1-cua/data` 已移出工作区，仅保留前一轮截图证据。
