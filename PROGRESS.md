@@ -12,6 +12,15 @@
 
 ## Log Entries
 
+### 2026-12-04 Port86 Stage 0/1：工作流升级与真实 Steam GUI 闭环
+- **阶段 0**：在 `.references/` 建立 Whisky、Highball、highball-db、Bottles、Sikarugir、Heroic 六个 depth-1 只读参考克隆，并以 `/.references/` 排除提交。安装并启用 `swiftui-expert-skill` 与 `swiftui-skills`，后者已从 Xcode 26.6 提取 20 份 Apple 文档。CUA 桌面访问、现有 REA MCP 与三个只读子 Agent 均完成核验，子 Agent 未改写代码。
+- **Steam 根因修复**：REA 确认 Gcenx Wine 11.21 的 64 位 `kernelbase!GetCommandLineW/A` 为 8 字节叶子函数、32 位为 12 字节叶子函数，`kernel32` 仅为 `jmp [IAT]` 转发。`winmm` 代理改为经序言校验后直接 inline hook `kernelbase` 两个入口，不再只修补已加载模块 IAT；后加载、直接导入 `kernelbase` 的 DLL 现在也能取得 `--in-process-gpu`。
+- **隔离配置与语言**：新增 `PORT86_DATA_DIR` 贯通 Swift、LibraryStore 与 CLI，可从完全独立的数据根运行。新增 Steam 启动语言契约，简体中文 Port86 会向 `steam.exe` 传入 `-language schinese`。
+- **真实 GUI 验收**：从干净隔离数据根通过 CUA 点击「添加 → 安装 Steam」，等待官方安装完成，再从普通 Steam 卡片点击「启动」。WindowServer 先出现 `Sign in to Steam`，中文复测出现 `登录 Steam`。中文登录表单、密码、登录按钮、二维码说明与帮助链接清晰，无方块、非黑屏；截图为 `build/suites/steam-e2e/gui-first-run/Screens/steam-signin-zh.png`。
+- **进程与日志证据**：同一时刻 `browser=1`、`renderer=1`、`utility=2`、`type=gpu-process=0`，browser CPU 约 25.3%，hook 日志为 `hooks=installed`、`hook_w=installed`、`hook_a=installed` 且命令线包含 `--in-process-gpu`。证据保存在 `build/suites/steam-e2e/gui-first-run/{process-evidence.json,window-evidence.txt,port86,steam-logs}`。
+- **测试与清理**：Python 64/64、Swift 11/11 通过；release app 外层与嵌套 `Wine.app` strict ad-hoc 签名通过，bundle 无 `.pyc`/`__pycache__`。隔离数据从 2.9 GB 清理为 368 KB 证据集，`RESIDUAL_PROCESSES=NONE`、`recoveryCount=0`。未修改 `engine/mullion/src/`，`AIRCONV_VERSION=135`。
+- **已验证 UX 缺口（留待阶段 2）**：Steam 安装期间主界面仅禁用 Add，未展示已有阶段/进度；首屏在异步刷新期间仍短暂显示“无引擎/0 项”；Steam 客户端仍使用独立卡片而不是普通产品模型；Doctor/Layer/Container 的加载与失败状态仍未统一。三个只读子 Agent 已给出按 P0/P1/P2 排序的代码锚点和最小改造路径。
+
 ### 2026-12-03 Port86 First-Run Steam Proxy, UI Reduction and Font Policy Repair
 - **Steam first-run root fix**：新增容器级 32/64 位 `winmm.dll` 代理与 `winmm_orig.dll` 保存策略，AppDefaults 仅对 `steamwebhelper.exe` 设置 `winmm=native,builtin`。代理覆盖 Wine 11.21 全部 189 个导出（ordinal 2–190）；由于 Wine 缓存 `GetCommandLineW` 指针，最终实现改为进程加载期 IAT hook，而不是无效的 PEB 命令行改写。全新 prefix 的真实 `steam install → steam launch` 未调用 wrapper patch、未创建 `Steam.cfg`，Steam 自更新后官方 helper 直接进入无 GPU child、正常 renderer 的登录窗口。
 - **UI reduction**：删除 1,640 行 `EnginesAndPrefixesView.swift`、471 行 `BottlesView.swift` 与 105 行 `SteamHeroView.swift`。Library 改为搜索/筛选/单一 `+ 添加`菜单与普通卡片，Steam 作为普通应用卡；Containers 改为 Wine/CrossOver 分组左列表与右详情，高级配置默认折叠；Settings 仅保留 Wine 引擎、转译层、缓存与 Doctor。

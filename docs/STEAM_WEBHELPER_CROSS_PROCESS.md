@@ -1,6 +1,6 @@
 # Steam WebHelper First-Run and Cross-Process Resolution
 
-Date: 2026-12-03
+Date: 2026-12-04
 
 ## Root Cause
 
@@ -47,8 +47,20 @@ The proxy instead:
    `steamwebhelper.exe`.
 2. Skips child commands containing `--type=`.
 3. Builds a command line with `--in-process-gpu` appended.
-4. Patches `GetCommandLineW` and `GetCommandLineA` imports in every already
-   loaded module before CEF reads its arguments.
+4. Validates the Wine 11.21 `kernelbase.dll` function layouts and installs
+   process-wide inline hooks at `GetCommandLineW` and `GetCommandLineA`.
+5. Returns the expanded command line for both APIs, including calls made from
+   modules loaded after the proxy, such as the real `libcef.dll`.
+
+The 64-bit `kernelbase` exports are 8-byte leaf functions followed by `0xCC`
+padding; the hook uses a 14-byte absolute indirect jump. The 32-bit exports are
+12-byte leaf functions followed by `0xCC` padding; the hook uses a 5-byte
+`E9 rel32` jump. No hard-coded module base is used. `kernel32.dll` exports are
+only jump thunks, so hooking `kernelbase` also covers consumers importing from
+`kernel32`.
+
+The proxy writes `C:\Port86\steam-winmm-hook.log` with the detected
+architecture, target/detour addresses, hook result, and expanded command line.
 
 The main `steam.exe` receives:
 
@@ -78,20 +90,40 @@ Legacy `port86-helper.json` wrappers are restored automatically when found.
 
 ## Verification
 
-The dedicated `winmm-proxy-probe64.exe` was copied as
-`Steam\bin\cef\cef.winprobe\steamwebhelper.exe`. Its own `GetCommandLineW`
-returned:
+The dedicated dynamic-consumer test loads `winmm.dll` first, then loads a
+second DLL that directly imports `kernelbase!GetCommandLineW`. The 32-bit and
+64-bit forms both return the expanded command line:
 
 ```text
-"...\steamwebhelper.exe" C:\port86cap\winmm-probe-result-3.txt
---probe-original --in-process-gpu
+exe_command_line="...\steamwebhelper.exe" ... --in-process-gpu
+dynamic_command_line="...\steamwebhelper.exe" ... --in-process-gpu
 ```
 
-The clean first-run Steam log records the official helper being launched with
-the software-compositing flags and its command-line buffer tail contains the
-start of the proxy-appended `--in-p...` switch because Steam truncates that
-diagnostic line at its fixed buffer size.
+This test was RED before the inline hook: the executable itself observed the
+switch through the existing IAT patch, while the dynamically loaded
+`kernelbase` consumer did not.
+
+In the isolated real GUI run, Steam installed through the normal Port86 path
+and launched from its ordinary library card. macOS WindowServer reported a
+visible `Sign in to Steam` window, later `登录 Steam` after the selected
+Port86 language was propagated. The process tree contained:
+
+```text
+browser=1  renderer=1  utility=2  gpu-process=0
+hook_w=installed  hook_a=installed
+command_line includes --in-process-gpu
+```
+
+The Chinese screenshot is:
+
+```text
+build/suites/steam-e2e/gui-first-run/Screens/steam-signin-zh.png
+```
 
 Windows `PrintWindow` can still return a false-negative all-zero bitmap for
 CEF GPU surfaces; it is not treated as the visual proof when process, registry,
 command-line, and user-visible window evidence agree.
+
+Known UX gap: while the CLI installation runs, the current Port86 window only
+disables its Add menu and does not expose the existing streamed install phase.
+That is a Stage 2 product-experience issue, not a Steam rendering failure.
