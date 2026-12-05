@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pathlib
 from typing import Dict, List, Mapping, Optional, Sequence
 
 
@@ -43,6 +44,44 @@ JP_GOTHIC_KEYS = (
     "ＭＳ Ｐゴシック",
     "メイリオ",
 )
+KR_FONT_KEYS = (
+    "Gulim",
+    "GulimChe",
+    "Dotum",
+    "DotumChe",
+    "Batang",
+    "BatangChe",
+    "Malgun Gothic",
+    "굴림",
+    "돋움",
+    "바탕",
+    "맑은 고딕",
+)
+
+FONT_MAGIC_HEADERS = (
+    b"\x00\x01\x00\x00",
+    b"OTTO",
+    b"ttcf",
+    b"true",
+)
+
+
+def validate_font_file(path: pathlib.Path) -> tuple[bool, str]:
+    """Verify that a file is a non-empty TrueType/OpenType/TTC font binary."""
+
+    if not path.is_file():
+        return False, f"font file '{path}' does not exist"
+    try:
+        size = path.stat().st_size
+        if size < 12:
+            return False, f"font file '{path.name}' is too small ({size} bytes)"
+        with path.open("rb") as handle:
+            magic = handle.read(4)
+    except OSError as exc:
+        return False, f"failed to read font file '{path.name}': {exc}"
+    if magic not in FONT_MAGIC_HEADERS:
+        return False, f"'{path.name}' is not a valid TrueType/OpenType/TTC font (header {magic!r})"
+    return True, "ok"
 
 MANAGED_FONT_SUBSTITUTES = (
     CJK_SANS_KEYS
@@ -102,6 +141,7 @@ def font_substitute_lines(
     *,
     mode: str,
     primary_family: Optional[str],
+    korean_family: Optional[str] = None,
 ) -> List[str]:
     lines: List[str] = [
         "[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes]"
@@ -109,9 +149,14 @@ def font_substitute_lines(
     if mode == "noto" and primary_family:
         mapping: Mapping[str, str] = cjk_font_substitutes(primary_family)
         lines.extend(f'"{name}"="{mapping[name]}"' for name in mapping)
+        if korean_family:
+            lines.extend(f'"{name}"="{korean_family}"' for name in KR_FONT_KEYS)
     else:
         for name in DIALOG_FONT_KEYS + MANAGED_FONT_SUBSTITUTES:
             lines.append(f'"{name}"=-')
+        if korean_family is not None:
+            for name in KR_FONT_KEYS:
+                lines.append(f'"{name}"=-')
     return lines
 
 
@@ -121,6 +166,8 @@ def font_registry_lines(
     primary_family: Optional[str],
     font_file: Optional[str],
     smooth: str,
+    extra_fonts: Sequence[tuple[str, str]] = (),
+    korean_family: Optional[str] = None,
 ) -> List[str]:
     """Return the complete registry patch used by CJK font installation."""
 
@@ -136,10 +183,13 @@ def font_registry_lines(
     ]
     if mode == "noto" and primary_family and font_file:
         lines.append(f'"{primary_family} (TrueType)"="{font_file}"')
+        for extra_file, extra_family in extra_fonts:
+            if extra_file and extra_family:
+                lines.append(f'"{extra_family} (TrueType)"="{extra_file}"')
     elif mode != "noto":
         lines.append('"LXGW Neo Xi Hei Plus (TrueType)"=-')
     lines.append("")
-    lines.extend(font_substitute_lines(mode=mode, primary_family=primary_family))
+    lines.extend(font_substitute_lines(mode=mode, primary_family=primary_family, korean_family=korean_family))
     if mode == "noto" and primary_family and font_file:
         lines.extend(
             [
@@ -148,7 +198,14 @@ def font_registry_lines(
             ]
         )
         fallback = [f"{font_file},{primary_family}"]
+        for extra_file, extra_family in extra_fonts:
+            if extra_file and extra_family:
+                entry = f"{extra_file},{extra_family}"
+                if entry not in fallback:
+                    fallback.append(entry)
         lines.extend(_encode_reg_multi_sz(target, fallback) for target in FONT_LINK_TARGETS)
+        if korean_family:
+            lines.extend(_encode_reg_multi_sz(target, fallback) for target in ("Malgun Gothic", "Gulim"))
     elif mode != "noto":
         lines.extend(
             [

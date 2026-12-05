@@ -31,6 +31,14 @@ import urllib.request
 sys.dont_write_bytecode = True
 
 from port86_core.prefix import PrefixPipeline, PrefixStep
+from port86_core.prefix_template import (
+    clean_templates,
+    clone_from_template,
+    find_ready_template,
+    list_templates,
+    save_template_from_prefix,
+    template_key,
+)
 from port86_core.prefix_registry import (
     dll_override_registry_lines,
     parse_dll_overrides,
@@ -38,10 +46,15 @@ from port86_core.prefix_registry import (
 from port86_core.process import run_command
 from port86_core.process import spawn_detached_wine
 from port86_core.process import run_wine_with_file_stdio
-from port86_core.fonts import font_registry_lines
+from port86_core.fonts import font_registry_lines, validate_font_file
 from port86_core.steam import SteamService
 from port86_core.steam_policy import CefMode
-from port86_core.winetricks import STANDARD_VERBS, winetricks_environment
+from port86_core.winetricks import (
+    EXTENDED_WINETRICKS_PRESETS,
+    STANDARD_VERBS,
+    read_installed_verbs,
+    winetricks_environment,
+)
 
 TOOL_VERSION = "0.1.0-x86"
 AIRCONV_VERSION = 137
@@ -88,6 +101,7 @@ PORT86_SUPPORT_DIR = Path(
     )
 ).expanduser()
 PORT86_PREFIXES_DIR = PORT86_SUPPORT_DIR / "Prefixes"
+PORT86_TEMPLATES_DIR = PORT86_SUPPORT_DIR / "Templates"
 PORT86_ENGINES_DIR = PORT86_SUPPORT_DIR / "Engines"
 PORT86_ENGINE_META_NAME = "port86-engine.json"
 PORT86_DEFAULT_ENGINE_FILE = PORT86_SUPPORT_DIR / "default-engine.json"
@@ -3500,11 +3514,7 @@ NOISE_EXE_PREFIXES = (
 
 NOISE_EXE_EXACT = {"7za.exe", "7z.exe", "updater.exe", "autoupdate.exe"}
 
-WINETRICKS_PRESETS = {
-    "app": ["vcrun2022", "riched20", "gdiplus", "corefonts"],
-    "game": ["vcrun2022", "d3dcompiler_47", "d3dcompiler_43"],
-    "standard": list(STANDARD_VERBS),
-}
+WINETRICKS_PRESETS = {k: list(v) for k, v in EXTENDED_WINETRICKS_PRESETS.items()}
 
 
 def _resolve_wine_root_arg(wine_arg: str | None) -> Path:
@@ -4078,6 +4088,9 @@ def _manage_prefix_fonts_target(
                 fail(f"font file '{src}' not found")
             if src.suffix.lower() not in CUSTOM_FONT_EXTENSIONS:
                 fail(f"unsupported font extension '{src.suffix}'; expected .ttf, .otf, or .ttc")
+            font_ok, font_reason = validate_font_file(src)
+            if not font_ok:
+                fail(font_reason)
             dst = fonts_dir / src.name
             if dst.is_symlink():
                 dst.unlink()
@@ -5552,7 +5565,7 @@ def _inspect_single_prefix(p: Path) -> dict[str, Any]:
         "custom_fonts": custom_fonts,
         "dpi": dpi or 96,
         "wine_root": meta.get("wine_root"),
-        "winetricks_applied": meta.get("winetricks_applied") or [],
+        "winetricks_applied": list(read_installed_verbs(p, meta.get("winetricks_applied") or [])),
         "presets_applied": meta.get("presets_applied") or [],
         "metadata": meta,
     }
@@ -5569,16 +5582,53 @@ def _init_prefix_impl(
     dpi: int | None = None,
     preset: str = "none",
     no_winetricks: bool = False,
+    use_template: bool = True,
 ) -> dict[str, Any]:
     effective_mode = _normalize_font_mode(font_mode)
     if font_smooth not in FONT_SMOOTH_MODES:
         fail(f"unsupported font smoothing mode '{font_smooth}'; choose from {', '.join(FONT_SMOOTH_MODES)}")
     assert_not_protected_app(prefix)
+    effective_preset = preset if preset in WINETRICKS_PRESETS else "standard"
+    tkey = template_key(
+        wine_root=wine_root,
+        preset=effective_preset,
+        font_mode=effective_mode,
+        font_smooth=font_smooth,
+        cjk_fonts=bool(cjk_fonts),
+        dpi=dpi,
+        no_winetricks=bool(no_winetricks),
+    )
+    already_initialized = (prefix / "system.reg").is_file() and (prefix / "drive_c" / "windows" / "system32").is_dir()
+    if use_template and not already_initialized:
+        ready_tpl = find_ready_template(PORT86_TEMPLATES_DIR, tkey)
+        if ready_tpl is not None:
+            _emit_progress(1, 2, "Cloning ready APFS container template...")
+            clone_info = clone_from_template(ready_tpl, prefix)
+            _write_prefix_meta(
+                prefix,
+                {
+                    "name": (name or prefix.name).strip() or prefix.name,
+                    "wine_root": str(wine_root),
+                    "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                    "cloned_from_template": tkey,
+                    "template_cow_used": clone_info["cow_used"],
+                    "template_clone_ms": clone_info["elapsed_ms"],
+                },
+            )
+            _emit_progress(2, 2, f"Cloned ready template in {clone_info['elapsed_ms']} ms")
+            summary = _inspect_single_prefix(prefix)
+            return {
+                "ok": True,
+                "prefix": summary,
+                "template_hit": True,
+                "template_key": tkey,
+                "template_cow_used": clone_info["cow_used"],
+                "template_clone_ms": clone_info["elapsed_ms"],
+            }
     prefix.mkdir(parents=True, exist_ok=True)
     runner, ws, env = _prefix_base_env(wine_root, prefix)
     boot_env = dict(env)
     boot_env["WINEDLLOVERRIDES"] = "mscoree,mshtml="
-    effective_preset = preset if preset in WINETRICKS_PRESETS else "standard"
     _write_prefix_meta(
         prefix,
         {
@@ -5586,7 +5636,7 @@ def _init_prefix_impl(
             "wine_root": str(wine_root),
             "created_at": _read_prefix_meta(prefix).get("created_at") or datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "dpi": dpi if dpi is not None else (_read_prefix_meta(prefix).get("dpi") or 96),
-            "font_mode": effective_mode if (cjk_fonts or preset in ("app", "game")) else "reset",
+            "font_mode": effective_mode if (cjk_fonts or preset in ("app", "game", "galgame")) else "reset",
             "font_smooth": font_smooth,
             "winver": _read_prefix_meta(prefix).get("winver") or "win10",
             "z_drive_enabled": (prefix / "dosdevices" / "z:").is_symlink() or (prefix / "dosdevices" / "z:").exists(),
@@ -5680,6 +5730,25 @@ def _init_prefix_impl(
         Backend(),
         on_progress=lambda index, total, step: _emit_progress(index, total, labels[step]),
     )
+    template_saved_info: dict[str, Any] | None = None
+    if use_template:
+        try:
+            template_saved_info = save_template_from_prefix(
+                prefix,
+                PORT86_TEMPLATES_DIR,
+                tkey,
+                {
+                    "wine_root": str(wine_root),
+                    "preset": effective_preset,
+                    "font_mode": effective_mode,
+                    "font_smooth": font_smooth,
+                    "cjk_fonts": bool(cjk_fonts),
+                    "dpi": dpi or 96,
+                    "no_winetricks": bool(no_winetricks),
+                },
+            )
+        except Exception:
+            template_saved_info = None
     _emit_progress(6, 6, "Prefix initialization complete")
     summary = _inspect_single_prefix(prefix)
     wt_res = observations.get("winetricks")
@@ -5691,6 +5760,9 @@ def _init_prefix_impl(
         "winetricks": wt_res,
         "wow64": observations.get("wow64_probe"),
         "vc_runtime": observations.get("vc_runtime"),
+        "template_hit": False,
+        "template_key": tkey,
+        "template_saved": template_saved_info,
     }
 
 
@@ -5740,12 +5812,34 @@ def cmd_prefix(args: argparse.Namespace) -> int:
             dpi=args.dpi,
             preset=args.preset,
             no_winetricks=args.no_winetricks,
+            use_template=not bool(getattr(args, "no_template", False)),
         )
         if args.json:
             print(json.dumps(res, indent=2, ensure_ascii=False))
         else:
             print(f"Initialized prefix: {prefix}")
         return 0 if res.get("ok", True) else 1
+
+    if sub == "template":
+        if getattr(args, "clean", False):
+            removed = clean_templates(PORT86_TEMPLATES_DIR)
+            payload = {
+                "ok": True,
+                "templates_dir": str(PORT86_TEMPLATES_DIR),
+                "removed": removed,
+                "templates": [],
+            }
+        else:
+            payload = {
+                "ok": True,
+                "templates_dir": str(PORT86_TEMPLATES_DIR),
+                "templates": list_templates(PORT86_TEMPLATES_DIR),
+            }
+        if args.json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            print(f"Templates dir: {PORT86_TEMPLATES_DIR} ({len(payload['templates'])} template(s))")
+        return 0
 
     if sub == "cjk-fonts":
         mode, root, wine_root, cx_bottle, cx_app = _resolve_prefix_or_crossover(args)
@@ -6481,13 +6575,19 @@ def build_parser() -> argparse.ArgumentParser:
     px_init.add_argument("--dpi", type=int, choices=(96, 120, 144, 192), help="Set Wine DPI (LogPixels)")
     px_init.add_argument(
         "--preset",
-        choices=("none", "standard", "app", "game"),
+        choices=("none", "standard", "app", "game", "galgame", "media"),
         default="standard",
         help="Winetricks & font preset (default: standard six-library runtime base)",
     )
     px_init.add_argument("--no-winetricks", action="store_true", help="Skip external winetricks verbs even if preset is app/game")
+    px_init.add_argument("--no-template", action="store_true", help="Bypass APFS container template cache and initialize from scratch")
     px_init.add_argument("--json", action="store_true", help="Emit JSON output")
     px_init.set_defaults(func=cmd_prefix)
+
+    px_tpl = px_sub.add_parser("template", help="Inspect or clean APFS container base templates")
+    px_tpl.add_argument("--clean", action="store_true", help="Remove all cached APFS container templates")
+    px_tpl.add_argument("--json", action="store_true", help="Emit JSON output")
+    px_tpl.set_defaults(func=cmd_prefix)
 
     px_cjk = px_sub.add_parser(
         "cjk-fonts",
@@ -6603,7 +6703,11 @@ def build_parser() -> argparse.ArgumentParser:
     px_wt = px_sub.add_parser("winetricks", help="Provision winetricks and silently apply presets or verbs")
     px_wt.add_argument("--prefix", help="Standalone Wine prefix directory")
     px_wt.add_argument("--wine", help="Standalone Wine root, .app bundle, or 'auto'")
-    px_wt.add_argument("--preset", choices=("none", "standard", "app", "game"), help="Preset ('standard', 'app', or 'game')")
+    px_wt.add_argument(
+        "--preset",
+        choices=("none", "standard", "app", "game", "galgame", "media"),
+        help="Preset ('standard', 'app', 'game', 'galgame', or 'media')",
+    )
     px_wt.add_argument("--verbs", nargs="*", help="Explicit winetricks verbs (e.g. vcrun2022 d3dcompiler_47)")
     px_wt.add_argument("--force", action="store_true", help="Re-run even if already recorded in prefix metadata")
     px_wt.add_argument("--ensure-only", action="store_true", help="Locate or download winetricks script without running verbs")

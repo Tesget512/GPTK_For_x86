@@ -16,6 +16,39 @@ STANDARD_VERBS = (
     "faudio",
 )
 
+EXTENDED_WINETRICKS_PRESETS: Dict[str, Tuple[str, ...]] = {
+    "standard": STANDARD_VERBS,
+    "game": ("vcrun2022", "d3dcompiler_47", "d3dcompiler_43", "xinput"),
+    "galgame": ("vcrun2022", "d3dcompiler_47", "quartz", "lavfilters", "cjkfonts"),
+    "app": ("vcrun2022", "riched20", "gdiplus", "corefonts"),
+    "media": ("mf", "quartz", "lavfilters", "faudio"),
+}
+
+
+def read_installed_verbs(
+    prefix_root: pathlib.Path | str,
+    recorded: Iterable[str] = (),
+) -> Tuple[str, ...]:
+    """Merge metadata-recorded verbs and live prefix winetricks.log entries."""
+
+    seen: set[str] = set()
+    merged: List[str] = []
+    for verb in recorded:
+        clean = verb.strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            merged.append(clean)
+    log_path = pathlib.Path(prefix_root).expanduser() / "winetricks.log"
+    if log_path.is_file():
+        try:
+            for raw_line in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                clean = raw_line.strip()
+                if clean and not clean.startswith("#") and clean not in seen:
+                    seen.add(clean)
+                    merged.append(clean)
+        except OSError:
+            pass
+    return tuple(merged)
 Runner = Callable[[Sequence[str], MutableMapping[str, str], float], Tuple[int, str]]
 
 
