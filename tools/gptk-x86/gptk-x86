@@ -57,7 +57,7 @@ from port86_core.winetricks import (
 )
 
 TOOL_VERSION = "0.1.0-x86"
-AIRCONV_VERSION = 137
+AIRCONV_VERSION = 149
 SHADER_CACHE_DB = f"shaders_310.v{AIRCONV_VERSION}.db"
 PIPELINE_ARCHIVE_PREFIX = f"pipelines_310_v{AIRCONV_VERSION}_"
 
