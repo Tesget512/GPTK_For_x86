@@ -12,6 +12,18 @@
 
 ## Log Entries
 
+### 2026-12-06 P0 止损回滚 (v137 `10e96f7a`)、DailyApps Steam 修复与 3132990 实机验收
+- **根因止损与引擎回滚**：`e5f103e1`（`AIRCONV v149`）合入的 500 个上游提交触发确定性 `MTLCompilerService` SIGSEGV（`libSC.dylib SC_SCCGCM::RebuildUseVector`）、15 线程 `MTLCompilerScheduler`/`MTLBinaryArchive_Serialize` 死锁与 4x 可写驻留膨胀（`459W -> 1899W`）。已在 `engine/mullion` 创建归档分支 `archive/upstream-v149-e5f103e1` 保留现场，将 `x86-d3dmetal` 干净回滚至 `10e96f7a`（`AIRCONV_VERSION=137`）并通过 `--force-with-lease` 同步到 `fork/x86-d3dmetal`（未触碰上游 `origin`）。
+- **运行时、CLI 与应用重打**：将 `tools/gptk-x86/gptk-x86` 的 `AIRCONV_VERSION` 回调至 `137`（commit `68cdce5`），Python 单测 **91/91 OK（68.907 s）**。重编并校验 `build/runtime/`、`build/runner/` 与 `/Applications/Port86.app`（`build/dist/Port86-v0.1.0-preview-macos-x86_64.zip` SHA-256 `ed5e1e0ec34a9d7c3828f752f18511b643eb9dfac26e7c915165a83835dabdbc`），9 个运行时二进制 SHA-256 与 `build/runtime/runtime-sha256.txt` 完全一致（`winemetal.so`: `7aabce09...`, `d3d12core.dll`: `8014f331...`, `d3d11.dll`: `c0230421...`, `dxgi.dll`: `f5e1e905...`），`codesign --verify --deep --strict` 通过，`PYC_COUNT=0`。
+- **DailyApps 容器切换到开源 WineCX 26.3 与 Steam 根因修复**：
+  - 终止挂起进程并将 `DailyApps/.port86-prefix.json` 与 `library.json` 统一切换至开源 `Engines/winecx-26.3-r35/engine`（`PORT86_CEF_MODE=in-process-gpu`、`msync=true`），同步 v137 Mullion DLL 与 WineCX 兼容 32/64 位 `winmm` 代理，隔离 34 个 Wine 11.21 残留 builtin DLL 与 20 个 Wine 11.21 WinRT `ActivatableClassId` 注册表项。
+  - 通过二分定位确诊 `DailyApps` Steam 停在 `CreateResponse: handle:65536` 的根本原因：Wine 11.21 曾把 `system.reg` 的 `[Software\Microsoft\Windows NT\CurrentVersion\Fonts]` 改写为 `Z:\...` 并遗漏了 `Tahoma`/`Arial`/`Microsoft Sans Serif` 等 33 项核心系统字体注册，导致 `steamwebhelper.exe`（CEF）解析系统字体回退时触发 578 层 `uisettings2_get_TextScaleFactor` 递归栈溢出（`EXCEPTION_STACK_OVERFLOW`）。补齐 33 项指向 macOS `/System/Library/Fonts/Supplemental/` 与开源 `winecx-26.3-r35/engine/share/wine/fonts/` 的字体注册（零 CrossOver 路径）后，Steam 在 11 秒完成 `FirstPaint` 且 `stack_overflow=False`，自动登录 `Tesget` 账号，库界面完整非黑屏（证据：`thumbs-1280/p0-dailyapps-steam-lib-1280.jpg`）。
+- **3132990（黑神话：悟空 性能测试工具 `-dx12`）实机 3D 验收**：
+  - 确认 `DailyApps` 内已完整存在 8.37 GB（`SizeOnDisk=8365222843`, `StateFlags=4`, `buildid=15365379`）安装，无需重复迁移。
+  - 在 `DailyApps`（`winecx-26.3-r35` + `v137` `10e96f7a`）下完成首次着色器编译，依次进入 3D 主菜单（`2048x1152`，Metal HUD **93.08-160.55 FPS**，`GPU 5.45-9.83 ms`，`VRAM 1837/12272 MB (Non-UMA)`，`Res Batched(232W+44R/11H)`）与实时 3D 性能测试飞越场景（游戏内 **23 FPS**，Metal HUD **17.31 FPS**，`Metal: 4.66 GB`，`VRAM 4442/12272 MB`，`Res Batched(453W+90R/32H)`，实景溪流/木桥/岩壁/植被渲染清晰）。
+  - 全程前后 `recoveryCount=0`，退出后 `RESIDUAL_PROCESSES=NONE`。证据归档于 `build/suites/black_myth_3132990/thumbs-1280/p0-dailyapps-wukong-v137-3d-{title,bench}-1280.jpg`。
+- **临时容器清理与宿主完整性**：删除旧临时测试容器 `cxbottle-wukong-v135`（16 GB）、`winecx-prefix`（13 GB）、`winecx-standalone-prefix`（16 GB），释放约 45 GB 磁盘空间（`build/suites/black_myth_3132990/` 降至 3.8 GB）；`/Applications/CrossOver.app` 与 `/Applications/Port86.app` 均通过 `codesign --verify --deep --strict`。
+
 ### 2026-12-04 Port86 Stage 2/3：可信开箱、Steam 生命周期与 CUA 发布验收
 - **统一任务与状态**：新增 `OperationCenter` 的容器初始化、克隆、Steam 安装/启动/同步、运行库与转译层任务事件，界面持续展示阶段、百分比、详情、取消与失败恢复；`ResourceState` 和 `OnboardingState` 消除首屏“0 项/无引擎”闪烁，干净数据根可完成导入 Wine → 一键标准容器 → 空游戏库。
 - **对象模型与减负**：`ProductID`/`ContainerID`/`ContainerRecord` 与兼容的 `LibraryItem` 映射落地；Steam 作为普通库卡片，三页壳保持 Library/Containers/Settings，高级 Win 版本、DPI、字体、盘符、DLL/Winetricks 收进容器折叠区。
