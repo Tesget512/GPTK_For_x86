@@ -44,7 +44,7 @@ from port86_core.steam_policy import CefMode
 from port86_core.winetricks import STANDARD_VERBS, winetricks_environment
 
 TOOL_VERSION = "0.1.0-x86"
-AIRCONV_VERSION = 135
+AIRCONV_VERSION = 137
 SHADER_CACHE_DB = f"shaders_310.v{AIRCONV_VERSION}.db"
 PIPELINE_ARCHIVE_PREFIX = f"pipelines_310_v{AIRCONV_VERSION}_"
 
