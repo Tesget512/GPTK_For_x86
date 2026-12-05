@@ -105,6 +105,43 @@ class SteamWinMMProxyTests(unittest.TestCase):
                 b"wine-winmm-64",
             )
 
+    def test_upgrading_proxy_preserves_original_wine_dll_without_forwarder_loop(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            prefix, proxy64, proxy32 = self._fixture(td)
+            proxy64.write_bytes(b"port86-proxy64-v1\x00winmm_orig.CloseDriver\x00")
+            proxy32.write_bytes(b"port86-proxy32-v1\x00winmm_orig.CloseDriver\x00")
+            SteamWinMMProxy(prefix=prefix, proxy64=proxy64, proxy32=proxy32).install()
+
+            proxy64_v2 = pathlib.Path(td) / "winmm-proxy64-v2.dll"
+            proxy32_v2 = pathlib.Path(td) / "winmm-proxy32-v2.dll"
+            proxy64_v2.write_bytes(b"port86-proxy64-v2\x00winmm_orig.CloseDriver\x00")
+            proxy32_v2.write_bytes(b"port86-proxy32-v2\x00winmm_orig.CloseDriver\x00")
+
+            result = SteamWinMMProxy(
+                prefix=prefix,
+                proxy64=proxy64_v2,
+                proxy32=proxy32_v2,
+            ).install()
+            self.assertTrue(result["changed"])
+            system32 = prefix / "drive_c/windows/system32"
+            syswow64 = prefix / "drive_c/windows/syswow64"
+            self.assertEqual((system32 / "winmm_orig.dll").read_bytes(), b"wine-winmm-64")
+            self.assertEqual((syswow64 / "winmm_orig.dll").read_bytes(), b"wine-winmm-32")
+            self.assertEqual((system32 / "winmm.dll").read_bytes(), proxy64_v2.read_bytes())
+            self.assertEqual((syswow64 / "winmm.dll").read_bytes(), proxy32_v2.read_bytes())
+
+    def test_rejects_corrupted_winmm_orig_forwarder_loop(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            prefix, proxy64, proxy32 = self._fixture(td)
+            system32 = prefix / "drive_c/windows/system32"
+            (system32 / "winmm_orig.dll").write_bytes(b"bad\x00winmm_orig.CloseDriver\x00")
+            with self.assertRaises(RuntimeError):
+                SteamWinMMProxy(
+                    prefix=prefix,
+                    proxy64=proxy64,
+                    proxy32=proxy32,
+                ).install()
+
 
 if __name__ == "__main__":
     unittest.main()

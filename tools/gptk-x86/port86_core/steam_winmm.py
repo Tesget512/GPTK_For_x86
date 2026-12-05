@@ -21,6 +21,14 @@ def _sha256(path: pathlib.Path) -> str:
     return digest.hexdigest()
 
 
+def _looks_like_winmm_proxy(path: pathlib.Path) -> bool:
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return False
+    return b"winmm_orig.CloseDriver" in data
+
+
 def _atomic_copy(source: pathlib.Path, destination: pathlib.Path) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     fd, temporary = tempfile.mkstemp(
@@ -109,17 +117,22 @@ class SteamWinMMProxy:
                 raise RuntimeError(f"missing {arch}-bit winmm proxy: {proxy}")
             original = target.with_name("winmm_orig.dll")
             proxy_hash = _sha256(proxy)
-            target_is_proxy = _sha256(target) == proxy_hash
-            if target_is_proxy and not original.is_file():
+            target_is_current_proxy = _sha256(target) == proxy_hash
+            target_is_any_proxy = target_is_current_proxy or _looks_like_winmm_proxy(target)
+            if target_is_any_proxy and not original.is_file():
                 raise RuntimeError(
                     f"{target} is already a Port86 proxy but {original} is missing"
                 )
-            planned.append((arch, target, proxy, proxy_hash, target_is_proxy))
-        for arch, target, proxy, proxy_hash, target_is_proxy in planned:
+            if original.is_file() and _looks_like_winmm_proxy(original):
+                raise RuntimeError(
+                    f"{original} is corrupted (contains winmm_orig forwarder loop); restore genuine Wine winmm.dll"
+                )
+            planned.append((arch, target, proxy, proxy_hash, target_is_current_proxy, target_is_any_proxy))
+        for arch, target, proxy, proxy_hash, target_is_current_proxy, target_is_any_proxy in planned:
             original = target.with_name("winmm_orig.dll")
             hashes[arch] = proxy_hash
-            if not target_is_proxy or not original.is_file():
-                if not target_is_proxy:
+            if not target_is_current_proxy or not original.is_file():
+                if not target_is_any_proxy:
                     _atomic_copy(target, original)
                 _atomic_copy(proxy, target)
                 changed = True

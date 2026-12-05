@@ -233,7 +233,7 @@ static BOOL install_inline_hook(HMODULE kernelbase, const char *name,
     return FALSE;
   }
   for (SIZE_T index = 8; index < patch_size; ++index) {
-    if (current[index] != 0xCC) {
+    if (current[index] != 0xCC && current[index] != 0x90) {
       *failure = L"padding-mismatch";
       return FALSE;
     }

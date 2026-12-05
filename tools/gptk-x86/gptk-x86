@@ -89,11 +89,45 @@ PORT86_SUPPORT_DIR = Path(
 ).expanduser()
 PORT86_PREFIXES_DIR = PORT86_SUPPORT_DIR / "Prefixes"
 PORT86_ENGINES_DIR = PORT86_SUPPORT_DIR / "Engines"
+PORT86_ENGINE_META_NAME = "port86-engine.json"
+PORT86_DEFAULT_ENGINE_FILE = PORT86_SUPPORT_DIR / "default-engine.json"
 PORT86_BIN_DIR = PORT86_SUPPORT_DIR / "bin"
 PORT86_FONTS_CACHE_DIR = PORT86_SUPPORT_DIR / "FontsCache"
 PORT86_WINETRICKS_CACHE_DIR = PORT86_SUPPORT_DIR / "WinetricksCache"
 WINETRICKS_RAW_URL = "https://raw.githubusercontent.com/Winetricks/winetricks/master/src/winetricks"
 DEFAULT_CLASH_PROXY = "http://127.0.0.1:7890"
+
+WINECX_CATALOG: tuple[dict[str, Any], ...] = (
+    {
+        "id": "winecx-26.3-r35",
+        "flavor": "winecx",
+        "name": "WineCX 26.3 (CrossOver-FOSS)",
+        "version": "11.0-cx26.3-r35",
+        "tag": "engine-wine-11.0-20261114T185735Z-fiber-mirror-switch",
+        "license": "LGPL-2.1+",
+        "recommended": True,
+        "arch": "x86_64",
+        "url": (
+            "https://github.com/gauthierpiarrette/highball-engine/releases/download/"
+            "engine-wine-11.0-20261114T185735Z-fiber-mirror-switch/"
+            "engine-wine-11.0-20261114T185735Z-fiber-mirror-switch.tar.gz"
+        ),
+        "sha256": "ee1609f037b77d9a1896f3444c7d939ce91f39c81ffa729fdf4d6bdddb34af89",
+        "size": 335457194,
+        "frameworks_url": (
+            "https://github.com/Sikarugir-App/Template/releases/download/"
+            "v1.0/Template-1.0.11.tar.xz"
+        ),
+        "frameworks_sha256": "9fa15479e7ff6abd99c1d07be285fb95f41fc6991586502427152b1f7d6ccb8a",
+        "frameworks_size": 84533420,
+        "frameworks_subpath": "Template-1.0.11.app/Contents/Frameworks",
+        "frameworks_strip_components": 3,
+        "summary": (
+            "Open-source CrossOver 26.3 Wine 11.0 (LGPL-2.1+) with native Steam cross-process "
+            "rendering and Denuvo direct-syscall compatibility."
+        ),
+    },
+)
 
 KNOWN_PROTECTED_APPS = (
     Path("/Applications/CrossOver.app"),
@@ -349,6 +383,15 @@ def normalize_wine_root(raw: str | Path) -> Path:
         res_wine = p / "Contents" / "Resources" / "wine"
         if res_wine.is_dir():
             return res_wine.resolve()
+    if not (p / "lib" / "wine").is_dir():
+        for sub in (
+            p / "engine",
+            p / "wswine.bundle",
+            p / "Contents" / "Resources" / "wine",
+            p / "Contents" / "SharedSupport" / "wine",
+        ):
+            if (sub / "lib" / "wine").is_dir():
+                return sub.resolve()
     return p
 
 
@@ -383,9 +426,120 @@ def _wine_app_version(app: Path) -> str:
         return "unknown"
 
 
+def _read_engine_meta(wine_root: Path) -> dict[str, Any]:
+    for cand in (wine_root / PORT86_ENGINE_META_NAME, wine_root.parent / PORT86_ENGINE_META_NAME):
+        if cand.is_file():
+            try:
+                data = json.loads(cand.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+    return {}
+
+
+def _wine_frameworks_dir(wine_root: Path) -> Path | None:
+    for cand in (
+        wine_root.parent / "frameworks",
+        wine_root / "frameworks",
+        wine_root.parent.parent / "Frameworks",
+    ):
+        if cand.is_dir():
+            try:
+                if any(cand.iterdir()):
+                    return cand.resolve()
+            except OSError:
+                pass
+    return None
+
+
+def _apply_wine_frameworks_env(
+    wine_root: Path,
+    env: dict[str, str],
+    dyld_paths: list[str],
+) -> list[str]:
+    added_keys: list[str] = []
+    fw_dir = _wine_frameworks_dir(wine_root)
+    if fw_dir is None:
+        return added_keys
+    gst_lib = fw_dir / "GStreamer.framework" / "Versions" / "1.0" / "lib"
+    for p in (fw_dir, gst_lib):
+        if p.is_dir() and str(p) not in dyld_paths:
+            dyld_paths.append(str(p))
+    fw_parts = [str(fw_dir)]
+    for item in env.get("DYLD_FALLBACK_FRAMEWORK_PATH", "").split(":"):
+        if item and item not in fw_parts:
+            fw_parts.append(item)
+    env["DYLD_FALLBACK_FRAMEWORK_PATH"] = ":".join(fw_parts)
+    added_keys.append("DYLD_FALLBACK_FRAMEWORK_PATH")
+    gst_plugins = gst_lib / "gstreamer-1.0"
+    if gst_plugins.is_dir() and "GST_PLUGIN_PATH" not in env:
+        env["GST_PLUGIN_PATH"] = str(gst_plugins)
+        added_keys.append("GST_PLUGIN_PATH")
+    return added_keys
+
+
+def _classify_wine_engine(
+    wine_root: Path,
+    name: str,
+    app_path: Path | None,
+    meta: dict[str, Any],
+) -> str:
+    explicit = str(meta.get("flavor") or "").strip().lower()
+    if explicit in ("winecx", "gcenx", "custom"):
+        return explicit
+    hay = " ".join(
+        x for x in (name, str(wine_root), str(app_path) if app_path else "") if x
+    ).lower()
+    if any(tok in hay for tok in ("winecx", "crossover-foss", "crossover26", "ws12winecx", "ws11winecx")):
+        return "winecx"
+    if any(tok in hay for tok in ("wine staging", "wine devel", "wine stable", "gcenx", "wine-staging", "wine-devel")):
+        return "gcenx"
+    if app_path is not None and app_path.suffix == ".app":
+        return "gcenx"
+    return "custom"
+
+
+def get_default_wine_root() -> str | None:
+    if not PORT86_DEFAULT_ENGINE_FILE.is_file():
+        return None
+    try:
+        data = json.loads(PORT86_DEFAULT_ENGINE_FILE.read_text(encoding="utf-8"))
+        raw = str(data.get("wine_root") or "").strip()
+        if not raw:
+            return None
+        resolved = normalize_wine_root(raw)
+        if (resolved / "lib" / "wine").is_dir() and find_wine_executable(resolved) is not None:
+            return str(resolved)
+    except Exception:
+        return None
+    return None
+
+
+def set_default_wine_root(wine_root: str | None) -> str | None:
+    if wine_root is None or not str(wine_root).strip():
+        if PORT86_DEFAULT_ENGINE_FILE.exists():
+            PORT86_DEFAULT_ENGINE_FILE.unlink()
+        return None
+    resolved = normalize_wine_root(wine_root)
+    assert_not_protected_app(resolved)
+    if is_crossover_wine_tree(resolved):
+        fail("CrossOver commercial bundle cannot be set as a standalone Wine engine")
+    if not (resolved / "lib" / "wine").is_dir() or find_wine_executable(resolved) is None:
+        fail(f"'{resolved}' is not a valid standalone Wine root")
+    PORT86_SUPPORT_DIR.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "wine_root": str(resolved),
+        "updated_at": int(time.time()),
+    }
+    PORT86_DEFAULT_ENGINE_FILE.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return str(resolved)
+
+
 def discover_standalone_wines() -> list[dict[str, Any]]:
     engines: list[dict[str, Any]] = []
     seen_roots: set[str] = set()
+    default_root = get_default_wine_root()
 
     def _add_engine(name: str, app_path: Path | None, wroot: Path, source: str, version: str) -> None:
         wroot_res = wroot.resolve()
@@ -398,15 +552,27 @@ def discover_standalone_wines() -> list[dict[str, Any]]:
         if runner is None:
             return
         seen_roots.add(key)
+        meta = _read_engine_meta(wroot_res)
+        display_name = str(meta.get("display_name") or meta.get("name") or name)
+        effective_version = str(meta.get("version") or version)
+        flavor = _classify_wine_engine(wroot_res, display_name, app_path, meta)
+        fw_dir = _wine_frameworks_dir(wroot_res)
         engines.append({
-            "name": name,
+            "name": display_name,
             "app_path": str(app_path.resolve()) if app_path else None,
             "wine_root": key,
             "runner": str(runner.resolve()),
-            "version": version,
+            "version": effective_version,
             "has_wineserver": (wroot_res / "bin" / "wineserver").is_file(),
             "has_unix_libs": (wroot_res / "lib" / "wine" / "x86_64-unix" / "ntdll.so").is_file(),
             "source": source,
+            "flavor": flavor,
+            "recommended": flavor == "winecx",
+            "is_default": default_root is not None and key == default_root,
+            "frameworks_dir": str(fw_dir) if fw_dir else None,
+            "license": meta.get("license"),
+            "sha256": meta.get("sha256"),
+            "engine_id": meta.get("id"),
         })
 
     if PORT86_ENGINES_DIR.is_dir():
@@ -425,6 +591,12 @@ def discover_standalone_wines() -> list[dict[str, Any]]:
             if (entry / "Contents" / "Resources" / "wine" / "lib" / "wine").is_dir():
                 wroot = entry / "Contents" / "Resources" / "wine"
                 _add_engine(entry.name, entry, wroot, "port86-engines", entry.name)
+                continue
+            if (entry / "engine" / "lib" / "wine").is_dir():
+                _add_engine(entry.name, None, entry / "engine", "port86-engines", entry.name)
+                continue
+            if (entry / "wswine.bundle" / "lib" / "wine").is_dir():
+                _add_engine(entry.name, None, entry / "wswine.bundle", "port86-engines", entry.name)
                 continue
             nested_apps = sorted(entry.glob("*.app"), key=lambda p: p.name.lower())
             matched_app = False
@@ -464,6 +636,14 @@ def discover_standalone_wines() -> list[dict[str, Any]]:
         cand_root = Path(found).resolve().parent.parent
         _add_engine(cand_root.name, None, cand_root, "path", "system")
 
+    engines.sort(
+        key=lambda e: (
+            0 if e.get("is_default") else 1,
+            0 if e.get("flavor") == "winecx" else 1,
+            0 if e.get("source") == "port86-engines" else 1,
+            str(e.get("name", "")).lower(),
+        )
+    )
     return engines
 
 
@@ -2551,6 +2731,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         for cand_dyld in (wine_lib_dir / "x86_64-unix", effective_wine_root / "lib"):
             if (cand_dyld.is_dir() or args.dry_run) and str(cand_dyld) not in dyld_paths:
                 dyld_paths.append(str(cand_dyld))
+        fw_env_keys = _apply_wine_frameworks_env(wine_root, env, dyld_paths)
+        for key in fw_env_keys:
+            if key not in layer_env_keys:
+                layer_env_keys.append(key)
         prev_dyld = env.get("DYLD_FALLBACK_LIBRARY_PATH", "")
         if prev_dyld:
             for item in prev_dyld.split(":"):
@@ -2984,7 +3168,9 @@ def cmd_wines(args: argparse.Namespace) -> int:
     payload = {
         "tool_version": TOOL_VERSION,
         "airconv_version": AIRCONV_VERSION,
+        "default_wine_root": get_default_wine_root(),
         "wine_engines": engines,
+        "recommended_catalog": list(WINECX_CATALOG),
         "abi_note": (
             "winemetal.so exports ___wine_unix_call_funcs / ___wine_unix_call_wow64_funcs and imports "
             "@rpath/ntdll.so (_NtClose, _NtDuplicateObject, _NtSetEvent) plus @rpath/winemac.so, "
@@ -3001,8 +3187,209 @@ def cmd_wines(args: argparse.Namespace) -> int:
     print(f"Standalone Wine Engines ({len(engines)}):")
     for w in engines:
         unix_status = "unixlib OK" if w["has_unix_libs"] else "missing x86_64-unix/ntdll.so"
-        print(f"  - {w['name']} (v{w['version']}, {w['source']}): {w['wine_root']} [{unix_status}]")
+        tags = [w.get("flavor", "custom")]
+        if w.get("is_default"):
+            tags.append("default")
+        if w.get("frameworks_dir"):
+            tags.append("frameworks")
+        print(f"  - {w['name']} (v{w['version']}, {', '.join(tags)}, {w['source']}): {w['wine_root']} [{unix_status}]")
     return 0
+
+
+def _validate_tar_paths(archive: Path) -> None:
+    with tarfile.open(archive, "r:*") as tf:
+        for member in tf.getmembers():
+            raw = member.name
+            if raw.startswith("/") or ".." in Path(raw).parts:
+                fail(f"refusing unsafe tar member path '{raw}'")
+            if member.isdev():
+                fail(f"refusing device node in tar archive '{raw}'")
+            if member.issym() and member.linkname.startswith("/"):
+                fail(f"refusing absolute symlink in tar archive '{raw}' -> '{member.linkname}'")
+
+
+def _extract_tar_native(
+    archive: Path,
+    dest: Path,
+    *,
+    subpath: str | None = None,
+    strip_components: int = 0,
+) -> None:
+    _validate_tar_paths(archive)
+    dest.mkdir(parents=True, exist_ok=True)
+    cmd = ["/usr/bin/tar", "-xf", str(archive), "-C", str(dest)]
+    if strip_components > 0:
+        cmd.append(f"--strip-components={strip_components}")
+    if subpath:
+        cmd.append(subpath)
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        fail(f"tar extraction failed for '{archive.name}': {res.stderr.strip()}")
+
+
+def _lookup_winecx_spec(engine_id: str | None = None) -> dict[str, Any]:
+    if not engine_id:
+        return dict(WINECX_CATALOG[0])
+    for item in WINECX_CATALOG:
+        if item["id"] == engine_id:
+            return dict(item)
+    fail(f"unknown WineCX catalog id '{engine_id}' (available: {', '.join(i['id'] for i in WINECX_CATALOG)})")
+    raise AssertionError("unreachable")
+
+
+def install_winecx_engine(
+    engine_id: str | None = None,
+    *,
+    archive: Path | None = None,
+    frameworks_archive: Path | None = None,
+    set_default: bool = True,
+    skip_frameworks: bool = False,
+) -> dict[str, Any]:
+    spec = _lookup_winecx_spec(engine_id)
+    PORT86_ENGINES_DIR.mkdir(parents=True, exist_ok=True)
+    dest_bundle = PORT86_ENGINES_DIR / spec["id"]
+    assert_not_protected_app(dest_bundle)
+    staging = Path(tempfile.mkdtemp(prefix=f".staging-{spec['id']}-", dir=str(PORT86_ENGINES_DIR)))
+    try:
+        if archive is not None:
+            engine_tar = archive.expanduser().resolve()
+            if not engine_tar.is_file():
+                fail(f"WineCX archive not found: '{engine_tar}'")
+        else:
+            _emit_progress(1, 5, f"Downloading {spec['name']}...")
+            engine_tar = staging / f"{spec['id']}.tar.gz"
+            _download_url(spec["url"], engine_tar)
+
+        _emit_progress(2, 5, "Verifying WineCX SHA-256...")
+        got_sha = sha256_file(engine_tar)
+        expected_sha = str(spec["sha256"]).lower()
+        if got_sha.lower() != expected_sha:
+            fail(f"WineCX SHA-256 mismatch: expected {expected_sha}, got {got_sha}")
+
+        bundle_stage = staging / "bundle"
+        bundle_stage.mkdir(parents=True, exist_ok=True)
+        _emit_progress(3, 5, "Extracting WineCX engine...")
+        _extract_tar_native(engine_tar, bundle_stage)
+
+        engine_root_stage = bundle_stage / "engine"
+        if not (engine_root_stage / "lib" / "wine").is_dir() or find_wine_executable(engine_root_stage) is None:
+            fail("extracted WineCX archive does not contain a valid engine/bin/wine + engine/lib/wine tree")
+
+        fw_sha_verified: str | None = None
+        if not skip_frameworks and spec.get("frameworks_url"):
+            if frameworks_archive is not None:
+                fw_tar = frameworks_archive.expanduser().resolve()
+                if not fw_tar.is_file():
+                    fail(f"Frameworks archive not found: '{fw_tar}'")
+            else:
+                _emit_progress(4, 5, "Downloading WineCX runtime Frameworks...")
+                fw_tar = staging / "frameworks.tar.xz"
+                _download_url(spec["frameworks_url"], fw_tar)
+            got_fw_sha = sha256_file(fw_tar)
+            expected_fw_sha = str(spec["frameworks_sha256"]).lower()
+            if got_fw_sha.lower() != expected_fw_sha:
+                fail(f"Frameworks SHA-256 mismatch: expected {expected_fw_sha}, got {got_fw_sha}")
+            fw_sha_verified = got_fw_sha
+            fw_dest = bundle_stage / "frameworks"
+            _extract_tar_native(
+                fw_tar,
+                fw_dest,
+                subpath=spec.get("frameworks_subpath"),
+                strip_components=int(spec.get("frameworks_strip_components", 0)),
+            )
+
+        meta = {
+            "flavor": "winecx",
+            "id": spec["id"],
+            "display_name": spec["name"],
+            "version": spec["version"],
+            "tag": spec.get("tag"),
+            "license": spec.get("license", "LGPL-2.1+"),
+            "source_url": spec["url"],
+            "sha256": got_sha,
+            "frameworks_url": spec.get("frameworks_url") if fw_sha_verified else None,
+            "frameworks_sha256": fw_sha_verified,
+            "wine_subdir": "engine",
+            "frameworks_subdir": "frameworks" if fw_sha_verified else None,
+            "installed_at": int(time.time()),
+        }
+        (bundle_stage / PORT86_ENGINE_META_NAME).write_text(
+            json.dumps(meta, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            ["/usr/bin/xattr", "-dr", "com.apple.quarantine", str(bundle_stage)],
+            capture_output=True,
+            text=True,
+        )
+
+        _emit_progress(5, 5, f"Installing {spec['name']}...")
+        if dest_bundle.exists() or dest_bundle.is_symlink():
+            safe_remove_tree(dest_bundle)
+        bundle_stage.rename(dest_bundle)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+
+    installed_wine_root = (dest_bundle / "engine").resolve()
+    if set_default:
+        set_default_wine_root(str(installed_wine_root))
+    return {
+        "ok": True,
+        "id": spec["id"],
+        "name": spec["name"],
+        "flavor": "winecx",
+        "version": spec["version"],
+        "bundle_dir": str(dest_bundle.resolve()),
+        "wine_root": str(installed_wine_root),
+        "frameworks_dir": str((dest_bundle / "frameworks").resolve()) if (dest_bundle / "frameworks").is_dir() else None,
+        "sha256": got_sha,
+        "frameworks_sha256": fw_sha_verified,
+        "is_default": get_default_wine_root() == str(installed_wine_root),
+    }
+
+
+def cmd_engines(args: argparse.Namespace) -> int:
+    sub = args.engines_cmd
+    if sub == "list":
+        return cmd_wines(args)
+    if sub == "catalog":
+        payload = {
+            "tool_version": TOOL_VERSION,
+            "engines_dir": str(PORT86_ENGINES_DIR),
+            "default_wine_root": get_default_wine_root(),
+            "catalog": list(WINECX_CATALOG),
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            for item in WINECX_CATALOG:
+                print(f"- {item['id']}: {item['name']} ({item['license']}) sha256={item['sha256']}")
+        return 0
+    if sub == "set-default":
+        target = None if getattr(args, "clear", False) else args.wine_root
+        saved = set_default_wine_root(target)
+        payload = {"ok": True, "default_wine_root": saved}
+        if args.json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            print(f"Default Wine engine: {saved or '(cleared)'}")
+        return 0
+    if sub == "install-winecx":
+        result = install_winecx_engine(
+            getattr(args, "id", None),
+            archive=Path(args.archive) if getattr(args, "archive", None) else None,
+            frameworks_archive=Path(args.frameworks_archive) if getattr(args, "frameworks_archive", None) else None,
+            set_default=not getattr(args, "no_default", False),
+            skip_frameworks=bool(getattr(args, "skip_frameworks", False)),
+        )
+        if args.json:
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+        else:
+            print(f"Installed {result['name']} -> {result['wine_root']}")
+        return 0
+    fail(f"unsupported engines subcommand '{sub}'", code=2)
+    raise AssertionError("unreachable")
 
 
 CJK_FONT_SPECS = (
@@ -3169,6 +3556,7 @@ def _prefix_base_env(wine_root: Path, prefix: Path) -> tuple[Path, Path | None, 
     if ws_path is not None:
         env["WINESERVER"] = str(ws_path)
     dyld_parts = [str(p) for p in (wine_root / "lib" / "wine" / "x86_64-unix", wine_root / "lib") if p.is_dir()]
+    _apply_wine_frameworks_env(wine_root, env, dyld_parts)
     prev_dyld = env.get("DYLD_FALLBACK_LIBRARY_PATH", "")
     for item in prev_dyld.split(":"):
         if item and item not in dyld_parts:
@@ -5964,9 +6352,35 @@ def build_parser() -> argparse.ArgumentParser:
     p_bot.add_argument("--runtime-dir", help="Override D3DMetal-x86 runtime directory")
     p_bot.set_defaults(func=cmd_bottles)
 
-    p_wines = sub.add_parser("wines", help="Detect standalone Wine builds (e.g. Gcenx Wine *.app) and inspect ABI readiness")
+    p_wines = sub.add_parser("wines", help="Detect standalone Wine builds (WineCX / Gcenx Wine *.app) and inspect ABI readiness")
     p_wines.add_argument("--json", action="store_true", help="Emit JSON output")
     p_wines.set_defaults(func=cmd_wines)
+
+    p_eng = sub.add_parser("engines", help="Manage standalone Wine engines (open-source WineCX & Gcenx) and default selection")
+    eng_sub = p_eng.add_subparsers(dest="engines_cmd", required=True)
+
+    eng_list = eng_sub.add_parser("list", help="List detected standalone Wine engines")
+    eng_list.add_argument("--json", action="store_true", help="Emit JSON output")
+    eng_list.set_defaults(func=cmd_engines)
+
+    eng_cat = eng_sub.add_parser("catalog", help="Show curated open-source WineCX release catalog with pinned SHA-256")
+    eng_cat.add_argument("--json", action="store_true", help="Emit JSON output")
+    eng_cat.set_defaults(func=cmd_engines)
+
+    eng_inst = eng_sub.add_parser("install-winecx", help="Download/verify (SHA-256) and install an open-source WineCX engine")
+    eng_inst.add_argument("--id", help="Catalog engine ID (default: winecx-26.3-r35)")
+    eng_inst.add_argument("--archive", help="Optional local WineCX .tar.gz archive (still SHA-256 verified)")
+    eng_inst.add_argument("--frameworks-archive", help="Optional local Template Frameworks .tar.xz archive (still SHA-256 verified)")
+    eng_inst.add_argument("--no-default", action="store_true", help="Do not set the newly installed engine as default")
+    eng_inst.add_argument("--skip-frameworks", action="store_true", help="Skip installing companion runtime Frameworks")
+    eng_inst.add_argument("--json", action="store_true", help="Emit JSON output")
+    eng_inst.set_defaults(func=cmd_engines)
+
+    eng_def = eng_sub.add_parser("set-default", help="Set or clear the default standalone Wine engine")
+    eng_def.add_argument("wine_root", nargs="?", help="Path to standalone Wine root or bundle directory")
+    eng_def.add_argument("--clear", action="store_true", help="Clear the saved default Wine engine")
+    eng_def.add_argument("--json", action="store_true", help="Emit JSON output")
+    eng_def.set_defaults(func=cmd_engines)
 
     p_inst = sub.add_parser("install", help="Install D3DMetal-x86 into a CrossOver bottle overlay or Wine prefix")
     p_inst.add_argument("--crossover", help="CrossOver bottle name or bottle directory path")
