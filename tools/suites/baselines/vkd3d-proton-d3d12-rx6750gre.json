@@ -288,9 +288,7 @@
   "verdict": "passed"
  },
  "test_copy_texture_ds_edge_cases": {
-  "verdict": "failed",
-  "failed": 5,
-  "first": "test_copy_texture_ds_edge_cases:436:Test 5: Test failed: Depth: expected #ababab, got #0."
+  "verdict": "passed"
  },
  "test_copy_texture_mismatch_format": {
   "verdict": "passed"
@@ -749,14 +747,10 @@
   ]
  },
  "test_instance_id_dxbc": {
-  "verdict": "failed",
-  "failed": 84,
-  "first": "test_instance_id_dxbc:9921:Test 0: Test failed: Got 0xffffffff, expected 0xfff0f0f0 at (0, 0, 0)."
+  "verdict": "passed"
  },
  "test_instance_id_dxil": {
-  "verdict": "failed",
-  "failed": 84,
-  "first": "test_instance_id_dxil:9921:Test 0: Test failed: Got 0xffffffff, expected 0xfff0f0f0 at (0, 0, 0)."
+  "verdict": "passed"
  },
  "test_integer_blending_pipeline_state": {
   "verdict": "passed"
@@ -862,9 +856,7 @@
   "verdict": "passed"
  },
  "test_null_descriptor_mismatch_type": {
-  "verdict": "failed",
-  "failed": 366,
-  "first": "test_null_descriptor_mismatch_type:1809: Test failed: Readback value [0] is: 10000000"
+  "verdict": "passed"
  },
  "test_null_descriptor_resinfo_dxbc": {
   "verdict": "passed"
@@ -1407,12 +1399,12 @@
  "test_uav_counter_null_behavior_dxbc": {
   "verdict": "failed",
   "failed": 24,
-  "first": "test_uav_counter_null_behavior_dxbc:4546: Test failed: Unexpected value 0 = 148"
+  "first": "test_uav_counter_null_behavior_dxbc:4546: Test failed: Unexpected value 0 = 195"
  },
  "test_uav_counter_null_behavior_dxil": {
   "verdict": "failed",
   "failed": 24,
-  "first": "test_uav_counter_null_behavior_dxil:4546: Test failed: Unexpected value 0 = 171"
+  "first": "test_uav_counter_null_behavior_dxil:4546: Test failed: Unexpected value 0 = 229"
  },
  "test_uav_counters": {
   "verdict": "passed"
@@ -1585,9 +1577,7 @@
   ]
  },
  "test_view_min_lod": {
-  "verdict": "failed",
-  "failed": 5,
-  "first": "test_view_min_lod:3742:Test 51: Test failed: Got 0xffffffff, expected 0x00000000 at (0, 0, 0)."
+  "verdict": "passed"
  },
  "test_vs_instance_input_nonuniform_workarounds": {
   "verdict": "passed"
