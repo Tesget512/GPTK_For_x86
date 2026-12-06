@@ -7,7 +7,7 @@
 > **三仓库协作架构**
 > - **主仓库与工具链（`GPTK_For_x86`，`GPL-3.0`）**：[github.com/Tesget512/GPTK_For_x86](https://github.com/Tesget512/GPTK_For_x86) —— 包含 `gptk-x86` 命令行工具、`gptk-x86-doctor` 硬件探针、CrossOver `CX_ROOT` 隔离覆盖层安装器、可插拔独立 Wine 启动器、L1/L2 回归探针、套件测试脚本、微基准与技术文档。
 > - **独立图形界面前端（`Port86`，`MIT`）**：[github.com/Tesget512/Port86](https://github.com/Tesget512/Port86) —— 原生 `x86_64` SwiftUI 控制中心（`Port86.app`，Bundle ID `com.tesget512.port86`），已通过 `git subtree split` 拆仓独立维护，主仓库不再保留重复代码副本。
-> - **转译引擎分支（`engine/mullion`，`LGPL-2.1`）**：[github.com/Tesget512/mullion](https://github.com/Tesget512/mullion)（`x86-d3dmetal` 分支，`2f9258cc`，Fork 自 [`dttdrv/mullion`](https://github.com/dttdrv/mullion)）—— 核心 Direct3D-to-Metal 转译 DLLs、`winemetal.so` Unix thunk 以及 `airconv` DXBC/DXIL → AIR 编译器（`AIRCONV_VERSION=137`）。
+> - **转译引擎分支（`engine/mullion`，`LGPL-2.1`）**：[github.com/Tesget512/mullion](https://github.com/Tesget512/mullion)（`x86-d3dmetal` 分支，`a9cc9e6b` / 与 `10e96f7a` 健康基线树逐字节一致，Fork 自 [`dttdrv/mullion`](https://github.com/dttdrv/mullion)）—— 核心 Direct3D-to-Metal 转译 DLLs、`winemetal.so` Unix thunk 以及 `airconv` DXBC/DXIL → AIR 编译器（`AIRCONV_VERSION=137`）。
 
 ---
 
@@ -19,11 +19,11 @@
 3. 非苹果离散 AMD 显卡（`MTLGPUFamilyMac2` + `MTLGPUFamilyMetal3`）缺少 `MTLResidencySet`、`hasUnifiedMemory`、`Metal 4` 与 `Apple9` Placement Sparse，同时存在 32 个 stage-in 属性 / 124 个标量分量上限、32 字节常量缓冲偏移对齐、逐编码器资源驻留要求及多项 AMDGPU 驱动/编译器限制。
 
 **GPTK_For_x86** 从引擎层与 Wine 宿主层协同解决上述问题：
-- **引擎层（`D3DMetal-x86`，`AIRCONV_VERSION=137` / `2f9258cc`）**：将 `Mullion` 适配至 `!Apple7` / Non-UMA / Metal 3，具备离散内存 `Private` 堆与 DS/MSAA 堆、D3D12+D3D11 `Mac2` Varying 签名投影与向量打包、`airconv` 半精度与 RX 6750 GRE 专项修复、边界计数器采样回退、MetalFX `MTLSharedEvent` 同步、Release 扩展性能 HUD，以及 `v0.2.0-preview` 核心里程碑：
+- **引擎层（`D3DMetal-x86`，`AIRCONV_VERSION=137` / `a9cc9e6b`，纯 `10e96f7a` 树）**：将 `Mullion` 适配至 `!Apple7` / Non-UMA / Metal 3，具备离散内存 `Private` 堆与 DS/MSAA 堆、D3D12+D3D11 `Mac2` Varying 签名投影与向量打包、`airconv` 半精度与 RX 6750 GRE 专项修复、边界计数器采样回退、MetalFX `MTLSharedEvent` 同步、Release 扩展性能 HUD，以及 `v0.2.0-preview` 核心里程碑：
   1. **Nanite 64 位线性纹理原子（`v137`）**：在 Non-UMA Metal 3 独显上启用 `R64_UINT` 缓冲支撑的线性原子纹理路径，打通 UE5 Nanite 渲染同时保持 `AIRCONV_VERSION=137` 二进制缓存稳定。
   2. **读写分离批量驻留（可写驻留降幅 +83.3%）**：逐编码器仅提交 `useHeaps:` 与 `writable_resources`，`readonly_resources` 改为每个命令缓冲区声明一次（开启 `MTL_DEBUG_LAYER=1` 时自动切回严格全量模式）。
   3. **Lazy-ICB Compute PSO 与 `v134`–`v135` 通用修复**：按需延迟编译 ICB Compute 管线；内置 256 线程并行 `sum_pipeline_statistics`（>4,000x 提速）、Wave 归约版 DXBC `PSInvocations`、无位置输出顶点着色器自动关闭光栅化、Metal 3.1 `globallycoherent` 原子与屏障，以及 CFG 安全的隐式 AIR SIMD 屏障。
-  4. **P2 上游精准挑拣（`fc6396fa`..`2f9258cc`）**：`MTLBinaryArchive` 直写序列化、异步 `CacheWriter` 生命周期加固、Bundle 根常量改用分配器内存、Non-UMA L1 GPU Upload Heap（`GPUUploadHeapSupported = TRUE`）、`CREATE_NOT_ZEROED` 纹理复用池（排除 `linear_atomic64` 纹理）、外部导入/别名缓冲内存屏障，以及 MetalFX 空间缩放跟随视图尺寸与显示器刷新率帧节拍（经实机 A/B 剔除在 UE5 中引发 4 次 10 秒 Present 阻塞的 `d4d4265c`）。
+  4. **P2 退化根因审计与全量回退（`a9cc9e6b` → 纯 `10e96f7a` 基线树）**：经 UE5 实机 `git bisect` 与并行静态审计，确认 `fc6396fa`..`2f9258cc` 上游挑拣集在 AMD Non-UMA Metal 3 上引入多项严重退化（`7e53e0df`+`2f9258cc` 误触 `ImportedAliases()` 永久锁存致 Present 队列 CB 暴增 5.3 倍与 0.4–0.7 FPS 卡顿、`df55102a`+`ba2aa069` Non-UMA L1 GPU Upload Heap 致 Apple Metal HUD 帧率从 18.3–19.9 FPS 腰斩至 10.8–10.9 FPS、`360b5dd7`+`9502413e` 纹理复用池回退驻留滞留与阻塞、`e6d6d21c` 后台线程 `[NSScreen screens]` 竞态与 MetalFX fence 隐患），现已完整回退至 `10e96f7a` 健康树（`a9cc9e6b`）。
 - **开源 Wine 与桌面兼容性底座（`gptk-x86` & `Port86.app`）**：
   1. **纯开源 WineCX 26.3 引擎管理**：Port86 内置开源 **WineCX 26.3** 引擎目录、SHA-256 校验安装、默认引擎切换与 APFS 容器模板秒级克隆，彻底摆脱对商业版 CrossOver 的依赖。
   2. **CrossOver 隔离覆盖（`--crossover`）与独立 Wine（`--wine`）**：继续支持零修改 CrossOver `CX_ROOT` 隔离覆盖层（**100% 不触碰 `/Applications/CrossOver.app`**）与 Gcenx `macOS_Wine_builds` 独立 Wine 无损挂载。
@@ -43,9 +43,9 @@
 | 层次 / 验证载体 | 状态 | 实测说明 |
 | :--- | :--- | :--- |
 | **L1 微软 D3D12 官方样例** | 已验证 | `DynamicIndexing`（与 WARP 对比 `92.02%` 精确像素一致，MAE `0.033/255`）、`ExecuteIndirect`、`Multithreading`、`MiniEngine` Sponza（177 个 SM 6.2 着色器，`61.5–126.75 FPS`） |
-| **L2 契约与驱动回归套件** | `v137`（`2f9258cc`）实机验证 | 5/5 `vkd3d-proton` 契约套件（`100%`）、核心 `dxil` 17/17、`d3d12_varyings` 11/12、`d3d11_varyings` 5/5、AMD `Smoldr` 7/8（`8/8` GPU 计算全部正确）。`2f9258cc` 在默认与 `MTL_DEBUG_LAYER=1` 下：`archive_draw`、`draws`、`placed_rt_rmw`、`heap_pools`（`UMA 0, GPU upload heaps 1`）、`root_constants`、`alias_imported`（6/6）、`queued_present`、`metalfx`、`atomic64`、`atomic64_parts`、`groupsync`、`render_pass`、`resolve`、`barrier`、`indirect` 全部 `0 wrong results` 且 `recoveryCount=0`。`d3d12_target_reuse` round 2 在 `MULLION_D3D12_TEXTURE_POOL=0` 下同报错，确认为 `AMDRadeonX6000MTLDriver` 进程内孤儿显存复用特性。 |
+| **L2 契约与驱动回归套件** | `v137`（`a9cc9e6b` / `10e96f7a` 树）实机验证 | 5/5 `vkd3d-proton` 契约套件（`100%`）、核心 `dxil` 17/17、`d3d12_varyings` 11/12、`d3d11_varyings` 5/5、AMD `Smoldr` 7/8（`8/8` GPU 计算全部正确），以及 `v137` 核心 D3D12 套件（`atomic64`、`atomic64_parts`、`placed_rt_rmw`、`groupsync`、`render_pass`、`resolve`、`barrier`、`indirect`、`metalfx`、`queued_present`，`recoveryCount=0`）。 |
 | **L3 FidelityFX FSR 2.2.1** | `v137` 实机验证 | `AbandonedWarehouse` Perf `p50=190.4 FPS`、Quality `p50=176.7 FPS`、Native `p50=151.4 FPS`；`Sponza-New` Quality `p50=47.2 FPS`、Native `p50=44.0 FPS`（`D3D12_ERRORS=NONE`，`recoveryCount=0`） |
-| **L4 UE5《黑神话：悟空》性能测试工具（`3132990`, `-dx12`）** | `v137`（`2f9258cc`）实机验证 | 开源 `WineCX 26.3` + Steam（`2048x1152`）：3D 主菜单 `159.4–171.9 FPS`（`VRAM 1745–1759 MB`），3D 飞越稳定（`VRAM 4342 MB`，`PSO 1400H/21M`，`Res: Batched(463W–467W+90R/32H)`，10 秒 Present 阻塞警告 **0 次**，对照已剔除的 `d4d4265c` 为 4 次，`recoveryCount=0`）。 |
+| **L4 UE5《黑神话：悟空》性能测试工具（`3132990`, `-dx12`）** | `v137`（`a9cc9e6b` / `10e96f7a` 树）实机验证 | 开源 `WineCX 26.3` + Steam（`2048x1152`）：3D 主菜单 `108–160 FPS`（`VRAM 1776 MB`），3D 溪流飞越 Apple 原生 Metal HUD **`18.28–19.88 FPS`**（`50.3–54.7 ms`），Custom Metrics **`p50=23.4 / avg=21.3 / max=27.6 FPS`**，9 秒帧间场景像素变化率 `72.94%–82.84%`（`mad=15.06–32.16`），10 秒 Present 阻塞警告 **0 次**（`recoveryCount=0`）。 |
 | **L3/L4 `GravityMark 1.89`（`1920x1080` 光栅，20 万小行星）** | 已止损建档 | 原生 Metal 天花板 `124.1 FPS`（`Score=20728`，均值 `8.058 ms`）；`v134`–`v135` 清除了 `c0d733013f` PSO 报错与非统一隐式 AIR SIMD 屏障，正常主帧压降至 `5.50–10.11 ms`；完整 GravityMark DX12 在 RX 6750 GRE 上保持驱动级止损禁用。 |
 | **L4 `Ghostrunner Demo`** | 已止损建档 | 菜单 `116.6 FPS`（DX12）/ `165.0 FPS`（DX11）。Case A（`1024x1024x6 D16_UNORM` 6 切片 GS 立方体贴图挂起）已定性为驱动/GS 仿真硬限制并写入 `AGENTS.md` #20；Case B（GS `discard + user(reg)` 链接）待定。 |
 | **桌面应用与视觉小说** | 实机验证 | Steam CEF 商店与游戏库（`DXVK-macOS` 应用级隔离，零截断/零重影）、Electron 视觉小说（`sonoyome_more.exe` 采用 `WineD3D` + 四参数软件兜底，零黑块）、汉化视觉小说（`ts魔王` 经 `LXGW Neo XiHei Plus` `OS/2` 补丁 + 自动 `winmm` 代理覆写，纯简体方正无拉伸）。 |
