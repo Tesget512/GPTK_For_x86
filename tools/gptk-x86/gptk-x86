@@ -47,6 +47,7 @@ from port86_core.process import run_command
 from port86_core.process import spawn_detached_wine
 from port86_core.process import run_wine_with_file_stdio
 from port86_core.fonts import (
+    GALGAME_CN_REPLACEMENT_KEYS,
     base_system_font_entries,
     base_system_font_registry_lines,
     font_registry_lines,
@@ -3736,7 +3737,7 @@ def _discover_macos_cjk_fonts() -> list[dict[str, str]]:
     return found
 
 
-FONT_MODES = ("noto", "windows-native", "clean", "reset")
+FONT_MODES = ("noto", "galgame-cn", "windows-native", "clean", "reset")
 FONT_SMOOTH_MODES = ("rgb", "gray", "none")
 FONT_MODE_LABELS = {
     "noto": "Open-Source Chinese/Japanese TrueType (LXGW Neo XiHei Plus) + Smoothing",
@@ -3773,7 +3774,7 @@ OPEN_CJK_FONT_SPECS = (
 def _normalize_font_mode(mode: str | None) -> str:
     if mode in (None, "", "clean", "noto"):
         return "noto"
-    if mode in ("windows-native", "reset"):
+    if mode in ("galgame-cn", "windows-native", "reset"):
         return mode
     if mode in ("sc-compat", "jp-native"):
         return "noto"
@@ -3989,7 +3990,8 @@ def _apply_cjk_fonts_target(
     verified_families: list[str] = []
     primary_family = "LXGW Neo XiHei Plus"
 
-    if effective_mode == "noto":
+    pan_cjk_active = effective_mode in ("noto", "galgame-cn")
+    if pan_cjk_active:
         open_fonts = _ensure_open_cjk_fonts()
         for spec in open_fonts:
             fname = spec["filename"]
@@ -4010,9 +4012,9 @@ def _apply_cjk_fonts_target(
     base_fonts = base_system_font_entries(wine_root=wine_root) if crossover_bottle is None else []
     lines = font_registry_lines(
         mode=effective_mode,
-        primary_family=primary_family if effective_mode == "noto" else None,
+        primary_family=primary_family if pan_cjk_active else None,
         font_file=installed_files[0]
-        if effective_mode == "noto" and installed_files
+        if pan_cjk_active and installed_files
         else None,
         smooth=effective_smooth,
         base_fonts=base_fonts,
@@ -4046,9 +4048,10 @@ def _apply_cjk_fonts_target(
         "linked_files": installed_files,
         "removed_legacy_symlinks": removed_legacy,
         "verified_families": verified_families,
-        "primary_family": primary_family if effective_mode == "noto" else None,
+        "primary_family": primary_family if pan_cjk_active else None,
         "system_links": system_links,
-        "replacements_cleared": True,
+        "replacements_cleared": effective_mode != "galgame-cn",
+        "galgame_cn_replacements": list(GALGAME_CN_REPLACEMENT_KEYS) if effective_mode == "galgame-cn" else [],
         "base_system_fonts_count": len(base_fonts),
         "dpi": dpi,
     }
@@ -4056,10 +4059,10 @@ def _apply_cjk_fonts_target(
         updates: dict[str, Any] = {
             "font_mode": effective_mode,
             "font_smooth": effective_smooth,
-            "cjk_fonts": effective_mode == "noto",
+            "cjk_fonts": pan_cjk_active,
             "cjk_fonts_files": installed_files,
         }
-        if effective_mode == "noto":
+        if pan_cjk_active:
             updates["cjk_primary_sans"] = primary_family
         if dpi is not None:
             updates["dpi"] = dpi
@@ -4978,11 +4981,12 @@ def _apply_winetricks_prefix(
 
     if preset and preset not in ("none", "") and not failed_verbs:
         meta_after = _read_prefix_meta(prefix)
-        if meta_after.get("font_mode") == "noto":
+        preserved_font_mode = meta_after.get("font_mode")
+        if preserved_font_mode in ("noto", "galgame-cn"):
             cjk_result = _apply_cjk_fonts_target(
                 target_root=prefix,
                 wine_root=wine_root,
-                mode="noto",
+                mode=preserved_font_mode,
                 smooth=meta_after.get("font_smooth")
                 if meta_after.get("font_smooth") in FONT_SMOOTH_MODES
                 else "rgb",
@@ -5561,7 +5565,7 @@ def _inspect_single_prefix(p: Path) -> dict[str, Any]:
         except OSError:
             pass
     raw_mode = meta.get("font_mode")
-    if raw_mode in ("noto", "windows-native", "reset"):
+    if raw_mode in ("noto", "galgame-cn", "windows-native", "reset"):
         font_mode = raw_mode
     elif raw_mode in ("clean", "sc-compat", "jp-native"):
         font_mode = "noto" if meta.get("cjk_fonts") else "reset"

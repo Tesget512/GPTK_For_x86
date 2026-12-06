@@ -250,6 +250,35 @@ MANAGED_FONT_SUBSTITUTES = (
     + JP_GOTHIC_KEYS
 )
 
+GALGAME_CN_REPLACEMENT_KEYS = (
+    "MS Gothic",
+    "MS PGothic",
+    "MS UI Gothic",
+    "MS Mincho",
+    "MS PMincho",
+    "Meiryo",
+    "Meiryo UI",
+    "Yu Gothic",
+    "Yu Gothic UI",
+    "Yu Gothic Medium",
+    "Yu Mincho",
+    "ＭＳ ゴシック",
+    "ＭＳ Ｐゴシック",
+    "ＭＳ 明朝",
+    "ＭＳ Ｐ明朝",
+    "メイリオ",
+)
+
+SHIFTJIS_TO_GB2312_KEYS = (
+    DIALOG_FONT_KEYS
+    + CJK_SANS_KEYS
+    + CJK_SONGTI_KEYS
+    + CJK_KAITI_KEYS
+    + CJK_FANGSONG_KEYS
+    + JP_SERIF_KEYS
+    + JP_GOTHIC_KEYS
+)
+
 FONT_LINK_TARGETS = (
     "Tahoma",
     "Segoe UI",
@@ -261,21 +290,40 @@ FONT_LINK_TARGETS = (
     "System",
     "Fixedsys",
     "SimSun",
+    "NSimSun",
     "Microsoft YaHei",
+    "Microsoft YaHei UI",
+    "Microsoft JhengHei",
+    "MingLiU",
+    "PMingLiU",
     "SimHei",
+    "KaiTi",
+    "FangSong",
     "MS Gothic",
     "MS PGothic",
     "MS UI Gothic",
+    "MS Mincho",
+    "MS PMincho",
     "Meiryo",
+    "Meiryo UI",
     "Yu Gothic",
+    "Yu Gothic UI",
+    "Yu Mincho",
+    "ＭＳ ゴシック",
+    "ＭＳ Ｐゴシック",
+    "ＭＳ 明朝",
+    "ＭＳ Ｐ明朝",
+    "メイリオ",
 )
 
 
 def cjk_font_substitutes(primary_family: str) -> Dict[str, str]:
-    """Map Windows CJK family aliases to the installed TrueType family."""
+    """Map Windows CJK family aliases and Shift-JIS (,128) requests to GB2312 (,134)."""
 
     mapping = {name: primary_family for name in DIALOG_FONT_KEYS}
     mapping.update({name: primary_family for name in MANAGED_FONT_SUBSTITUTES})
+    for name in SHIFTJIS_TO_GB2312_KEYS:
+        mapping[f"{name},128"] = f"{primary_family},134"
     return mapping
 
 
@@ -295,6 +343,17 @@ def _encode_reg_multi_sz(key_name: str, values: Sequence[str]) -> str:
     return "\r\n".join(lines)
 
 
+def galgame_cn_replacement_lines(primary_family: str) -> List[str]:
+    """Force-override installed Japanese font faces via Wine's HKCU Replacements key."""
+
+    lines: List[str] = [
+        "[HKEY_CURRENT_USER\\Software\\Wine\\Fonts\\Replacements]"
+    ]
+    for name in GALGAME_CN_REPLACEMENT_KEYS:
+        lines.append(f'"{_escape_reg_string(name)}"="{_escape_reg_string(primary_family)}"')
+    return lines
+
+
 def font_substitute_lines(
     *,
     mode: str,
@@ -304,7 +363,7 @@ def font_substitute_lines(
     lines: List[str] = [
         "[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\FontSubstitutes]"
     ]
-    if mode == "noto" and primary_family:
+    if mode in ("noto", "galgame-cn") and primary_family:
         mapping: Mapping[str, str] = cjk_font_substitutes(primary_family)
         lines.extend(f'"{name}"="{mapping[name]}"' for name in mapping)
         if korean_family:
@@ -312,6 +371,8 @@ def font_substitute_lines(
     else:
         for name in DIALOG_FONT_KEYS + MANAGED_FONT_SUBSTITUTES:
             lines.append(f'"{name}"=-')
+        for name in SHIFTJIS_TO_GB2312_KEYS:
+            lines.append(f'"{name},128"=-')
         if korean_family is not None:
             for name in KR_FONT_KEYS:
                 lines.append(f'"{name}"=-')
@@ -330,35 +391,42 @@ def font_registry_lines(
 ) -> List[str]:
     """Return the complete registry patch used by CJK font installation."""
 
+    pan_cjk_active = mode in ("noto", "galgame-cn")
     lines = [
         "Windows Registry Editor Version 5.00",
         "",
         "[-HKEY_CURRENT_USER\\Software\\Wine\\Fonts\\Replacements]",
+    ]
+    if mode == "galgame-cn" and primary_family:
+        lines.append("")
+        lines.extend(galgame_cn_replacement_lines(primary_family))
+    lines.extend([
         "",
         "[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts]",
         '"Noto Sans CJK SC (OpenType)"=-',
         '"Noto Sans CJK SC Regular (OpenType)"=-',
         '"Noto Sans CJK SC Bold (OpenType)"=-',
-    ]
+    ])
     for reg_name, nt_path in base_fonts:
         if reg_name and nt_path:
             lines.append(f'"{_escape_reg_string(reg_name)}"="{_escape_reg_string(nt_path)}"')
-    if mode == "noto" and primary_family and font_file:
+    if pan_cjk_active and primary_family and font_file:
         lines.append(f'"{primary_family} (TrueType)"="{font_file}"')
         for extra_file, extra_family in extra_fonts:
             if extra_file and extra_family:
                 lines.append(f'"{extra_family} (TrueType)"="{extra_file}"')
-    elif mode != "noto":
+    else:
         lines.append('"LXGW Neo Xi Hei Plus (TrueType)"=-')
     lines.append("")
     lines.extend(font_substitute_lines(mode=mode, primary_family=primary_family, korean_family=korean_family))
-    if mode == "noto" and primary_family and font_file:
+    if pan_cjk_active and primary_family and font_file:
         lines.extend(
             [
                 "",
                 "[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\FontLink\\SystemLink]",
             ]
         )
+        # Keep the pan-CJK static TrueType font strictly first in SystemLink.
         fallback = [f"{font_file},{primary_family}"]
         for extra_file, extra_family in extra_fonts:
             if extra_file and extra_family:
@@ -368,7 +436,7 @@ def font_registry_lines(
         lines.extend(_encode_reg_multi_sz(target, fallback) for target in FONT_LINK_TARGETS)
         if korean_family:
             lines.extend(_encode_reg_multi_sz(target, fallback) for target in ("Malgun Gothic", "Gulim"))
-    elif mode != "noto":
+    else:
         lines.extend(
             [
                 "",

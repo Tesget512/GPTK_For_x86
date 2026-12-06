@@ -13,12 +13,33 @@ from port86_core.fonts import (
     BASE_SYSTEM_MACOS_FONTS,
     BASE_SYSTEM_WINE_FONTS,
     FONT_LINK_TARGETS,
+    GALGAME_CN_REPLACEMENT_KEYS,
     base_system_font_entries,
     base_system_font_registry_lines,
     cjk_font_substitutes,
     font_registry_lines,
+    galgame_cn_replacement_lines,
     missing_base_system_fonts,
 )
+
+
+def _decode_multi_sz_entry(lines: list[str], key_name: str) -> list[str]:
+    flat_lines = "\n".join(lines).splitlines()
+    prefix = f'"{key_name}"=hex(7):'
+    for idx, line in enumerate(flat_lines):
+        if not line.startswith(prefix):
+            continue
+        chunks = [line[len(prefix) :]]
+        cursor = idx + 1
+        while chunks[-1].endswith("\\") and cursor < len(flat_lines):
+            chunks[-1] = chunks[-1][:-1]
+            chunks.append(flat_lines[cursor].strip())
+            cursor += 1
+        raw_hex = "".join(chunks)
+        raw_bytes = bytes(int(tok, 16) for tok in raw_hex.split(",") if tok)
+        decoded = raw_bytes.decode("utf-16-le")
+        return [item for item in decoded.split("\0") if item]
+    raise AssertionError(f"REG_MULTI_SZ entry for {key_name!r} not found")
 
 
 class FontPolicyTests(unittest.TestCase):
@@ -43,6 +64,20 @@ class FontPolicyTests(unittest.TestCase):
         self.assertTrue(expected.issubset(mappings))
         self.assertEqual({mappings[name] for name in expected}, {self.PRIMARY})
 
+    def test_shiftjis_128_charset_substitutes_map_to_gb2312_134(self) -> None:
+        mappings = cjk_font_substitutes(self.PRIMARY)
+        for family in (
+            "MS Gothic",
+            "MS PGothic",
+            "MS Mincho",
+            "Meiryo",
+            "Yu Gothic",
+            "ＭＳ ゴシック",
+            "SimSun",
+            "Microsoft YaHei",
+        ):
+            self.assertEqual(mappings[f"{family},128"], f"{self.PRIMARY},134")
+
     def test_noto_registry_lines_do_not_delete_managed_cjk_mappings(self) -> None:
         lines = font_registry_lines(
             mode="noto",
@@ -56,17 +91,26 @@ class FontPolicyTests(unittest.TestCase):
         self.assertNotIn('"MS Gothic"=-', text)
         self.assertIn(f'"Microsoft YaHei"="{self.PRIMARY}"', text)
         self.assertIn(f'"Meiryo"="{self.PRIMARY}"', text)
+        self.assertIn(f'"MS Gothic,128"="{self.PRIMARY},134"', text)
+        self.assertIn(f'"SimSun,128"="{self.PRIMARY},134"', text)
+        self.assertNotIn("[HKEY_CURRENT_USER\\Software\\Wine\\Fonts\\Replacements]", text)
 
-    def test_system_link_keeps_ui_font_fallbacks(self) -> None:
+    def test_system_link_puts_pan_cjk_static_ttf_first(self) -> None:
         lines = font_registry_lines(
             mode="noto",
             primary_family=self.PRIMARY,
             font_file="LXGWNeoXiHeiPlus.ttf",
             smooth="rgb",
+            extra_fonts=[("ExtraFallback.ttf", "Extra Fallback")],
         )
         text = "\n".join(lines)
         for target in FONT_LINK_TARGETS:
             self.assertIn(f'"{target}"=hex(7):', text)
+            entries = _decode_multi_sz_entry(lines, target)
+            self.assertEqual(entries[0], f"LXGWNeoXiHeiPlus.ttf,{self.PRIMARY}")
+            self.assertEqual(entries[1], "ExtraFallback.ttf,Extra Fallback")
+        for jp_target in ("MS Gothic", "MS PGothic", "MS Mincho", "Meiryo", "Yu Gothic", "ＭＳ ゴシック"):
+            self.assertIn(jp_target, FONT_LINK_TARGETS)
 
     def test_windows_native_mode_clears_managed_substitutes(self) -> None:
         lines = font_registry_lines(
@@ -78,6 +122,8 @@ class FontPolicyTests(unittest.TestCase):
         text = "\n".join(lines)
         self.assertIn('"Microsoft YaHei"=-', text)
         self.assertIn('"MS Gothic"=-', text)
+        self.assertIn('"MS Gothic,128"=-', text)
+        self.assertIn('"SimSun,128"=-', text)
 
     def test_reset_removes_lxgw_font_link_and_registration(self) -> None:
         lines = font_registry_lines(
@@ -88,8 +134,45 @@ class FontPolicyTests(unittest.TestCase):
         )
         text = "\n".join(lines)
         self.assertIn('"LXGW Neo Xi Hei Plus (TrueType)"=-', text)
+        self.assertIn('"MS Gothic,128"=-', text)
         for target in FONT_LINK_TARGETS:
             self.assertIn(f'"{target}"=-', text)
+
+    def test_galgame_cn_mode_emits_wine_replacements_shiftjis_and_first_system_link(self) -> None:
+        lines = font_registry_lines(
+            mode="galgame-cn",
+            primary_family=self.PRIMARY,
+            font_file="LXGWNeoXiHeiPlus.ttf",
+            smooth="rgb",
+        )
+        text = "\n".join(lines)
+        self.assertIn("[-HKEY_CURRENT_USER\\Software\\Wine\\Fonts\\Replacements]", text)
+        self.assertIn("[HKEY_CURRENT_USER\\Software\\Wine\\Fonts\\Replacements]", text)
+        clear_idx = lines.index("[-HKEY_CURRENT_USER\\Software\\Wine\\Fonts\\Replacements]")
+        set_idx = lines.index("[HKEY_CURRENT_USER\\Software\\Wine\\Fonts\\Replacements]")
+        self.assertLess(clear_idx, set_idx)
+
+        for required in (
+            "MS Gothic",
+            "MS PGothic",
+            "MS Mincho",
+            "Meiryo",
+            "Yu Gothic",
+            "ＭＳ ゴシック",
+        ):
+            self.assertIn(required, GALGAME_CN_REPLACEMENT_KEYS)
+            self.assertIn(f'"{required}"="{self.PRIMARY}"', text)
+            self.assertIn(f'"{required},128"="{self.PRIMARY},134"', text)
+
+        self.assertIn(f'"{self.PRIMARY} (TrueType)"="LXGWNeoXiHeiPlus.ttf"', text)
+        self.assertEqual(
+            _decode_multi_sz_entry(lines, "MS Gothic")[0],
+            f"LXGWNeoXiHeiPlus.ttf,{self.PRIMARY}",
+        )
+
+        rep_only = "\n".join(galgame_cn_replacement_lines(self.PRIMARY))
+        self.assertIn('"MS Gothic"="LXGW Neo Xi Hei Plus"', rep_only)
+        self.assertIn('"ＭＳ ゴシック"="LXGW Neo Xi Hei Plus"', rep_only)
 
     def test_base_system_font_catalog_has_exact_33_entries(self) -> None:
         self.assertEqual(len(BASE_SYSTEM_MACOS_FONTS), 31)
