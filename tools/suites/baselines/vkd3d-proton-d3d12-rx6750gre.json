@@ -211,9 +211,7 @@
   "verdict": "passed"
  },
  "test_create_committed_resource": {
-  "verdict": "failed",
-  "failed": 7,
-  "first": "test_create_committed_resource:184: Test failed: Got unexpected hr 0."
+  "verdict": "passed"
  },
  "test_create_descriptor_heap": {
   "verdict": "passed"
@@ -228,9 +226,7 @@
   "verdict": "passed"
  },
  "test_create_placed_resource": {
-  "verdict": "failed",
-  "failed": 3,
-  "first": "test_create_placed_resource:924: Test failed: Got unexpected hr 0."
+  "verdict": "passed"
  },
  "test_create_placed_resource_size": {
   "verdict": "passed"
@@ -491,19 +487,13 @@
   "first": "test_large_texel_buffer_view:5000:Test 2: Test failed: Got data 0, expected 0x1234567 at 0."
  },
  "test_map_placed_resources": {
-  "verdict": "failed",
-  "failed": 3,
-  "first": "test_map_placed_resources:1497: Test failed: Got unexpected hr 0."
+  "verdict": "passed"
  },
  "test_map_resource": {
-  "verdict": "failed",
-  "failed": 2,
-  "first": "test_map_resource:1317: Test failed: Got unexpected hr 0."
+  "verdict": "passed"
  },
  "test_map_texture_validation": {
-  "verdict": "failed",
-  "failed": 4,
-  "first": "test_map_texture_validation:3830:Test 10: Test failed: Unexpected hr 0."
+  "verdict": "passed"
  },
  "test_misaligned_root_desc_dxbc": {
   "verdict": "passed"
@@ -527,9 +517,7 @@
   "verdict": "passed"
  },
  "test_multisample_resolve_strongly_typed": {
-  "verdict": "failed",
-  "failed": 3,
-  "first": "test_multisample_resolve_strongly_typed:2745:Test 0: Test failed: Got 0xff808080, expected 0xffbcbcbc at (0, 0, 0)."
+  "verdict": "passed"
  },
  "test_multithread_fence_wait": {
   "verdict": "skipped",
@@ -611,9 +599,7 @@
   "verdict": "passed"
  },
  "test_renderpass_rendering": {
-  "verdict": "failed",
-  "failed": 3,
-  "first": "test_renderpass_rendering:1706: Test failed: Got 0xffff00ff, expected 0x00000000 at (0, 0, 0)."
+  "verdict": "passed"
  },
  "test_renderpass_resolve_suspend_resume": {
   "verdict": "passed"
@@ -786,18 +772,17 @@
   "verdict": "passed"
  },
  "test_uav_clear_exhaustive_descriptors": {
-  "verdict": "crashed",
-  "at": "exit status 1"
+  "verdict": "passed"
  },
  "test_uav_counter_null_behavior_dxbc": {
   "verdict": "failed",
-  "failed": 21,
-  "first": "test_uav_counter_null_behavior_dxbc:4546: Test failed: Unexpected value 0 = 88"
+  "failed": 24,
+  "first": "test_uav_counter_null_behavior_dxbc:4546: Test failed: Unexpected value 0 = 148"
  },
  "test_uav_counter_null_behavior_dxil": {
   "verdict": "failed",
   "failed": 24,
-  "first": "test_uav_counter_null_behavior_dxil:4546: Test failed: Unexpected value 0 = 116"
+  "first": "test_uav_counter_null_behavior_dxil:4546: Test failed: Unexpected value 0 = 171"
  },
  "test_uav_robustness_oob_structure_element_dxbc": {
   "verdict": "partly",
