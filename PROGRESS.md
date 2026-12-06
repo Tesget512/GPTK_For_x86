@@ -12,6 +12,22 @@
 
 ## Log Entries
 
+### 2026-12-06 P2 里程碑：Mullion 精准挑拣（v137 / `2f9258cc`）、双端实机验收与 `v0.2.0-preview` 发行打包
+- **P2-A 引擎精准挑拣（`engine/mullion` `x86-d3dmetal`，`10e96f7a` → `2f9258cc`，保留 `AIRCONV_VERSION=137` 且零 `airconv` 激进改动）**：
+  - 分三组挑拣 8 项高收益上游改动并做 `Non-UMA`/`v137` 适配：（1）缓存与 Frame 1：`fc6396fa`（`db3b4f47` 二进制归档直写序列化）、`770f807a`（`7a0c78cf` 异步 `CacheWriter` 生命周期加固）；（2）Non-UMA 内存与 CPU 录制：`7290eee7`（`d990ae7a` Bundle 根常量改用分配器内存）、`df55102a` + `ba2aa069` + `b1e9957c`（`37986c1f` + `59da113f` Non-UMA L1 GPU Upload Heaps，`GPUUploadHeapSupported=TRUE`）、`360b5dd7` + `9502413e`（`45d243ca` `CREATE_NOT_ZEROED` 纹理复用池，排除 `!linear_atomic64` 纹理并保留 `placed_on_metal_heap` / 读写分离驻留与显存记账）；（3）同步与帧节拍：`7e53e0df` + `2f9258cc`（`068aab27` 导入/别名缓冲屏障并保留 Split UAV/RO 驻留）、`e6d6d21c`（`e720cc5d` MetalFX 空间缩放跟随视图尺寸与刷新率帧节拍）。
+  - **实机 A/B 明确剔除 `d4d4265c`**：在 `DailyApps` 真实开源 `WineCX 26.3`（`winecx-26.3-r35`）+ Steam 下运行《黑神话：悟空》性能测试工具（`3132990`, `-dx12`, `2048x1152`）实测，包含 `d4d4265c` 在切入 3D 飞越时触发 **4 次** 10,000 ms Present 阻塞警告（`command buffer 9944/9964/9980 ... and a present` 与 `38851`），剔除 `d4d4265c` 后降为 **0 次**，`d3d12_queued_present` 耗时同步由 ~13s 降至 `3.25s`。
+- **P2-A 全链路实机验证（RX 6750 GRE, macOS 26.7.2，全程 `recoveryCount=0`，`RESIDUAL_PROCESSES=NONE`）**：
+  - 单例同步 D3D12 安全回归（默认与 `MTL_DEBUG_LAYER=1`）：`archive_draw`、`draws`（冷 3.22s → 热 2.56s，零归档写入报错）、`placed_rt_rmw`、`heap_pools`（`UMA 0, cache coherent 0, GPU upload heaps 1`）、`root_constants`、`alias_imported`（6/6）、`queued_present`（3.25s）、`metalfx`（`ngx`）、`atomic64`、`atomic64_parts`、`groupsync`、`render_pass`、`resolve`、`barrier`、`indirect` 全部 `RC=0`、`0 wrong results`。`d3d12_target_reuse`（`kind 0 round 2` 读回 `0xff000b05`）经 `MULLION_D3D12_TEXTURE_POOL=0` 对照复现相同结果，证实为 `AMDRadeonX6000MTLDriver` 进程内 `MTLStorageModePrivate` 孤儿显存复用特性而非 `45d243ca` 回归。
+  - FSR 2.2.1 5 场景回归（`tools/suites/run_fsr2.py`，零 D3D12 错误）：`AbandonedWarehouse` Perf `p50=190.35 FPS`、Quality `p50=176.65 FPS`（`unique_colors=101420`）、Native `p50=151.4 FPS`；`Sponza-New` Quality `p50=47.15 FPS`、Native `p50=44.0 FPS`。
+  - `DailyApps`《黑神话：悟空》性能测试工具（`3132990`, `-dx12`, 终版 `2f9258cc`）：3D 主菜单 `159.4–171.9 FPS`（`VRAM 1745–1759/12272 MB`，`PSO 166H–182H/0M`，`Res: Batched(225W–232W+42R/11H)`）；3D 飞越稳态 `VRAM 4342/12272 MB`、`PSO 1400H/21M`、`Res: Batched(463W–467W+90R/32H)`、10 秒 Present 警告 **0 次**，留存 1280px 缩略图 `p2-dailyapps-wukong-v137-3d-{title,bench}-1280.jpg`。
+- **P2-B 文档同步、打包修复与 `v0.2.0-preview` 发行产物**：
+  - 修复 `tools/package-release.sh` 遗漏 `port86_core/*.py` 与 `steam-wrapper/` 的打包问题，同步更新 `GPTK_For_x86/README.md`、`README.zh-CN.md` 与 `Port86/README.md`。
+  - 全量单测：Python 单测 **105/105 OK (64.146s)**，Swift XCTest **66/66 OK (0.050s)**。
+  - 发行产物与部署核验（均待用户确认后再打 `v0.2.0-preview` Tag 与 GitHub Release）：
+    - `build/dist/D3DMetal-x86-v0.2.0-preview-macos-x86_64.tar.gz`（SHA-256 `b310b9d22273e6c55ca1f6defb50424f54287446a23c2487985170a1c9f9d9f9`，35/35 `SHA256SUMS.txt` OK，解压后 `./bin/gptk-x86 doctor` 退出 0）。
+    - `build/dist/Port86-v0.2.0-preview-macos-x86_64.zip`（All-in-One，SHA-256 `c2154a71f4095ae3a45e6b1d68396f3074be02917bb6c39f1733dc2438383ee9`）并覆盖部署至 `/Applications/Port86.app`（`codesign --verify --deep --strict` 通过、`CrossOver.app` 未改动且验签通过、`PYC_COUNT=0`、`AIRCONV_VERSION=137`、内置 `winemetal.so` `e31b051748a5...` 与 8 DLL 同 `build/runtime/runtime-sha256.txt` 逐字节一致）。
+    - `Port86/dist/Port86-v0.2.0-preview-macos-x86_64.zip`（UI-only，SHA-256 `47bfbcc69c55ff7854151627e8949da7903b15f60fa169c7dc23fce17d6deed8`）。
+
 ### 2026-12-06 三大实机体验缺陷收口：Steam CEF 应用级 DXVK 隔离、Electron 软件兜底固化与汉化 VN 字库/代理链修复
 - **缺陷 1 — Steam 商店顶栏文字截断与蓝色喇叭重影/黑块 (`GPTK_For_x86`)**：
   - 新增 `tools/gptk-x86/port86_core/steam_dxvk.py`（`SteamDxvkIsolation`、`strip_wine_builtin_tag`、`locate_dxvk_and_dxgi_sources`）并接入 `port86_core/steam.py` 与 `tools/gptk-x86/gptk-x86`：将去 `"Wine builtin DLL"` DOS-stub 标记后的应用级 `DXVK-macOS`（`d3d11.dll`、`d3d10core.dll`）+ 原生 Wine `dxgi.dll` 部署至 `Steam/bin/cef/{cef.win64,cef.win7x64}/`，并仅对 `HKCU\Software\Wine\AppDefaults\steamwebhelper.exe\DllOverrides` 写入 `d3d10core/d3d11/dxgi = native,builtin`（同时卸载旧 `winmm` 代理）。

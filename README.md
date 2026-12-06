@@ -7,7 +7,7 @@
 > **Three-Repository Architecture**
 > - **Main Workspace & Tooling (`GPTK_For_x86`, `GPL-3.0`)**: [github.com/Tesget512/GPTK_For_x86](https://github.com/Tesget512/GPTK_For_x86) — `gptk-x86` CLI, `gptk-x86-doctor` hardware probe, CrossOver `CX_ROOT` overlay installer, pluggable standalone Wine launcher, L1/L2 probes, suite runners, benchmarks, and technical docs.
 > - **GUI Frontend (`Port86`, `MIT`)**: [github.com/Tesget512/Port86](https://github.com/Tesget512/Port86) — standalone native `x86_64` SwiftUI control center (`Port86.app`, Bundle ID `com.tesget512.port86`), cleanly split out via `git subtree split` so there is no duplicate copy in `GPTK_For_x86`.
-> - **Translation Engine (`engine/mullion`, `LGPL-2.1`)**: [github.com/Tesget512/mullion](https://github.com/Tesget512/mullion) (branch `x86-d3dmetal`, `b0d397d`, forked from [`dttdrv/mullion`](https://github.com/dttdrv/mullion)) — core Direct3D-to-Metal translation DLLs + `winemetal.so` Unix thunk + `airconv` DXBC/DXIL-to-AIR compiler (`AIRCONV_VERSION=135`).
+> - **Translation Engine (`engine/mullion`, `LGPL-2.1`)**: [github.com/Tesget512/mullion](https://github.com/Tesget512/mullion) (branch `x86-d3dmetal`, `2f9258cc`, forked from [`dttdrv/mullion`](https://github.com/dttdrv/mullion)) — core Direct3D-to-Metal translation DLLs + `winemetal.so` Unix thunk + `airconv` DXBC/DXIL-to-AIR compiler (`AIRCONV_VERSION=137`).
 
 ---
 
@@ -19,15 +19,18 @@ On native Intel `x86_64` macOS 26:
 3. Non-Apple discrete AMD GPUs (`MTLGPUFamilyMac2` + `MTLGPUFamilyMetal3`) lack `MTLResidencySet`, `hasUnifiedMemory`, `Metal 4`, and `Apple9` placement sparse, and impose strict 32-attribute / 124-scalar stage-in limits, 32-byte constant buffer alignment, per-encoder residency requirements, and AMDGPU compiler/driver constraints.
 
 **GPTK_For_x86** solves both engine and Wine hosting cleanly:
-- **Engine (`D3DMetal-x86`, `AIRCONV_VERSION=135` / `b0d397d`)**: Ports `Mullion` to `!Apple7` / Non-UMA / Metal 3 with batched per-encoder fallback residency, discrete placement/DS/MSAA heaps, Mac2 D3D12+D3D11 varying projection & vector packing, `airconv` half-precision & RX 6750 GRE fixes, boundary counter sampling, MetalFX `MTLSharedEvent` sync, Release Extended HUD telemetry, clean `MTLBinaryArchive` error handling, the **`v134` general fixes**, and the **`v135` AIR control-flow safety fix**:
-  1. Parallel 256-thread `sum_pipeline_statistics` & indirect resolver reduction + 56 B `mullion_draw_statistics` stride fix (`248.89 ms -> 0.041 ms` on RX 6750 GRE, >4,000× speedup).
-  2. Wave-reduced DXBC `PSInvocations` (`air.simd_ballot.i64` + `ctpop` + `air.simd_is_first()`) avoiding per-pixel atomic contention and broken RX 6750 GRE `simd_is_helper_thread()`.
-  3. Automatic `rasterization_enabled = false` for positionless (`void`) vertex shaders even when `DSVFormat` is set (`c0d733013f` PSO error eliminated).
-  4. Metal 3.1 `globallycoherent` buffers via `air.atomic.global.load/store.i32` + `air.atomic.fence` (replacing crashing Metal 3.2 `air.*.device_coherent` on AMDGPU).
-  5. Implicit SIMD-group execution barriers are now inserted only in AIR kernels at acyclic blocks that postdominate entry; divergent branches, helper calls, natural loops, and irreducible cycles are conservatively skipped, while explicit workgroup synchronization is preserved.
-- **Pluggable Wine Layer (`gptk-x86` & `Port86.app`)**:
-  1. **CrossOver Isolated Overlay (`--crossover`)**: Builds a per-bottle `CX_ROOT` overlay under `~/Library/Application Support/GPTK-x86/` using `CX_GRAPHICS_BACKEND=dxvk` (prepending `$CX_ROOT/lib/vkd3d-proton`), keeping `/Applications/CrossOver.app` **100% unmodified**.
-  2. **Standalone Open-Source Wine (`--wine`, incl. Gcenx `macOS_Wine_builds`)**: Auto-detects `/Applications/Wine *.app/Contents/Resources/wine` (or `--wine auto` / custom Wine root + `WINEPREFIX`) and mounts `D3DMetal-x86` non-destructively via `WINEDLLPATH`, `WINEDLLOVERRIDES=...=b`, and `DYLD_FALLBACK_LIBRARY_PATH` (preserving `winemetal.so` Unix thunk `@rpath/{ntdll,winemac}.so` resolution and `WineWindow` `MullionMetalHost` presentation fallback).
+- **Engine (`D3DMetal-x86`, `AIRCONV_VERSION=137` / `2f9258cc`)**: Ports `Mullion` to `!Apple7` / Non-UMA / Metal 3 with discrete placement/DS/MSAA heaps, Mac2 D3D12+D3D11 varying projection & vector packing, `airconv` half-precision & RX 6750 GRE fixes, boundary counter sampling, MetalFX `MTLSharedEvent` sync, Release Extended HUD telemetry, and key `v0.2.0-preview` milestones:
+  1. **Nanite 64-Bit Linear Texture Atomics (`v137`)**: Enables `R64_UINT` buffer-backed linear atomic texture paths on Non-UMA Metal 3 GPUs for UE5 Nanite workloads while keeping `AIRCONV_VERSION=137` binary-cache stability.
+  2. **Read/Write Split Batched Residency (+83.3% Writable Reduction)**: Emits `useHeaps:` + `writable_resources` per encoder while declaring `readonly_resources` once per command buffer (automatically escalating to strict per-encoder mode under `MTL_DEBUG_LAYER=1`).
+  3. **Lazy-ICB Compute PSO & `v134`–`v135` General Fixes**: Defers ICB compute pipeline compilation until needed; includes 256-thread parallel `sum_pipeline_statistics` (>4,000x speedup), wave-reduced DXBC `PSInvocations`, automatic `rasterization_enabled = false` for positionless vertex shaders, Metal 3.1 `globallycoherent` atomics + fences, and CFG-safe implicit AIR SIMD barriers.
+  4. **P2 Precision Upstream Cherry-Picks (`fc6396fa`..`2f9258cc`)**: Direct `MTLBinaryArchive` serialization, async `CacheWriter` lifetime safety, allocator-backed bundle root constants, Non-UMA L1 GPU Upload Heaps (`GPUUploadHeapSupported = TRUE`), `CREATE_NOT_ZEROED` texture reuse pool (excluding `linear_atomic64` textures), imported/aliased buffer memory barriers, and MetalFX spatial scaler layer-size + display-refresh frame pacing (empirically excluding `d4d4265c`, which caused 4x 10 s Present stalls in UE5).
+- **Pluggable Open-Source Wine & Compatibility Layer (`gptk-x86` & `Port86.app`)**:
+  1. **Pure Open-Source WineCX 26.3 Engine Management**: Downloads, SHA-256 verifies, and switches open-source **WineCX 26.3** engines directly inside Port86 with APFS container template cloning — no commercial CrossOver installation required.
+  2. **CrossOver Isolated Overlay (`--crossover`) & Standalone Wine (`--wine`)**: Continues to support zero-modification CrossOver `CX_ROOT` overlays (keeping `/Applications/CrossOver.app` **100% unmodified**) and standalone Gcenx `macOS_Wine_builds` via non-destructive `WINEDLLPATH` / `DYLD_FALLBACK_LIBRARY_PATH` mounting.
+  3. **Steam App-Local DXVK-macOS Isolation (`SteamDxvkIsolation`)**: Deploys DOS-stub-stripped `DXVK-macOS` (`d3d11.dll`, `d3d10core.dll`) + Wine `dxgi.dll` into `Steam/bin/cef/` with per-executable `steamwebhelper.exe` overrides, eliminating Steam top-bar text clipping/artifacts while child 3D games inherit `D3DMetal-x86 v137` seamlessly.
+  4. **Electron / Chromium Software Fallback**: Auto-detects `resources/app.asar` / `chrome_elf.dll` and defaults Electron desktop apps to `WineD3D` + 4-flag `software_fallback` (`--no-sandbox --disable-gpu --in-process-gpu --disable-gpu-compositing`) for artifact-free 2D UI.
+  5. **Chinese Visual Novel & CJK Font / Proxy Pipeline**: Auto-injects `n,b` overrides for app-local native proxy DLLs (such as `winmm.dll` / `version.dll`), patches `LXGWNeoXiHeiPlus.ttf` `OS/2` (adding JIS bit 17 and normalizing `xAvgCharWidth = upem // 2`), codifies 33 core Windows font registrations with `Tahoma` `SystemLink` auto-heal, supports Galgame-CN Wine replacements, and provides `prefix fonts --clean-conflicts` (and GUI cleanup) to quarantine conflicting CJK fonts.
+  6. **macOS 26 Native `Port86.app` Redesign**: Unified `NavigationSplitView` + `.thickMaterial` window glass, inspector panel, grouped forms, and a 6-domain backend service architecture with parallel startup snapshot loading.
 
 ---
 
@@ -35,15 +38,17 @@ On native Intel `x86_64` macOS 26:
 
 - **Verified Host**: `x86_64` macOS `26.7.2` (`Darwin 25.6.0`), 13th Gen Intel Core i5-13490F
 - **Verified GPU**: AMD Radeon RX 6750 GRE (`0x1002:0x73df`, `AMDRadeonX6000MTLDriver`, 12 GB Non-UMA VRAM, `Mac2`, `Metal 3`)
-- **Verified Windows Layer**: CrossOver `26.3.0` (`CX_ROOT` overlay, zero symlinks back into `/Applications/CrossOver.app`)
+- **Verified Windows Layers**: Pure open-source `WineCX 26.3` (`winecx-26.3-r35`, zero CrossOver dependency) & CrossOver `26.3.0` (`CX_ROOT` isolated overlay, `/Applications/CrossOver.app` untouched)
 
 | Layer / Carrier | Status | Notes |
 | :--- | :--- | :--- |
 | **L1 Microsoft D3D12 Samples** | Verified | `DynamicIndexing` (92.02% exact vs WARP, MAE `0.033/255`), `ExecuteIndirect`, `Multithreading`, `MiniEngine` Sponza (177 SM 6.2 shaders, `61.5–126.75 FPS`) |
-| **L2 Contract & Driver Suites** | `v134` GPU-verified; `v135` host/IR-verified | 5/5 `vkd3d-proton` suites (`100%`), core `dxil` 17/17, `d3d12_varyings` 11/12, `d3d11_varyings` 5/5, AMD `Smoldr` 7/8 (`8/8` GPU compute correct), and **13/13** post-`v134` safe sync/indirect/void-VS regression runs. `v135` adds the CFG/helper AIR fix with host and offline IR coverage; GPU safe-L2 remains scheduled for the next natural reboot. |
-| **L3 FidelityFX FSR 2.2.1** | Verified | `AbandonedWarehouse` Perf `137.5–143.3 FPS`, Quality `91.9 FPS`, Native `57.6 FPS`; `Sponza-New` Quality `40.7 FPS`, Native `33.2 FPS` (`D3D12_ERRORS=NONE`) |
-| **L3/L4 `GravityMark 1.89` (`1920x1080` Raster, 200k)** | Active Diagnosis (Stop-Loss) | Native Metal ceiling: `124.1 FPS` (`Score=20728`, `8.058 ms` avg). `v133` D3D12 averaged `0.5 FPS` (`1,988.42 ms`). `v134` eliminated `c0d733013f` PSO errors and brought clean D3D12 main frames to `5.50–10.11 ms`. `v135` removes the invalid non-uniform implicit AIR SIMD barrier, but a valid divergent probe still requires background-attributed telemetry and future safe-L2 confirmation; full GravityMark DX12 remains banned. |
+| **L2 Contract & Driver Suites** | `v137` (`2f9258cc`) GPU-verified | 5/5 `vkd3d-proton` suites (`100%`), core `dxil` 17/17, `d3d12_varyings` 11/12, `d3d11_varyings` 5/5, AMD `Smoldr` 7/8 (`8/8` GPU compute correct). On `2f9258cc` (default + `MTL_DEBUG_LAYER=1`): `archive_draw`, `draws`, `placed_rt_rmw`, `heap_pools` (`UMA 0, GPU upload heaps 1`), `root_constants`, `alias_imported` (6/6), `queued_present`, `metalfx`, `atomic64`, `atomic64_parts`, `groupsync`, `render_pass`, `resolve`, `barrier`, `indirect` all pass (`0 wrong results`, `recoveryCount=0`). `d3d12_target_reuse` round 2 fails identically with `MULLION_D3D12_TEXTURE_POOL=0` due to `AMDRadeonX6000MTLDriver` intra-process VRAM orphan reuse. |
+| **L3 FidelityFX FSR 2.2.1** | `v137` GPU-verified | `AbandonedWarehouse` Perf `p50=190.4 FPS`, Quality `p50=176.7 FPS`, Native `p50=151.4 FPS`; `Sponza-New` Quality `p50=47.2 FPS`, Native `p50=44.0 FPS` (`D3D12_ERRORS=NONE`, `recoveryCount=0`) |
+| **L4 UE5 `Black Myth: Wukong Benchmark` (`3132990`, `-dx12`)** | `v137` (`2f9258cc`) Live-verified | Open-source `WineCX 26.3` + Steam (`2048x1152`): 3D main menu `159.4–171.9 FPS` (`VRAM 1745–1759 MB`), 3D flythrough steady (`VRAM 4342 MB`, `PSO 1400H/21M`, `Res: Batched(463W–467W+90R/32H)`, **0** 10 s Present stalls vs 4 with excluded `d4d4265c`, `recoveryCount=0`). |
+| **L3/L4 `GravityMark 1.89` (`1920x1080` Raster, 200k)** | Stop-Loss Documented | Native Metal ceiling: `124.1 FPS` (`Score=20728`, `8.058 ms` avg). `v134`–`v135` eliminated `c0d733013f` PSO errors and invalid non-uniform implicit AIR SIMD barriers, bringing clean main frames to `5.50–10.11 ms`; full GravityMark DX12 remains banned on RX 6750 GRE as a driver stop-loss. |
 | **L4 `Ghostrunner Demo`** | Stop-Loss Documented | Menu `116.6 FPS` (DX12) / `165.0 FPS` (DX11). Case A 6-slice `1024x1024x6 D16_UNORM` GS-emulated cubemap hang confirmed as driver/GS-emulation boundary (`AGENTS.md` #20); Case B (`user(reg)` on `discard` GS) open. |
+| **Desktop Apps & Visual Novels** | Live-verified | Steam CEF Store & Library (`DXVK-macOS` isolated, zero clipping/artifacts), Electron VN (`sonoyome_more.exe` via `WineD3D` + 4-flag software fallback, zero black blocks), and Chinese VN (`ts魔王` via `LXGW Neo XiHei Plus` `OS/2` patch + auto `winmm` proxy override, crisp Simplified Chinese). |
 
 See [docs/EXTERNAL_TECH_BRIEF.md](docs/EXTERNAL_TECH_BRIEF.md) and [docs/UPSTREAM_PR_PLAN.md](docs/UPSTREAM_PR_PLAN.md) for the complete technical debt ledger, upstream PR split blueprint, and open blockers.
 
@@ -99,11 +104,11 @@ Requires the self-contained `x86_64` toolchains under `toolchains/` (`llvm-darwi
 
 ```sh
 # Option A: Build inside GPTK_For_x86 pointing at standalone Port86 checkout (../Port86 or --port86-dir)
-RELEASE_VERSION=v0.1.0-preview ./tools/build-app.sh --port86-dir ../Port86
+RELEASE_VERSION=v0.2.0-preview ./tools/build-app.sh --port86-dir ../Port86
 open "build/dist/Port86.app"
 
 # Option B: Build directly inside the standalone Port86 repository with an extracted D3DMetal-x86 archive
-# (cd ../Port86 && RELEASE_VERSION=v0.1.0-preview ./scripts/build-app.sh --d3dmetal-dir /path/to/D3DMetal-x86-v0.1.0-preview-macos-x86_64)
+# (cd ../Port86 && RELEASE_VERSION=v0.2.0-preview ./scripts/build-app.sh --d3dmetal-dir /path/to/D3DMetal-x86-v0.2.0-preview-macos-x86_64)
 ```
 
 ---

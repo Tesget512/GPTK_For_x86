@@ -41,14 +41,17 @@ trap 'rm -rf "$TMP_STAGE"' EXIT
 
 mkdir -p "$DIST_ROOT" "$TOOLS_DIR/bin"
 
-echo "[1/5] Compiling gptk-x86-doctor (x86_64)..."
+echo "[1/6] Building Steam wrapper and WoW64 probe..."
+"$REPO_ROOT/tools/build-steam-tools.sh" "$REPO_ROOT/build/tools/steam"
+
+echo "[2/6] Compiling gptk-x86-doctor (x86_64)..."
 PATH="$SYS_PATH" xcrun -sdk macosx clang -Wall -Wextra -Werror -O2 -arch x86_64 -fobjc-arc \
   -framework Foundation -framework Metal -framework MetalFX -framework IOKit -framework CoreFoundation \
   "$TOOLS_DIR/src/gptk_x86_doctor.m" \
   -o "$TOOLS_DIR/bin/gptk-x86-doctor"
 PATH="$SYS_PATH" codesign --force -s - "$TOOLS_DIR/bin/gptk-x86-doctor"
 
-echo "[2/5] Staging verified D3DMetal-x86 runtime via build-runtime.sh..."
+echo "[3/6] Staging verified D3DMetal-x86 runtime via build-runtime.sh..."
 "$REPO_ROOT/tools/build-runtime.sh" --skip-build --build-dir "$MULLION_BUILD" --stage-dir "$TMP_STAGE/runtime"
 
 UNIX_SO="$TMP_STAGE/runtime/x86_64-unix/winemetal.so"
@@ -58,7 +61,7 @@ WIN_DIR="$TMP_STAGE/runtime/x86_64-windows"
   exit 1
 }
 
-echo "[3/5] Verifying binary formats (Mach-O x86_64 + PE32+)..."
+echo "[4/6] Verifying binary formats (Mach-O x86_64 + PE32+)..."
 SO_DESC=$(file "$UNIX_SO")
 case "$SO_DESC" in
   *"Mach-O 64-bit"*"x86_64"*) ;;
@@ -79,13 +82,20 @@ for dll in $DLL_LIST; do
   fi
 done
 
-echo "[4/5] Assembling $PKG_DIR..."
+echo "[5/6] Assembling $PKG_DIR..."
 rm -rf "$PKG_DIR"
-mkdir -p "$PKG_DIR/bin" "$PKG_DIR/lib/x86_64-windows" "$PKG_DIR/lib/x86_64-unix" "$PKG_DIR/share"
+mkdir -p "$PKG_DIR/bin" "$PKG_DIR/bin/port86_core" "$PKG_DIR/bin/steam-wrapper" "$PKG_DIR/lib/x86_64-windows" "$PKG_DIR/lib/x86_64-unix" "$PKG_DIR/share"
 
 cp -p "$TOOLS_DIR/gptk-x86" "$PKG_DIR/bin/gptk-x86"
 cp -p "$TOOLS_DIR/gameportingtoolkit-x86" "$PKG_DIR/bin/gameportingtoolkit-x86"
 cp -p "$TOOLS_DIR/bin/gptk-x86-doctor" "$PKG_DIR/bin/gptk-x86-doctor"
+find "$TOOLS_DIR/port86_core" -maxdepth 1 -type f -name '*.py' \
+  -exec cp -p {} "$PKG_DIR/bin/port86_core/" \;
+cp -p "$REPO_ROOT/build/tools/steam/steamwebhelper-wrapper32.exe" "$PKG_DIR/bin/steam-wrapper/"
+cp -p "$REPO_ROOT/build/tools/steam/steamwebhelper-wrapper64.exe" "$PKG_DIR/bin/steam-wrapper/"
+cp -p "$REPO_ROOT/build/tools/steam/winmm-proxy32.dll" "$PKG_DIR/bin/steam-wrapper/"
+cp -p "$REPO_ROOT/build/tools/steam/winmm-proxy64.dll" "$PKG_DIR/bin/steam-wrapper/"
+cp -p "$REPO_ROOT/build/tools/steam/port86-wow64-probe32.exe" "$PKG_DIR/bin/steam-wrapper/"
 chmod 755 "$PKG_DIR/bin/gptk-x86" "$PKG_DIR/bin/gameportingtoolkit-x86" "$PKG_DIR/bin/gptk-x86-doctor"
 
 for dll in $DLL_LIST; do
@@ -104,7 +114,7 @@ PATH="$SYS_PATH" codesign --verify --strict "$PKG_DIR/lib/x86_64-unix/winemetal.
 
 ln -sfn "$PKG_NAME" "$DIST_ROOT/D3DMetal-x86-latest"
 
-echo "[5/5] Writing SHA256SUMS.txt and creating tarball..."
+echo "[6/6] Writing SHA256SUMS.txt and creating tarball..."
 (
   cd "$PKG_DIR"
   find bin lib share -type f | LC_ALL=C sort | xargs shasum -a 256 > SHA256SUMS.txt
