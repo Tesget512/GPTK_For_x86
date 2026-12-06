@@ -300,14 +300,10 @@
   "verdict": "passed"
  },
  "test_coverage_export_atoc_dxbc": {
-  "verdict": "failed",
-  "failed": 32,
-  "first": "test_coverage_export_atoc_dxbc:3092:Test 3: Test failed: Unexpected number of covered samples 4, expected 0 - 0."
+  "verdict": "passed"
  },
  "test_coverage_export_atoc_dxil": {
-  "verdict": "failed",
-  "failed": 32,
-  "first": "test_coverage_export_atoc_dxil:3092:Test 3: Test failed: Unexpected number of covered samples 4, expected 0 - 0."
+  "verdict": "passed"
  },
  "test_cpu_descriptors_lifetime": {
   "verdict": "passed"
