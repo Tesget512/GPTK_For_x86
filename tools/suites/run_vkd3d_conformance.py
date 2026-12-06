@@ -88,6 +88,7 @@ HIGH_RISK_TEST_PATTERNS: Tuple[Tuple[str, str], ...] = (
 
 HIGH_RISK_EXACT_TESTS: Dict[str, str] = {
     "test_large_heap": "6 GiB heap + UpdateTileMappings (sparse/tiled + heavy VRAM)",
+    "test_primitive_id_read_tess_geom": "tessellation + geometry shader draw pipeline (abbreviated tess_geom)",
 }
 
 RUNTIME_DLL_NAMES = (
