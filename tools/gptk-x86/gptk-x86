@@ -50,11 +50,20 @@ from port86_core.fonts import (
     GALGAME_CN_REPLACEMENT_KEYS,
     base_system_font_entries,
     base_system_font_registry_lines,
+    cleanup_conflicting_prefix_fonts,
     font_registry_lines,
     missing_base_system_fonts,
+    patch_pan_cjk_ttf_for_wine,
+    stale_font_registry_removal_lines,
+    tahoma_system_link_needs_heal,
     validate_font_file,
 )
 from port86_core.steam import SteamService
+from port86_core.steam_dxvk import (
+    STEAM_DXVK_OVERRIDE_STEMS,
+    SteamDxvkIsolation,
+    locate_dxvk_and_dxgi_sources,
+)
 from port86_core.steam_policy import CefMode
 from port86_core.winetricks import (
     EXTENDED_WINETRICKS_PRESETS,
@@ -484,7 +493,8 @@ def _apply_wine_frameworks_env(
     if fw_dir is None:
         return added_keys
     gst_lib = fw_dir / "GStreamer.framework" / "Versions" / "1.0" / "lib"
-    for p in (fw_dir, gst_lib):
+    mvk_dir = fw_dir / "moltenvkcx"
+    for p in (fw_dir, mvk_dir, gst_lib):
         if p.is_dir() and str(p) not in dyld_paths:
             dyld_paths.append(str(p))
     fw_parts = [str(fw_dir)]
@@ -2531,6 +2541,99 @@ def _validate_virtual_desktop(raw: str | None) -> str | None:
     return val
 
 
+APP_LOCAL_PROXY_DLLS = (
+    "winmm",
+    "version",
+    "dinput8",
+    "dsound",
+    "winhttp",
+    "dbghelp",
+)
+APP_LOCAL_INJECTOR_MARKERS = (
+    "uif_config.json",
+    "winmm.ini",
+    "version.ini",
+    "dinput8.ini",
+    "dsound.ini",
+    "localeemulatorplus_x86.dll",
+    "loaderdll_x86.dll",
+)
+
+
+def _resolve_windows_exe_dir(exe_token: str, drive_c: Path | None, cwd: Path | None) -> Path | None:
+    raw = (exe_token or "").strip()
+    if not raw:
+        return None
+    if re.match(r"^[a-zA-Z]:[\\/]", raw):
+        drive = raw[0].lower()
+        rel = raw[3:].replace("\\", "/")
+        if drive == "c" and drive_c is not None:
+            cand = drive_c / rel
+            if cand.exists():
+                return cand.parent
+        elif drive == "z":
+            cand = Path("/" + rel)
+            if cand.exists():
+                return cand.parent
+        return None
+    p = Path(raw).expanduser()
+    if p.is_absolute() and p.exists():
+        return p.parent
+    if cwd is not None:
+        cand = cwd / raw.replace("\\", "/")
+        if cand.exists():
+            return cand.parent
+    return None
+
+
+def _detect_app_local_proxy_overrides(
+    exe_token: str,
+    *,
+    drive_c: Path | None = None,
+    cwd: Path | None = None,
+) -> dict[str, str]:
+    """Auto-enable native,builtin for genuine app-local injector proxy DLLs (e.g. UIF/CialloHook).
+
+    On real Windows, non-KnownDLLs such as winmm.dll/version.dll/dinput8.dll in the
+    executable's folder load before System32; Wine defaults them to builtin unless
+    overridden, silently disabling localization/font hooks like UniversalInjectorFramework.
+    """
+    exe_dir = _resolve_windows_exe_dir(exe_token, drive_c, cwd)
+    if exe_dir is None or not exe_dir.is_dir():
+        return {}
+    exe_name = Path(exe_token.replace("\\", "/")).name.lower()
+    if exe_name in ("steam.exe", "steamwebhelper.exe", "explorer.exe", "msiexec.exe", "winecfg.exe", "regedit.exe"):
+        return {}
+    if drive_c is not None:
+        win_dir = (drive_c / "windows").resolve(strict=False)
+        try:
+            exe_dir.resolve(strict=False).relative_to(win_dir)
+            return {}
+        except ValueError:
+            pass
+    try:
+        entries = {p.name.lower(): p for p in exe_dir.iterdir() if p.is_file()}
+    except OSError:
+        return {}
+    has_marker = any(marker in entries for marker in APP_LOCAL_INJECTOR_MARKERS)
+    detected: dict[str, str] = {}
+    for stem in APP_LOCAL_PROXY_DLLS:
+        dll_path = entries.get(f"{stem}.dll")
+        if dll_path is None:
+            continue
+        if _is_wine_builtin_pe(dll_path):
+            continue
+        try:
+            head = dll_path.read_bytes()[:2]
+        except OSError:
+            continue
+        if head != b"MZ":
+            continue
+        if has_marker or stem in ("winmm", "version", "dinput8"):
+            detected[stem] = "n,b"
+    return detected
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     if bool(args.crossover) == bool(args.wine):
         fail("specify exactly one of --crossover <bottle> or --wine <wine-root> --prefix <dir>")
@@ -2671,6 +2774,12 @@ def cmd_run(args: argparse.Namespace) -> int:
         env["WINEPREFIX"] = str(prefix)
         if not prefix.exists():
             env.setdefault("WINEARCH", "win64")
+        effective_user_overrides = _detect_app_local_proxy_overrides(
+            exe_and_args[-1] if virtual_desktop and exe_and_args[0].lower() == "explorer" else exe_and_args[0],
+            drive_c=prefix / "drive_c",
+            cwd=resolved_cwd,
+        )
+        effective_user_overrides.update(user_overrides)
 
         raw_runner = find_wine_executable(wine_root)
         if raw_runner is None:
@@ -2690,8 +2799,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             if wineserver.is_file():
                 env["WINESERVER"] = str(wineserver)
             wine_lib_dir = effective_wine_root / "lib" / "wine"
-            if user_overrides:
-                env["WINEDLLOVERRIDES"] = merge_winedlloverrides(env.get("WINEDLLOVERRIDES", ""), user_overrides)
+            if effective_user_overrides:
+                env["WINEDLLOVERRIDES"] = merge_winedlloverrides(env.get("WINEDLLOVERRIDES", ""), effective_user_overrides)
         elif backend in LAYER_SPECS:
             layer_info = resolve_layer_dir(backend, getattr(args, "layer_dir", None))
             layer_base = Path(layer_info["base"])
@@ -2711,7 +2820,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                     dll_paths.append(item)
             env["WINEDLLPATH"] = ":".join(dll_paths)
             merged_ov = layer_overrides(backend, layer_info)
-            merged_ov.update(user_overrides)
+            merged_ov.update(effective_user_overrides)
             env["WINEDLLOVERRIDES"] = merge_winedlloverrides(env.get("WINEDLLOVERRIDES", ""), merged_ov)
             for k, v in layer_runtime_env(backend, bool(args.hud)).items():
                 if k not in custom_env:
@@ -2752,7 +2861,37 @@ def cmd_run(args: argparse.Namespace) -> int:
                         dll_paths.append(item)
             env["WINEDLLPATH"] = ":".join(dll_paths)
             merged_ov = dict(WINE_D3DMETAL_OVERRIDES)
-            merged_ov.update(user_overrides)
+            target_exe_name = Path(
+                (exe_and_args[-1] if virtual_desktop and exe_and_args[0].lower() == "explorer" else exe_and_args[0]).replace("\\", "/")
+            ).name.lower()
+            if not args.dry_run and target_exe_name == "steam.exe" and not SteamDxvkIsolation.is_installed(prefix):
+                steam_candidates = (
+                    prefix / "drive_c" / "Program Files (x86)" / "Steam",
+                    prefix / "drive_c" / "Program Files" / "Steam",
+                )
+                steam_root_found = next((c for c in steam_candidates if (c / "steam.exe").is_file()), None)
+                sources = locate_dxvk_and_dxgi_sources(wine_root=wine_root, layers_dir=PORT86_LAYERS_DIR)
+                if steam_root_found is not None and sources is not None:
+                    try:
+                        iso = SteamDxvkIsolation(prefix=prefix, steam_root=steam_root_found, sources=sources)
+                        iso_res = iso.install(include_winmm=False)
+                        _import_reg_text(
+                            reg_text=Path(str(iso_res["registry_script"])).read_text(encoding="utf-16"),
+                            prefix=prefix,
+                            wine_root=wine_root,
+                        )
+                    except Exception as exc:
+                        eprint(f"gptk-x86: warning: Steam app-local DXVK isolation skipped: {exc}")
+            if SteamDxvkIsolation.is_installed(prefix):
+                # Let HKCU\Software\Wine\AppDefaults\steamwebhelper.exe\DllOverrides load
+                # app-local DXVK-macOS + stock Wine dxgi.dll while games still resolve
+                # overlay D3DMetal-x86 builtins (d3d10core/d3d11/d3d12/dxgi/winemetal).
+                for stem in STEAM_DXVK_OVERRIDE_STEMS:
+                    merged_ov.pop(stem, None)
+                if "MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS" not in custom_env:
+                    env["MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS"] = "0"
+                    layer_env_keys.append("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS")
+            merged_ov.update(effective_user_overrides)
             env["WINEDLLOVERRIDES"] = merge_winedlloverrides(env.get("WINEDLLOVERRIDES", ""), merged_ov)
 
         dyld_paths: list[str] = []
@@ -2886,6 +3025,8 @@ def cmd_steam(args: argparse.Namespace) -> int:
     service = SteamService(
         prefix=prefix,
         wine=runner if sub in ("install", "launch") else None,
+        wine_root=wine_root,
+        layers_dir=PORT86_LAYERS_DIR,
         wrapper64=wrapper64,
         wrapper32=wrapper32,
         proxy64=proxy64,
@@ -2929,10 +3070,11 @@ def cmd_steam(args: argparse.Namespace) -> int:
                 "--cwd", plan.cwd,
                 "--timeout", str(args.timeout),
                 "--no-gui",
-                "--env", f"PORT86_CEF_MODE={CefMode(args.mode).value}",
-                "--",
-                *plan.argv[1:],
             ]
+            cef_mode_env = plan.env.get("PORT86_CEF_MODE")
+            if cef_mode_env:
+                run_argv.extend(["--env", f"PORT86_CEF_MODE={cef_mode_env}"])
+            run_argv.extend(["--", *plan.argv[1:]])
             log_path = prefix / "drive_c/Port86/steam-launch.log"
             log_path.parent.mkdir(parents=True, exist_ok=True)
             with log_path.open("ab") as log_stream:
@@ -3938,15 +4080,34 @@ def _ensure_base_system_fonts_target(
         if not system_reg.is_file():
             return {"ok": True, "applied": False, "count": 0}
         missing = missing_base_system_fonts(system_reg, wine_root=wine_root)
-        if not missing:
+        meta = _read_prefix_meta(target_root)
+        pan_cjk_mode = meta.get("font_mode") in ("noto", "galgame-cn")
+        primary_file = (meta.get("cjk_fonts_files") or ["LXGWNeoXiHeiPlus.ttf"])[0]
+        primary_fam = str(meta.get("cjk_primary_sans") or "LXGW Neo XiHei Plus")
+        heal_tahoma = (
+            pan_cjk_mode
+            and (target_root / "drive_c" / "windows" / "Fonts" / primary_file).is_file()
+            and tahoma_system_link_needs_heal(system_reg, font_file=primary_file)
+        )
+        if not missing and not heal_tahoma:
             return {"ok": True, "applied": False, "count": 0}
         lines = [
             "Windows Registry Editor Version 5.00",
             "",
-            "[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts]",
-            *[f'"{k.replace(chr(92), chr(92) * 2)}"="{v.replace(chr(92), chr(92) * 2)}"' for k, v in missing],
         ]
-        count = len(missing)
+        if missing:
+            lines.append("[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts]")
+            lines.extend(
+                f'"{k.replace(chr(92), chr(92) * 2)}"="{v.replace(chr(92), chr(92) * 2)}"' for k, v in missing
+            )
+        if heal_tahoma:
+            from port86_core.fonts import _encode_reg_multi_sz
+            lines.extend([
+                "",
+                "[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\FontLink\\SystemLink]",
+                _encode_reg_multi_sz("Tahoma", [f"{primary_file},{primary_fam}"]),
+            ])
+        count = len(missing) + (1 if heal_tahoma else 0)
     else:
         lines = base_system_font_registry_lines(wine_root=wine_root)
         if not lines:
@@ -4003,6 +4164,7 @@ def _apply_cjk_fonts_target(
             if not dst.exists() or dst.stat().st_size != src.stat().st_size:
                 shutil.copyfile(src, dst)
                 dst.chmod(0o644)
+            patch_pan_cjk_ttf_for_wine(dst)
             installed_files.append(fname)
             if fam not in verified_families:
                 verified_families.append(fam)
@@ -4080,6 +4242,8 @@ def _manage_prefix_fonts_target(
     import_windows_dir: str | None = None,
     remove_names: list[str] | None = None,
     smooth: str | None = None,
+    clean_conflicts: bool = False,
+    purge_conflicts: bool = False,
 ) -> dict[str, Any]:
     assert_not_protected_app(target_root)
     fonts_dir = target_root / "drive_c" / "windows" / "Fonts"
@@ -4090,6 +4254,30 @@ def _manage_prefix_fonts_target(
     removed_legacy: list[str] = []
     if import_windows_dir or add_paths:
         removed_legacy = _cleanup_legacy_macos_font_symlinks(fonts_dir)
+
+    cleanup_result: dict[str, Any] | None = None
+    if clean_conflicts:
+        keep_files = [spec[0] for spec in OPEN_CJK_FONT_SPECS]
+        quarantine_dir = None if purge_conflicts else (target_root / ".port86-quarantined-fonts")
+        cleanup_result = cleanup_conflicting_prefix_fonts(
+            fonts_dir,
+            keep_files=keep_files,
+            quarantine_dir=quarantine_dir,
+            system_reg_path=target_root / "system.reg",
+        )
+        removed_set = {name.lower() for name in cleanup_result["removed"]}
+        custom_tracked = [n for n in custom_tracked if n.lower() not in removed_set]
+        stale_reg = list(cleanup_result.get("stale_registry_names") or [])
+        if stale_reg and (wine_root is not None or crossover_bottle is not None):
+            reg_lines = stale_font_registry_removal_lines(stale_reg)
+            if reg_lines:
+                _import_reg_text(
+                    reg_text="\n".join(reg_lines) + "\n",
+                    prefix=target_root,
+                    wine_root=wine_root,
+                    crossover_bottle=crossover_bottle,
+                    crossover_app=crossover_app,
+                )
 
     imported_count = 0
     if import_windows_dir:
@@ -4176,7 +4364,7 @@ def _manage_prefix_fonts_target(
                 removed.append(fname)
             custom_tracked = [n for n in custom_tracked if n != fname]
 
-    if (add_paths or remove_names or import_windows_dir) and crossover_bottle is None:
+    if (add_paths or remove_names or import_windows_dir or clean_conflicts) and crossover_bottle is None:
         _write_prefix_meta(target_root, {"custom_fonts": custom_tracked})
         meta = _read_prefix_meta(target_root)
 
@@ -4218,6 +4406,7 @@ def _manage_prefix_fonts_target(
         "removed_legacy_symlinks": removed_legacy,
         "added": added,
         "removed": removed,
+        "cleaned_conflicts": cleanup_result,
         "fonts": font_items,
     }
 
@@ -5943,7 +6132,7 @@ def cmd_prefix(args: argparse.Namespace) -> int:
 
     if sub == "fonts":
         mode, root, wine_root, cx_bottle, cx_app = _resolve_prefix_or_crossover(args)
-        if mode == "wine" and wine_root is None and (args.import_windows_dir or args.smooth):
+        if mode == "wine" and wine_root is None and (args.import_windows_dir or args.smooth or args.clean_conflicts):
             try:
                 wine_root = _resolve_wine_root_arg(getattr(args, "wine", None) or _read_prefix_meta(root).get("wine_root"))
             except SystemExit:
@@ -5957,6 +6146,8 @@ def cmd_prefix(args: argparse.Namespace) -> int:
             import_windows_dir=args.import_windows_dir,
             remove_names=args.remove,
             smooth=args.smooth,
+            clean_conflicts=bool(args.clean_conflicts),
+            purge_conflicts=bool(args.purge),
         )
         if args.json:
             print(json.dumps(res, indent=2, ensure_ascii=False))
@@ -6685,6 +6876,8 @@ def build_parser() -> argparse.ArgumentParser:
     px_fonts.add_argument("--smooth", choices=FONT_SMOOTH_MODES, help="Optional FontSmoothing mode to apply alongside Windows Fonts import")
     px_fonts.add_argument("--add", nargs="+", metavar="FONT_FILE", help="Copy custom .ttf/.otf/.ttc files into Fonts/ without forced replacement")
     px_fonts.add_argument("--remove", nargs="+", metavar="FILENAME", help="Remove a font file from Fonts/")
+    px_fonts.add_argument("--clean-conflicts", action="store_true", help="Quarantine/remove stray winetricks cjkfonts and conflicting font files while preserving LXGWNeoXiHeiPlus.ttf")
+    px_fonts.add_argument("--purge", action="store_true", help="Delete instead of quarantining when used with --clean-conflicts")
     px_fonts.add_argument("--json", action="store_true", help="Emit JSON output")
     px_fonts.set_defaults(func=cmd_prefix)
 

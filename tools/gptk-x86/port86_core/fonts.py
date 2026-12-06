@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import pathlib
 import re
-from typing import Dict, List, Mapping, Optional, Sequence
+import shutil
+import struct
+import time
+from typing import Dict, List, Mapping, Optional, Sequence, Set
 
 
 DIALOG_FONT_KEYS = ("MS Shell Dlg", "MS Shell Dlg 2")
@@ -195,6 +198,107 @@ def base_system_font_registry_lines(
 _SYSTEM_REG_FONTS_HEADER = "[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\Fonts]"
 _SYSTEM_REG_PAIR_RE = re.compile(r'^"((?:[^"\\]|\\.)*)"="((?:[^"\\]|\\.)*)"\s*$')
 
+CONFLICTING_FONT_EXTENSIONS = (".ttf", ".otf", ".ttc", ".otc")
+DEFAULT_MANAGED_PREFIX_FONTS = ("LXGWNeoXiHeiPlus.ttf",)
+PRIMARY_PAN_CJK_FAMILY = "LXGW Neo XiHei Plus"
+JIS_CODEPAGE_BIT = 1 << 17
+GB2312_CODEPAGE_BIT = 1 << 18
+
+
+def _calc_sfnt_checksum(buf: bytes) -> int:
+    pad = (-len(buf)) & 3
+    if pad:
+        buf = buf + (b"\x00" * pad)
+    total = 0
+    for (val,) in struct.iter_unpack(">I", buf):
+        total = (total + val) & 0xFFFFFFFF
+    return total
+
+
+def patch_pan_cjk_ttf_for_wine(path: pathlib.Path) -> Dict[str, object]:
+    """Normalize a pan-CJK static TrueType font's OS/2 table for Wine GDI matching.
+
+    1. Sets JIS/Shift-JIS bit 17 (0x00020000) in OS/2.ulCodePageRange1 so Wine's
+       select_font accepts the pan-CJK font for SHIFTJIS_CHARSET (128) requests
+       instead of falling back to proportional macOS fonts (e.g. Arial Unicode MS).
+    2. Normalizes OS/2.xAvgCharWidth to 0.50 * unitsPerEm (matching Windows CJK
+       fonts SimSun/NSimSun/MS Gothic/SimHei) when upstream computed a full-width
+       CJK average (> 0.65 * unitsPerEm), preventing horizontal squishing on
+       CreateFont(lfHeight=H, lfWidth=H/2) calls.
+    """
+
+    raw = path.read_bytes()
+    if len(raw) < 12 or raw[:4] != b"\x00\x01\x00\x00":
+        return {"patched": False, "reason": "not-single-ttf"}
+    data = bytearray(raw)
+    ntables = struct.unpack_from(">H", data, 4)[0]
+    if 12 + ntables * 16 > len(data):
+        return {"patched": False, "reason": "truncated-table-directory"}
+    tables: Dict[str, tuple[int, int, int, int]] = {}
+    for i in range(ntables):
+        off = 12 + i * 16
+        tag = bytes(data[off : off + 4]).decode("ascii", errors="replace")
+        csum, toff, tlen = struct.unpack_from(">III", data, off + 4)
+        tables[tag] = (off, csum, toff, tlen)
+    if "OS/2" not in tables or "head" not in tables:
+        return {"patched": False, "reason": "missing-os2-or-head"}
+
+    os2_rec, _, os2_off, os2_len = tables["OS/2"]
+    head_rec, _, head_off, head_len = tables["head"]
+    if os2_len < 86 or os2_off + os2_len > len(data) or head_off + head_len > len(data):
+        return {"patched": False, "reason": "short-os2-or-head"}
+
+    upem = struct.unpack_from(">H", data, head_off + 18)[0]
+    os2_ver, xavg = struct.unpack_from(">Hh", data, os2_off)
+    ul_cp1 = struct.unpack_from(">I", data, os2_off + 78)[0]
+    new_cp1 = ul_cp1 | JIS_CODEPAGE_BIT | GB2312_CODEPAGE_BIT
+    new_xavg = (upem // 2) if (upem > 0 and xavg > int(upem * 0.65)) else xavg
+    if new_cp1 == ul_cp1 and new_xavg == xavg:
+        return {"patched": False, "ul_cp1": ul_cp1, "x_avg_char_width": xavg, "os2_version": os2_ver}
+
+    struct.pack_into(">h", data, os2_off + 2, new_xavg)
+    struct.pack_into(">I", data, os2_off + 78, new_cp1)
+    new_os2_csum = _calc_sfnt_checksum(bytes(data[os2_off : os2_off + os2_len]))
+    struct.pack_into(">I", data, os2_rec + 4, new_os2_csum)
+
+    struct.pack_into(">I", data, head_off + 8, 0)
+    new_head_csum = _calc_sfnt_checksum(bytes(data[head_off : head_off + head_len]))
+    struct.pack_into(">I", data, head_rec + 4, new_head_csum)
+    whole_csum = _calc_sfnt_checksum(bytes(data))
+    struct.pack_into(">I", data, head_off + 8, (0xB1B0AFBA - whole_csum) & 0xFFFFFFFF)
+
+    path.write_bytes(data)
+    return {
+        "patched": True,
+        "old_ul_cp1": ul_cp1,
+        "ul_cp1": new_cp1,
+        "old_x_avg_char_width": xavg,
+        "x_avg_char_width": new_xavg,
+        "units_per_em": upem,
+    }
+
+
+def tahoma_system_link_needs_heal(
+    system_reg_path: pathlib.Path,
+    *,
+    font_file: str = "LXGWNeoXiHeiPlus.ttf",
+) -> bool:
+    """Detect when Wine locale switching clobbered Tahoma's SystemLink back to SIMSUN/MSGOTHIC."""
+
+    if not system_reg_path.is_file():
+        return False
+    text = system_reg_path.read_text(encoding="utf-8", errors="replace")
+    in_sec = False
+    header = "[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\FontLink\\\\SystemLink]"
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("["):
+            in_sec = stripped.startswith(header)
+            continue
+        if in_sec and stripped.startswith('"Tahoma"='):
+            return font_file.lower() not in stripped.lower()
+    return False
+
 
 def _parse_system_reg_fonts(system_reg_path: pathlib.Path) -> Dict[str, str]:
     if not system_reg_path.is_file():
@@ -215,6 +319,109 @@ def _parse_system_reg_fonts(system_reg_path: pathlib.Path) -> Dict[str, str]:
             val = match.group(2).replace("\\\\", "\\").replace('\\"', '"')
             found[key.lower()] = val
     return found
+
+
+def _parse_system_reg_fonts_raw(system_reg_path: pathlib.Path) -> List[tuple[str, str]]:
+    if not system_reg_path.is_file():
+        return []
+    text = system_reg_path.read_text(encoding="utf-8", errors="replace")
+    in_section = False
+    found: List[tuple[str, str]] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("["):
+            in_section = stripped.startswith(_SYSTEM_REG_FONTS_HEADER)
+            continue
+        if not in_section or not stripped or stripped.startswith("#"):
+            continue
+        match = _SYSTEM_REG_PAIR_RE.match(stripped)
+        if match:
+            key = match.group(1).replace("\\\\", "\\").replace('\\"', '"')
+            val = match.group(2).replace("\\\\", "\\").replace('\\"', '"')
+            found.append((key, val))
+    return found
+
+
+def cleanup_conflicting_prefix_fonts(
+    fonts_dir: pathlib.Path,
+    *,
+    keep_files: Sequence[str] = DEFAULT_MANAGED_PREFIX_FONTS,
+    quarantine_dir: Optional[pathlib.Path] = None,
+    system_reg_path: Optional[pathlib.Path] = None,
+) -> Dict[str, object]:
+    """Isolate or remove stray/conflicting font binaries from drive_c/windows/Fonts.
+
+    Preserves managed pan-CJK font files (e.g. LXGWNeoXiHeiPlus.ttf) and Wine
+    bitmap .fon files, while moving or removing legacy winetricks cjkfonts /
+    Traditional Chinese / variable-font clutter that breaks GDI font matching.
+    """
+
+    keep_lower: Set[str] = {name.lower() for name in keep_files if name}
+    removed: List[str] = []
+    kept: List[str] = []
+    freed_bytes = 0
+    actual_quarantine: Optional[pathlib.Path] = None
+
+    if fonts_dir.is_dir():
+        entries = sorted(fonts_dir.iterdir(), key=lambda p: p.name.lower())
+        for entry in entries:
+            if entry.is_dir():
+                continue
+            suffix = entry.suffix.lower()
+            if suffix not in CONFLICTING_FONT_EXTENSIONS:
+                kept.append(entry.name)
+                continue
+            if entry.name.lower() in keep_lower:
+                kept.append(entry.name)
+                continue
+            try:
+                if entry.is_file() and not entry.is_symlink():
+                    freed_bytes += entry.stat().st_size
+            except OSError:
+                pass
+            if quarantine_dir is not None and not entry.is_symlink():
+                if actual_quarantine is None:
+                    actual_quarantine = quarantine_dir / f"cleanup-{int(time.time())}"
+                    actual_quarantine.mkdir(parents=True, exist_ok=True)
+                dest = actual_quarantine / entry.name
+                if dest.exists():
+                    dest.unlink()
+                shutil.move(str(entry), str(dest))
+            else:
+                entry.unlink(missing_ok=True)
+            removed.append(entry.name)
+
+    removed_lower = {name.lower() for name in removed}
+    stale_registry_names: List[str] = []
+    if system_reg_path is not None and removed_lower:
+        for reg_name, reg_val in _parse_system_reg_fonts_raw(system_reg_path):
+            normalized = reg_val.replace("\\", "/").rsplit("/", 1)[-1].lower()
+            if normalized in removed_lower:
+                stale_registry_names.append(reg_name)
+
+    return {
+        "removed": removed,
+        "removed_count": len(removed),
+        "kept": kept,
+        "freed_bytes": freed_bytes,
+        "quarantine_dir": str(actual_quarantine) if actual_quarantine is not None else None,
+        "stale_registry_names": stale_registry_names,
+    }
+
+
+def stale_font_registry_removal_lines(reg_names: Sequence[str]) -> List[str]:
+    """Build a .reg patch deleting HKLM\\...\\Fonts entries for removed font files."""
+
+    if not reg_names:
+        return []
+    lines = [
+        "Windows Registry Editor Version 5.00",
+        "",
+        "[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts]",
+    ]
+    for name in reg_names:
+        lines.append(f'"{_escape_reg_string(name)}"=-')
+    return lines
 
 
 def missing_base_system_fonts(
@@ -267,6 +474,12 @@ GALGAME_CN_REPLACEMENT_KEYS = (
     "ＭＳ 明朝",
     "ＭＳ Ｐ明朝",
     "メイリオ",
+    "SimSun",
+    "NSimSun",
+    "宋体",
+    "新宋体",
+    "MingLiU",
+    "PMingLiU",
 )
 
 SHIFTJIS_TO_GB2312_KEYS = (
@@ -416,6 +629,7 @@ def font_registry_lines(
             if extra_file and extra_family:
                 lines.append(f'"{extra_family} (TrueType)"="{extra_file}"')
     else:
+        lines.append(f'"{PRIMARY_PAN_CJK_FAMILY} (TrueType)"=-')
         lines.append('"LXGW Neo Xi Hei Plus (TrueType)"=-')
     lines.append("")
     lines.extend(font_substitute_lines(mode=mode, primary_family=primary_family, korean_family=korean_family))

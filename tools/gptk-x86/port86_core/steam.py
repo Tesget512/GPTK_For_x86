@@ -13,6 +13,7 @@ from typing import Callable, Dict, Mapping, MutableMapping, Optional, Sequence
 
 from .libraries import scan_steam_libraries
 from .paths import resolve_managed_path
+from .steam_dxvk import SteamDxvkIsolation, locate_dxvk_and_dxgi_sources
 from .steam_policy import CefMode, main_process_arguments
 from .steam_state import SteamCfgState
 from .steam_winmm import PROXY_MANIFEST, SteamWinMMProxy
@@ -99,6 +100,8 @@ class SteamService:
         proxy64: Optional[pathlib.Path | str] = None,
         proxy32: Optional[pathlib.Path | str] = None,
         wine: Optional[pathlib.Path | str] = None,
+        wine_root: Optional[pathlib.Path | str] = None,
+        layers_dir: Optional[pathlib.Path | str] = None,
         runner: Optional[Callable[..., object]] = None,
         downloader: Optional[Callable[[str, pathlib.Path, Optional[str]], pathlib.Path]] = None,
         proxy_url: Optional[str] = None,
@@ -120,6 +123,16 @@ class SteamService:
             else None
         )
         self.wine = pathlib.Path(wine).expanduser().resolve(strict=False) if wine else None
+        self.wine_root = (
+            pathlib.Path(wine_root).expanduser().resolve(strict=False)
+            if wine_root
+            else (self.wine.parent.parent if self.wine is not None else None)
+        )
+        self.layers_dir = (
+            pathlib.Path(layers_dir).expanduser().resolve(strict=False)
+            if layers_dir
+            else None
+        )
         self.runner = runner
         self.downloader = downloader or self._download
         self.proxy_url = proxy_url
@@ -398,7 +411,59 @@ class SteamService:
         return dataclasses.asdict(result)
 
     def prepare_launch(self) -> Dict[str, object]:
+        dxvk_result = self.install_dxvk_isolation()
+        if dxvk_result is not None:
+            return dxvk_result
         return self.install_winmm_proxy()
+
+    def install_dxvk_isolation(
+        self,
+        *,
+        dxvk_dir: Optional[pathlib.Path | str] = None,
+        include_winmm: bool = False,
+    ) -> Optional[Dict[str, object]]:
+        root = self.steam_root()
+        if root is None or self.wine is None:
+            return None
+        sources = locate_dxvk_and_dxgi_sources(
+            wine_root=self.wine_root,
+            dxvk_dir=pathlib.Path(dxvk_dir) if dxvk_dir else None,
+            layers_dir=self.layers_dir,
+        )
+        if sources is None:
+            return None
+        self._ensure_prefix_layout()
+        self.remove_legacy_wrapper()
+        isolation = SteamDxvkIsolation(
+            prefix=self.prefix,
+            steam_root=root,
+            sources=sources,
+        )
+        result = isolation.install(include_winmm=include_winmm)
+        rc, output = self._run_process(
+            [
+                str(self.wine),
+                "regedit",
+                "/S",
+                str(result["registry_script"]),
+            ],
+            timeout=45,
+        )
+        if rc != 0:
+            SteamDxvkIsolation.uninstall(self.prefix)
+            raise SteamError(
+                f"Steam DXVK AppDefaults registry import failed rc={rc}: "
+                f"{str(output)[-2000:]}"
+            )
+        if not include_winmm and self.proxy64 is not None and self.proxy32 is not None:
+            SteamWinMMProxy(
+                prefix=self.prefix,
+                proxy64=self.proxy64,
+                proxy32=self.proxy32,
+            ).uninstall()
+        SteamCfgState.apply(root / "Steam.cfg", paused=False)
+        result["dxvk_isolated"] = True
+        return result
 
     def launch_plan(
         self,
@@ -411,18 +476,23 @@ class SteamService:
         root = self._require_steam_root()
         if self.wine is None:
             raise SteamError("Wine executable is required for Steam launch")
+        dxvk_isolated = SteamDxvkIsolation.is_installed(self.prefix)
         args = [
             str(self.wine),
             str(root / "steam.exe"),
-            *main_process_arguments(mode),
         ]
+        if not dxvk_isolated:
+            args.extend(main_process_arguments(mode))
         if language:
             args.extend(["-language", language])
         if appid:
             args.extend(["-silent", "-applaunch", str(appid)])
         env = dict(base_env or os.environ)
         env["WINEPREFIX"] = str(self.prefix)
-        env["PORT86_CEF_MODE"] = mode.value
+        if not dxvk_isolated:
+            env["PORT86_CEF_MODE"] = mode.value
+        else:
+            env.pop("PORT86_CEF_MODE", None)
         return LaunchPlan(argv=tuple(args), cwd=str(root), env=env)
 
     def scan_games(self, *, steam_root: Optional[pathlib.Path | str] = None) -> Dict[str, object]:
@@ -452,6 +522,7 @@ class SteamService:
                 "updates_paused": False,
                 "patched_helpers": 0,
                 "proxy_installed": False,
+                "dxvk_isolated": False,
                 "games": 0,
             }
         helpers = []
@@ -468,5 +539,6 @@ class SteamService:
             "updates_paused": cfg.paused,
             "patched_helpers": len(helpers),
             "proxy_installed": proxy_manifest.is_file(),
+            "dxvk_isolated": SteamDxvkIsolation.is_installed(self.prefix),
             "games": len(scan.apps),
         }
