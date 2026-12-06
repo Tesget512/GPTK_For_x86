@@ -46,7 +46,13 @@ from port86_core.prefix_registry import (
 from port86_core.process import run_command
 from port86_core.process import spawn_detached_wine
 from port86_core.process import run_wine_with_file_stdio
-from port86_core.fonts import font_registry_lines, validate_font_file
+from port86_core.fonts import (
+    base_system_font_entries,
+    base_system_font_registry_lines,
+    font_registry_lines,
+    missing_base_system_fonts,
+    validate_font_file,
+)
 from port86_core.steam import SteamService
 from port86_core.steam_policy import CefMode
 from port86_core.winetricks import (
@@ -2669,6 +2675,13 @@ def cmd_run(args: argparse.Namespace) -> int:
         if raw_runner is None:
             fail(f"no wine/wine64/wineloader executable found under '{wine_root / 'bin'}'")
 
+        if not args.dry_run:
+            _ensure_base_system_fonts_target(
+                target_root=prefix,
+                wine_root=wine_root,
+                only_if_missing=True,
+            )
+
         if backend == "wine":
             effective_wine_root = wine_root
             runner = raw_runner
@@ -3904,6 +3917,44 @@ def _apply_font_smooth_target(
     return {"ok": True, "target_root": str(target_root), "font_smooth": mode}
 
 
+def _ensure_base_system_fonts_target(
+    *,
+    target_root: Path,
+    wine_root: Path | None = None,
+    crossover_bottle: Path | None = None,
+    crossover_app: Path | None = None,
+    only_if_missing: bool = False,
+) -> dict[str, Any]:
+    """Register the 33 core Windows TrueType system fonts in HKLM\\...\\Fonts."""
+
+    assert_not_protected_app(target_root)
+    if crossover_bottle is not None:
+        return {"ok": True, "applied": False, "count": 0}
+    if wine_root is None or not (wine_root / "lib" / "wine").is_dir():
+        return {"ok": True, "applied": False, "count": 0}
+    system_reg = target_root / "system.reg"
+    if only_if_missing:
+        if not system_reg.is_file():
+            return {"ok": True, "applied": False, "count": 0}
+        missing = missing_base_system_fonts(system_reg, wine_root=wine_root)
+        if not missing:
+            return {"ok": True, "applied": False, "count": 0}
+        lines = [
+            "Windows Registry Editor Version 5.00",
+            "",
+            "[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts]",
+            *[f'"{k.replace(chr(92), chr(92) * 2)}"="{v.replace(chr(92), chr(92) * 2)}"' for k, v in missing],
+        ]
+        count = len(missing)
+    else:
+        lines = base_system_font_registry_lines(wine_root=wine_root)
+        if not lines:
+            return {"ok": True, "applied": False, "count": 0}
+        count = max(0, len(lines) - 3)
+    _import_reg_text(reg_text="\n".join(lines) + "\n", prefix=target_root, wine_root=wine_root)
+    return {"ok": True, "applied": True, "count": count}
+
+
 def _apply_cjk_fonts_target(
     *,
     target_root: Path,
@@ -3956,6 +4007,7 @@ def _apply_cjk_fonts_target(
         primary_family = open_fonts[0]["family"]
         system_links = [f"{open_fonts[0]['filename']},{primary_family}"]
 
+    base_fonts = base_system_font_entries(wine_root=wine_root) if crossover_bottle is None else []
     lines = font_registry_lines(
         mode=effective_mode,
         primary_family=primary_family if effective_mode == "noto" else None,
@@ -3963,6 +4015,7 @@ def _apply_cjk_fonts_target(
         if effective_mode == "noto" and installed_files
         else None,
         smooth=effective_smooth,
+        base_fonts=base_fonts,
     )
     if dpi is not None:
         lines.extend(
@@ -3996,6 +4049,7 @@ def _apply_cjk_fonts_target(
         "primary_family": primary_family if effective_mode == "noto" else None,
         "system_links": system_links,
         "replacements_cleared": True,
+        "base_system_fonts_count": len(base_fonts),
         "dpi": dpi,
     }
     if crossover_bottle is None:
@@ -5696,6 +5750,10 @@ def _init_prefix_impl(
                 )
             else:
                 _apply_font_smooth_target(target_root=prefix, mode=font_smooth, wine_root=wine_root)
+                observations["base_system_fonts"] = _ensure_base_system_fonts_target(
+                    target_root=prefix,
+                    wine_root=wine_root,
+                )
                 if dpi is not None:
                     observations["dpi"] = _apply_dpi_target(target_root=prefix, dpi=dpi, wine_root=wine_root)
 

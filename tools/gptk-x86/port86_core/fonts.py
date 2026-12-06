@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import pathlib
+import re
 from typing import Dict, List, Mapping, Optional, Sequence
 
 
@@ -58,6 +59,52 @@ KR_FONT_KEYS = (
     "맑은 고딕",
 )
 
+MACOS_SUPPLEMENTAL_FONTS_DIR = pathlib.Path("/System/Library/Fonts/Supplemental")
+
+# 31 core Windows TrueType system fonts available in macOS Supplemental Fonts.
+# Missing Tahoma/Arial/Microsoft Sans Serif registrations in system.reg cause CEF
+# (e.g. steamwebhelper.exe) to recurse infinitely in uisettings2_get_TextScaleFactor.
+BASE_SYSTEM_MACOS_FONTS: tuple[tuple[str, str], ...] = (
+    ("Arial (TrueType)", "Arial.ttf"),
+    ("Arial Black (TrueType)", "Arial Black.ttf"),
+    ("Arial Bold (TrueType)", "Arial Bold.ttf"),
+    ("Arial Bold Italic (TrueType)", "Arial Bold Italic.ttf"),
+    ("Arial Italic (TrueType)", "Arial Italic.ttf"),
+    ("Comic Sans MS (TrueType)", "Comic Sans MS.ttf"),
+    ("Comic Sans MS Bold (TrueType)", "Comic Sans MS Bold.ttf"),
+    ("Courier New (TrueType)", "Courier New.ttf"),
+    ("Courier New Bold (TrueType)", "Courier New Bold.ttf"),
+    ("Courier New Bold Italic (TrueType)", "Courier New Bold Italic.ttf"),
+    ("Courier New Italic (TrueType)", "Courier New Italic.ttf"),
+    ("Georgia (TrueType)", "Georgia.ttf"),
+    ("Georgia Bold (TrueType)", "Georgia Bold.ttf"),
+    ("Georgia Bold Italic (TrueType)", "Georgia Bold Italic.ttf"),
+    ("Georgia Italic (TrueType)", "Georgia Italic.ttf"),
+    ("Impact (TrueType)", "Impact.ttf"),
+    ("Microsoft Sans Serif (TrueType)", "Microsoft Sans Serif.ttf"),
+    ("Tahoma (TrueType)", "Tahoma.ttf"),
+    ("Tahoma Bold (TrueType)", "Tahoma Bold.ttf"),
+    ("Times New Roman (TrueType)", "Times New Roman.ttf"),
+    ("Times New Roman Bold (TrueType)", "Times New Roman Bold.ttf"),
+    ("Times New Roman Bold Italic (TrueType)", "Times New Roman Bold Italic.ttf"),
+    ("Times New Roman Italic (TrueType)", "Times New Roman Italic.ttf"),
+    ("Trebuchet MS (TrueType)", "Trebuchet MS.ttf"),
+    ("Trebuchet MS Bold (TrueType)", "Trebuchet MS Bold.ttf"),
+    ("Trebuchet MS Bold Italic (TrueType)", "Trebuchet MS Bold Italic.ttf"),
+    ("Trebuchet MS Italic (TrueType)", "Trebuchet MS Italic.ttf"),
+    ("Verdana (TrueType)", "Verdana.ttf"),
+    ("Verdana Bold (TrueType)", "Verdana Bold.ttf"),
+    ("Verdana Bold Italic (TrueType)", "Verdana Bold Italic.ttf"),
+    ("Verdana Italic (TrueType)", "Verdana Italic.ttf"),
+)
+
+BASE_SYSTEM_WINE_FONTS: tuple[tuple[str, str], ...] = (
+    ("Marlett (TrueType)", "marlett.ttf"),
+    ("Symbol (TrueType)", "symbol.ttf"),
+)
+
+BASE_SYSTEM_FONT_SPECS: tuple[tuple[str, str], ...] = BASE_SYSTEM_MACOS_FONTS + BASE_SYSTEM_WINE_FONTS
+
 FONT_MAGIC_HEADERS = (
     b"\x00\x01\x00\x00",
     b"OTTO",
@@ -82,6 +129,117 @@ def validate_font_file(path: pathlib.Path) -> tuple[bool, str]:
     if magic not in FONT_MAGIC_HEADERS:
         return False, f"'{path.name}' is not a valid TrueType/OpenType/TTC font (header {magic!r})"
     return True, "ok"
+
+
+def _escape_reg_string(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def unix_path_to_wine_nt_path(path: pathlib.Path) -> str:
+    """Convert a POSIX path to Wine's NT unix namespace path (\\??\\unix\\...)."""
+
+    posix = path.expanduser().resolve(strict=False).as_posix()
+    if not posix.startswith("/"):
+        raise ValueError(f"expected absolute POSIX path, got '{path}'")
+    return "\\??\\unix" + posix.replace("/", "\\")
+
+
+def base_system_font_entries(
+    *,
+    wine_root: Optional[pathlib.Path] = None,
+    macos_fonts_dir: pathlib.Path = MACOS_SUPPLEMENTAL_FONTS_DIR,
+) -> List[tuple[str, str]]:
+    """Return existing (registry_name, wine_nt_path) pairs for the 33 core system fonts."""
+
+    entries: List[tuple[str, str]] = []
+    if macos_fonts_dir.is_dir():
+        for reg_name, filename in BASE_SYSTEM_MACOS_FONTS:
+            font_path = macos_fonts_dir / filename
+            if font_path.is_file():
+                entries.append((reg_name, unix_path_to_wine_nt_path(font_path)))
+
+    if wine_root is not None:
+        resolved_wine = wine_root.expanduser().resolve(strict=False)
+        if "CrossOver.app" not in resolved_wine.as_posix():
+            wine_fonts_dir = resolved_wine / "share" / "wine" / "fonts"
+            if wine_fonts_dir.is_dir():
+                for reg_name, filename in BASE_SYSTEM_WINE_FONTS:
+                    font_path = wine_fonts_dir / filename
+                    if font_path.is_file():
+                        entries.append((reg_name, unix_path_to_wine_nt_path(font_path)))
+
+    entries.sort(key=lambda pair: pair[0].lower())
+    return entries
+
+
+def base_system_font_registry_lines(
+    *,
+    wine_root: Optional[pathlib.Path] = None,
+    macos_fonts_dir: pathlib.Path = MACOS_SUPPLEMENTAL_FONTS_DIR,
+) -> List[str]:
+    """Return a standalone .reg patch registering all available core system fonts."""
+
+    entries = base_system_font_entries(wine_root=wine_root, macos_fonts_dir=macos_fonts_dir)
+    if not entries:
+        return []
+    lines = [
+        "Windows Registry Editor Version 5.00",
+        "",
+        "[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts]",
+    ]
+    for reg_name, nt_path in entries:
+        lines.append(f'"{_escape_reg_string(reg_name)}"="{_escape_reg_string(nt_path)}"')
+    return lines
+
+
+_SYSTEM_REG_FONTS_HEADER = "[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\Fonts]"
+_SYSTEM_REG_PAIR_RE = re.compile(r'^"((?:[^"\\]|\\.)*)"="((?:[^"\\]|\\.)*)"\s*$')
+
+
+def _parse_system_reg_fonts(system_reg_path: pathlib.Path) -> Dict[str, str]:
+    if not system_reg_path.is_file():
+        return {}
+    text = system_reg_path.read_text(encoding="utf-8", errors="replace")
+    in_section = False
+    found: Dict[str, str] = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("["):
+            in_section = stripped.startswith(_SYSTEM_REG_FONTS_HEADER)
+            continue
+        if not in_section or not stripped or stripped.startswith("#"):
+            continue
+        match = _SYSTEM_REG_PAIR_RE.match(stripped)
+        if match:
+            key = match.group(1).replace("\\\\", "\\").replace('\\"', '"')
+            val = match.group(2).replace("\\\\", "\\").replace('\\"', '"')
+            found[key.lower()] = val
+    return found
+
+
+def missing_base_system_fonts(
+    system_reg_path: pathlib.Path,
+    *,
+    wine_root: Optional[pathlib.Path] = None,
+    macos_fonts_dir: pathlib.Path = MACOS_SUPPLEMENTAL_FONTS_DIR,
+) -> List[tuple[str, str]]:
+    """Return core system font entries missing or stale in a prefix's system.reg."""
+
+    expected = base_system_font_entries(wine_root=wine_root, macos_fonts_dir=macos_fonts_dir)
+    if not expected:
+        return []
+    existing = _parse_system_reg_fonts(system_reg_path)
+    missing: List[tuple[str, str]] = []
+    for reg_name, expected_nt_path in expected:
+        current = existing.get(reg_name.lower())
+        if not current:
+            missing.append((reg_name, expected_nt_path))
+            continue
+        if current.lower().startswith("\\??\\unix\\"):
+            unix_target = pathlib.Path("/" + current[len("\\??\\unix\\") :].replace("\\", "/"))
+            if not unix_target.is_file() or "CrossOver.app" in unix_target.as_posix():
+                missing.append((reg_name, expected_nt_path))
+    return missing
 
 MANAGED_FONT_SUBSTITUTES = (
     CJK_SANS_KEYS
@@ -168,6 +326,7 @@ def font_registry_lines(
     smooth: str,
     extra_fonts: Sequence[tuple[str, str]] = (),
     korean_family: Optional[str] = None,
+    base_fonts: Sequence[tuple[str, str]] = (),
 ) -> List[str]:
     """Return the complete registry patch used by CJK font installation."""
 
@@ -181,6 +340,9 @@ def font_registry_lines(
         '"Noto Sans CJK SC Regular (OpenType)"=-',
         '"Noto Sans CJK SC Bold (OpenType)"=-',
     ]
+    for reg_name, nt_path in base_fonts:
+        if reg_name and nt_path:
+            lines.append(f'"{_escape_reg_string(reg_name)}"="{_escape_reg_string(nt_path)}"')
     if mode == "noto" and primary_family and font_file:
         lines.append(f'"{primary_family} (TrueType)"="{font_file}"')
         for extra_file, extra_family in extra_fonts:

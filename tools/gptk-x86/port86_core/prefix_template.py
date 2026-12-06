@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional
 
 
 TEMPLATE_MARKER = ".port86-template.json"
-TEMPLATE_SCHEMA_VERSION = 1
+TEMPLATE_SCHEMA_VERSION = 2
 
 
 def _wine_fingerprint(wine_root: pathlib.Path) -> str:
